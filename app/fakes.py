@@ -88,6 +88,7 @@ from app.contracts import (
     match_suppliers,
     payload_hash,
 )
+from app.graph.change import PlanChangeError, apply_change
 from app.graph.errors import TOOL_ERRORS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -805,16 +806,13 @@ class FakeBridge:
             return self._finish(case_id, "rejected", "Rejected: nothing was executed.", [])
         if decision.decision == "change":
             assert decision.change is not None  # the contract's validator guarantees it
-            actions = list(card.actions)
-            target = actions[decision.change.action_index]
-            update = decision.change.model_dump(exclude_none=True, exclude={"action_index"})
-            if not isinstance(target, CreatePO):
-                error = "Only the purchase order can be changed in this fake."
+            try:  # the same pure function as the graph: each field only on its action
+                actions = apply_change(card.actions, decision.change)
+            except PlanChangeError as exc:
                 state.approval = state.approval.model_copy(
-                    update={"card": card.model_copy(update={"error": error})}
+                    update={"card": card.model_copy(update={"error": str(exc)})}
                 )
                 return state.approval
-            actions[decision.change.action_index] = target.model_copy(update=update)
             return self._card(case_id, actions=actions)
         approvals = [*card.approvals_so_far, user.user_id]
         if len(approvals) < len(card.required_roles):

@@ -665,18 +665,32 @@ class ApprovalRequest(BaseModel):
 
 
 class PlanChange(BaseModel):
-    """'Request change' on the card: edit ONE action, then revalidate -> new card, new hash."""
+    """'Request change' on the card: edit ONE action, then revalidate -> new card, new hash.
+
+    Each field fits only some actions (checked by the graph's apply_change, which sees the
+    action): supplier_id, unit_price_eur, requested_delivery_date -> CreatePO; fee_pct ->
+    ExpeditePO (the PRO-03 'conditions'); qty -> CreatePO and StockTransfer.
+    """
 
     action_index: int = Field(ge=0)
     supplier_id: str | None = None
     qty: int | None = Field(None, gt=0)
     unit_price_eur: Money | None = Field(None, gt=0)
+    requested_delivery_date: date | None = None
+    fee_pct: Percent | None = None
 
     @model_validator(mode="after")
     def _changes_something(self) -> PlanChange:
-        if self.supplier_id is None and self.qty is None and self.unit_price_eur is None:
-            raise ValueError("PlanChange changes nothing: set supplier_id, qty or unit_price_eur")
+        if not self.changed_fields():
+            raise ValueError(
+                "PlanChange changes nothing: set supplier_id, qty, unit_price_eur, "
+                "requested_delivery_date or fee_pct"
+            )
         return self
+
+    def changed_fields(self) -> dict[str, object]:
+        """The fields this change sets (action_index and None values left out)."""
+        return self.model_dump(exclude_none=True, exclude={"action_index"})
 
 
 class ApprovalDecision(BaseModel):

@@ -449,6 +449,26 @@ def test_bridge_change_gives_a_new_hash_and_resets_approvals(
     assert isinstance(stale, Approval) and stale.card.error is not None
 
 
+def test_bridge_change_of_conditions_fits_only_its_action(users: dict[str, UserContext]) -> None:
+    pm = users["u-pm-01"]
+    bridge = FakeBridge()
+    card = bridge.start(pm, "CASE-C", "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    expedite = next(i for i, a in enumerate(card.card.actions) if isinstance(a, ExpeditePO))
+    purchase = next(i for i, a in enumerate(card.card.actions) if isinstance(a, CreatePO))
+    wrong = PlanChange(action_index=purchase, fee_pct=Decimal("10"))
+    refused = bridge.decide(pm, "CASE-C", approve(card, pm, "change", change=wrong))
+    assert isinstance(refused, Approval)
+    assert refused.card.error is not None and "fee_pct" in refused.card.error
+    assert refused.card.payload_hash == card.card.payload_hash  # nothing changed
+    right = PlanChange(action_index=expedite, fee_pct=Decimal("10"))
+    changed = bridge.decide(pm, "CASE-C", approve(card, pm, "change", change=right))
+    assert isinstance(changed, Approval) and changed.card.error is None
+    new = changed.card.actions[expedite]
+    assert isinstance(new, ExpeditePO) and new.fee_pct == Decimal("10.00")
+    assert changed.card.payload_hash != card.card.payload_hash
+
+
 def test_bridge_list_cases_hides_other_users_cases(users: dict[str, UserContext]) -> None:
     bridge = FakeBridge()
     bridge.start(users["u-pm-01"], "CASE-3", "Atlas Components delay on MC-17")
