@@ -70,4 +70,4 @@
   change=PlanChange(...))`.
 - **Workflow (S2):** η γέφυρα κρύβει το `Impact.penalty_exposure_eur` από χρήστες χωρίς
   `finance-confidential` (DOC-PRO-10). Το `shortage_window_order_ids` είναι προαιρετικό με default
-  `[]` (κανόνας 2): ένα παλιό checkpoint χωρίς το πεδίο φορτώνει κανονικά.
+  `[]` (νέο πεδίο με ασφαλές default): ένα παλιό checkpoint χωρίς το πεδίο φορτώνει κανονικά.

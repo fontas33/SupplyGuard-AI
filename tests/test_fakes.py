@@ -7,12 +7,16 @@ changed (test_platform catches that) or a fake filters differently from the real
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
 import pytest
 from fakes import (
+    ROOT,
     SUPPORT_DATA,
     FakeBridge,
     FakeCaseMemory,
@@ -25,10 +29,10 @@ from fakes import (
     fake_extract_model,
     load_users,
     looks_like_injection,
-    needs_support_data,
     read_csv,
     scenario_date,
 )
+from markers import needs_support_data
 
 from app.contracts import (
     Approval,
@@ -98,7 +102,7 @@ def test_mc17_usable_by_location(procurement: FakeProcurement, golden: dict[str,
 
 
 def test_component_filter_is_exact_not_a_prefix(procurement: FakeProcurement) -> None:
-    # Guard (rule 67): the trap exists in the data: MC-170..MC-179 start with "MC-17".
+    # Guard: the trap exists in the data: MC-170..MC-179 start with "MC-17".
     assert any(
         r.component_id.startswith("MC-17")
         for r in procurement.inventory
@@ -384,8 +388,11 @@ def test_bridge_mc17_happy_path(users: dict[str, UserContext]) -> None:
     assert card.card.total_cost_eur == Decimal("30378.00")
     assert card.card.payload_hash == payload_hash(card.card.actions)
 
-    refused = bridge.decide(analyst, "CASE-1", approve(card, analyst))
+    coordinator = users["u-ic-01"]  # sees every case, but is not the approver PM
+    refused = bridge.decide(coordinator, "CASE-1", approve(card, coordinator))
     assert isinstance(refused, Approval) and refused.card.error is not None
+    with pytest.raises(BridgeError, match="not visible"):  # the analyst cannot even see it
+        bridge.decide(analyst, "CASE-1", approve(card, analyst))
 
     after_pm = bridge.decide(pm, "CASE-1", approve(card, pm))
     assert isinstance(after_pm, Approval)
@@ -430,6 +437,40 @@ def test_bridge_list_cases_hides_other_users_cases(users: dict[str, UserContext]
         bridge.start(users["u-ro-01"], "CASE-4", "Atlas")
 
 
+def test_no_change_after_an_executed_step(users: dict[str, UserContext]) -> None:
+    pm, fc = users["u-pm-01"], users["u-fc-01"]
+    bridge = FakeBridge()
+    card = bridge.start(pm, "CASE-6", "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    after_pm = bridge.decide(pm, "CASE-6", approve(card, pm))
+    assert isinstance(after_pm, Approval)
+    done = bridge.decide(fc, "CASE-6", approve(after_pm, fc))
+    assert isinstance(done, Done) and any(r.success for r in done.results)
+    change = approve(after_pm, fc, "change", change=PlanChange(action_index=3, qty=2500))
+    with pytest.raises(BridgeError, match="already executed") as error:
+        bridge.decide(fc, "CASE-6", change)
+    assert error.value.hint is not None and "Retry" in error.value.hint
+    assert bridge.procurement is not None and len(bridge.procurement.created_pos) == 1
+
+
+def test_bridge_checks_access_before_anything_else(users: dict[str, UserContext]) -> None:
+    bridge = FakeBridge()
+    pm, analyst, viewer, fc = (users[u] for u in ("u-pm-01", "u-an-01", "u-ro-01", "u-fc-01"))
+    card = bridge.start(pm, "CASE-5", "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    with pytest.raises(BridgeError, match="not visible") as error:
+        bridge.explain(analyst, "CASE-5")
+    assert error.value.hint is not None
+    with pytest.raises(BridgeError, match="not visible"):
+        bridge.get_pending(viewer, "CASE-5")
+    with pytest.raises(BridgeError, match="not visible"):
+        bridge.answer(viewer, "CASE-5", {"supplier_id": "S001"})
+    pending = bridge.get_pending(fc, "CASE-5")  # FC is a case-wide role
+    assert isinstance(pending, Approval)
+    assert pending.card.payload_hash == card.card.payload_hash
+    assert bridge.explain(fc, "CASE-5").case_id == "CASE-5"
+
+
 # --- FakeExtractModel (for S2) ---------------------------------------------------------------
 
 
@@ -443,3 +484,20 @@ def test_fake_extract_model_gives_structured_output() -> None:
         True,
     )
     assert len(model.seen) == 1
+
+
+def test_fakes_import_without_pytest() -> None:
+    # The UI container has no dev packages: importing pytest there = ModuleNotFoundError.
+    # Loaded the way pytest loads it (tests/ on sys.path): a third-party package installs its
+    # own top-level `tests` in site-packages, so `import tests.fakes` would find that one.
+    code = 'import sys; sys.modules["pytest"] = None; import fakes; print("ok")'
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": f"{ROOT / 'tests'}{os.pathsep}{ROOT}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"

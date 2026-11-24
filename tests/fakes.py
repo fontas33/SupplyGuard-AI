@@ -1,14 +1,15 @@
 """Fakes of every Protocol in app/contracts.py, on the REAL support-data/ files (test-only code).
 Owner: Workflow.
 
-Same signatures as the real tools (rules 43, 73), same shared rules (match_suppliers,
-can_see_document, can_see_case: rule 60), so a fake is never stricter or looser than the real
+Same signatures as the real tools, same shared rules (match_suppliers, can_see_document,
+can_see_case: one function for fake and real), so a fake is never stricter or looser than the real
 tool. When a real tool arrives, the caller changes one line.
 
     procurement = FakeProcurement()       # MCP reads + execute (idempotency in a dict)
     bridge = FakeBridge()                 # for the UI: a ready MC-17 card, no LangGraph
 
-Tests that need the data use `pytestmark = needs_support_data` (skip with a hint, rule 81).
+No pytest import here: the UI loads FakeBridge in Docker without dev packages. Tests that
+need the data use `pytestmark = needs_support_data` from tests/markers.py (skip with a hint).
 CSV files are CRLF as delivered: always read with newline="" (csv) or splitlines().
 """
 
@@ -25,7 +26,6 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -94,7 +94,6 @@ DATA_HINT = (
     f"support-data/ not found at {SUPPORT_DATA}: it is part of the repo "
     "(git checkout develop -- support-data) and must stay unchanged."
 )
-needs_support_data = pytest.mark.skipif(not SUPPORT_DATA.is_dir(), reason=DATA_HINT)
 
 
 def _data_dir(data_dir: Path) -> Path:
@@ -256,7 +255,7 @@ def _parse_document(path: Path) -> _Doc:
 class FakeRetriever:
     """DocumentRetriever on documents/**/*.md. Deterministic keyword score instead of vectors.
 
-    The scope filter runs BEFORE scoring, in code (rule 21): a document the user may not see
+    The scope filter runs BEFORE scoring, in code, not in a prompt: a document the user may not see
     is never scored, never returned.
     """
 
@@ -390,7 +389,7 @@ class FakeProcurement:
         idempotency_key: str,
         approved_by: list[str],
     ) -> ActionResult:
-        # Guard clauses first (rule 36): no approval = programming error, never a silent write.
+        # Guard clauses first: no approval = programming error, never a silent write.
         if not approval_id.strip():
             raise ValueError("execute without approval_id: pass the approved payload_hash")
         if not approved_by or not all(u.strip() for u in approved_by):
@@ -710,6 +709,8 @@ class FakeBridge:
     decide(FC approve) -> Done(executed) through FakeProcurement (idempotency keys)
     decide(change)     -> Approval with the changed action, NEW hash, approvals reset
     Wrong role / stale hash -> the same card with card.error (never an exception).
+    A user who may not see the case (can_see_case) -> BridgeError, checked first.
+    change after an executed step -> BridgeError (only Retry).
     """
 
     data_dir: Path = SUPPORT_DATA
@@ -757,7 +758,7 @@ class FakeBridge:
         return self._card(case_id)
 
     def answer(self, user: UserContext, case_id: str, answers: Mapping[str, str | None]) -> Outcome:
-        state = self._case(case_id)
+        state = self._visible(user, case_id)
         if state.status != "question" or state.question is None:
             raise BridgeError(f"case {case_id} is not waiting for an answer")
         allowed = {c.supplier_id for c in state.question.clarification.supplier_candidates}
@@ -767,7 +768,13 @@ class FakeBridge:
         return self._card(case_id)
 
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
-        state = self._case(case_id)
+        state = self._visible(user, case_id)
+        executed = [r for r in (state.done.results if state.done else []) if r.success]
+        if decision.decision == "change" and executed:
+            raise BridgeError(
+                f"case {case_id}: {len(executed)} step(s) already executed, the plan cannot change",
+                hint="a change = new hash = new idempotency keys = double execution; use Retry",
+            )
         if state.status != "approval" or state.approval is None:
             raise BridgeError(f"case {case_id} has no approval card waiting")
         card = state.approval.card
@@ -828,7 +835,7 @@ class FakeBridge:
         )
 
     def get_pending(self, user: UserContext, case_id: str) -> Question | Approval | Retry | None:
-        state = self._case(case_id)
+        state = self._visible(user, case_id)
         if state.status == "question":
             return state.question
         if state.status == "approval":
@@ -839,7 +846,7 @@ class FakeBridge:
         return self.store.list_cases(user)
 
     def explain(self, user: UserContext, case_id: str) -> Explanation:
-        state = self._case(case_id)
+        state = self._visible(user, case_id)
         waiting: WaitingFor | None = None
         if state.status == "question":
             waiting = "clarification"
@@ -859,6 +866,16 @@ class FakeBridge:
         state = self.cases.get(case_id)
         if state is None:
             raise BridgeError(f"unknown case {case_id}", hint="call start() first")
+        return state
+
+    def _visible(self, user: UserContext, case_id: str) -> _FakeCase:
+        """Access check FIRST, in code, before anything is read or changed (can_see_case)."""
+        state = self._case(case_id)
+        if not can_see_case(user, state.user.user_id):
+            raise BridgeError(
+                f"case {case_id} is not visible to {user.user_id} ({user.role.value})",
+                hint="only its creator or a case-wide role (PM, coordinator, FC, FD) may open it",
+            )
         return state
 
     def _card(self, case_id: str, actions: list[ProcurementAction] | None = None) -> Approval:

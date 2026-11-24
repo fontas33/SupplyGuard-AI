@@ -143,7 +143,7 @@ class UserContext(BaseModel):
 
 
 def can_see_document(user: UserContext, access_scope: AccessScope) -> bool:
-    """The access rule for documents, in code (rule 21). Every retriever calls this one."""
+    """The access rule for documents, in code, not in a prompt. Every retriever calls this."""
     return access_scope in user.document_scopes
 
 
@@ -330,7 +330,7 @@ class SupplierCandidate(BaseModel):
 def match_suppliers(text: str, suppliers: Iterable[SupplierCandidate]) -> list[SupplierCandidate]:
     """Supplier text -> candidates: 0 (unknown), 1 (resolved) or many (ask the user).
 
-    The ONE matching rule (rule 60): real and fake resolve_supplier both call it.
+    The ONE matching rule (same in fake and real tool): both resolve_supplier call it.
     Exact id ('S001') wins, then the exact name, then every word of the text as a whole word
     of the name ('Atlas' -> Atlas Components AND Atlas Logistik GmbH). Case-insensitive.
     """
@@ -454,7 +454,7 @@ class Impact(BaseModel):
     # that scope.
     penalty_exposure_eur: Money
     # At-risk orders due between the first stockout and the delayed arrival: the ones that
-    # actually miss their date. Optional with a safe default (rule 41).
+    # actually miss their date. Optional with a safe default: breaks no other role.
     shortage_window_order_ids: list[str] = Field(default_factory=list)
 
 
@@ -529,7 +529,7 @@ def payload_hash(actions: Sequence[ProcurementAction]) -> str:
 
 
 def make_idempotency_key(case_id: str, approved_hash: str, step: int) -> str:
-    """The ONE place that builds the idempotency key: 'case_id:hash[:12]:step' (rule 38).
+    """The ONE place that builds the idempotency key: 'case_id:hash[:12]:step' (one way only).
 
     step = index of the action in the approved plan. Same plan after a restart = same keys;
     a changed plan = new hash = new keys.
@@ -615,7 +615,11 @@ class PlanChange(BaseModel):
 
 
 class ApprovalDecision(BaseModel):
-    """The answer to an approval card. user_id and role come from the login, not the chat."""
+    """The answer to an approval card. user_id and role come from the login, not the chat.
+
+    'change' only BEFORE any step runs. Once a step is executed, the only way on is Retry: a
+    change = new hash = new idempotency keys = the executed steps would run twice.
+    """
 
     decision: Literal["approve", "reject", "change"]
     user_id: str
@@ -634,7 +638,7 @@ class ApprovalDecision(BaseModel):
 
 
 class ActionResult(BaseModel):
-    """What a write tool returns. The trace reads the flags, never the message (rule 66)."""
+    """What a write tool returns. The trace reads the flags, never the message (wording varies)."""
 
     op: ActionOp
     idempotency_key: str
@@ -645,7 +649,7 @@ class ActionResult(BaseModel):
 
 
 class TraceStep(BaseModel):
-    """One line of 'what did you do?'. Every node appends its own step(s) (rules 34, 101)."""
+    """One line of 'what did you do?'. Every node appends its own step(s); explain reads them."""
 
     node: str = Field(description="Node that wrote the step, e.g. 'challenge'")
     summary: str = Field(description="What happened, one line")
@@ -684,13 +688,13 @@ class IncidentState(TypedDict, total=False):
     approvers: list[str]
     results: list[ActionResult]
     report: IncidentReport | None
-    # operator.add APPENDS: a node returns ONLY its new step(s), never old list + new (rule 26).
+    # operator.add APPENDS: a node returns ONLY its new step(s), never old list + new (doubles).
     trace: Annotated[list[TraceStep], operator.add]
 
 
 # ---------------------------------------------------------------------------
-# 8. Tool Protocols. Fakes in tests/fakes.py have the same signatures (rules 43, 73).
-#    Call them with keyword arguments (rule 37).
+# 8. Tool Protocols. Fakes in tests/fakes.py have the same signatures (swap = one line).
+#    Call them with keyword arguments (positional = wrong value in the wrong field).
 # ---------------------------------------------------------------------------
 
 
@@ -850,10 +854,10 @@ class AuditEvent(BaseModel):
 
 
 class CaseStore(Protocol):
-    """Platform (Postgres). Writes happen in nodes AFTER the interrupt (rule 28)."""
+    """Platform (Postgres). Writes happen in nodes AFTER the interrupt (resume reruns the node)."""
 
     def create_case(self, case: IncidentCase, *, title: str) -> CaseSummary:
-        """New case. An existing case_id is an error, never a silent overwrite (rule 47)."""
+        """New case. An existing case_id is an error, never a silent overwrite."""
         ...
 
     def set_status(
@@ -936,7 +940,7 @@ ExplainStatus = Literal["waiting", "executed", "failed", "rejected", "answered",
 
 
 class Explanation(BaseModel):
-    """'What did you do?' built from the trace by code, no LLM (rule 101)."""
+    """'What did you do?' built from the trace by code, no LLM (it could invent steps)."""
 
     kind: Literal["explanation"] = "explanation"
     case_id: str
@@ -947,7 +951,11 @@ class Explanation(BaseModel):
 
 
 class WorkflowBridgeProtocol(Protocol):
-    """What app/ui/ calls. Every method takes the logged-in user (role and scopes from login)."""
+    """What app/ui/ calls. Every method takes the logged-in user (role and scopes from login).
+
+    Every method with a case_id checks can_see_case FIRST; a user who may not see the case gets
+    BridgeError with a hint, before anything is read or changed.
+    """
 
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
         """New case with a new case_id (the UI creates it). A case_id in use = BridgeError."""
@@ -958,7 +966,8 @@ class WorkflowBridgeProtocol(Protocol):
         ...
 
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
-        """Approve / reject / change. Returns the next Approval when another role must approve."""
+        """Approve / reject / change. Returns the next Approval when another role must approve.
+        'change' after an executed step = BridgeError (only Retry: no new hash, no new keys)."""
         ...
 
     def get_pending(self, user: UserContext, case_id: str) -> Question | Approval | Retry | None:
@@ -970,5 +979,5 @@ class WorkflowBridgeProtocol(Protocol):
         ...
 
     def explain(self, user: UserContext, case_id: str) -> Explanation:
-        """Read-only follow-up: never starts a new case (rule 102)."""
+        """Read-only follow-up: never starts a new case."""
         ...
