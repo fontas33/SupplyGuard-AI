@@ -65,8 +65,9 @@ docker compose run --rm --build seed
   Οι τιμές μένουν όπως παραδόθηκαν: κενό κείμενο = `''` (όχι `NULL`), και το `SUM()` σε ακέραιες
   στήλες επιστρέφει `Decimal`.
 - `documents`: τα **έγγραφα** του `support-data/documents/` στη συλλογή `sg_documents` του pgvector
-  (`scripts/ingest_documents.py`). Χρειάζεται τα Azure embedding keys στο `.env`. Ξαναχτίζεται σε
-  κάθε εκτέλεση (δεν το γράφει η εφαρμογή) και ελέγχει το πλήθος των chunks.
+  **και** του ChromaDB, με τα ίδια vectors (`scripts/ingest_documents.py`). Χρειάζεται τα Azure
+  embedding keys στο `.env`. Ξαναχτίζεται σε κάθε εκτέλεση (δεν το γράφει η εφαρμογή) και ελέγχει
+  το πλήθος των chunks.
 - `memories`: τις 40 εγκεκριμένες **μνήμες παλιών cases** (`approved_incident_memories.jsonl`) στη
   συλλογή `sg_memories` του pgvector (`scripts/ingest_memories.py`). Δεν σβήνει ποτέ όσες έσωσε η
   εφαρμογή (`save_summary`), εκτός με `--reset`.
