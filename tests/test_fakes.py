@@ -7,12 +7,16 @@ changed (test_platform catches that) or a fake filters differently from the real
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
 import pytest
 from fakes import (
+    ROOT,
     SUPPORT_DATA,
     FakeBridge,
     FakeCaseMemory,
@@ -25,10 +29,10 @@ from fakes import (
     fake_extract_model,
     load_users,
     looks_like_injection,
-    needs_support_data,
     read_csv,
     scenario_date,
 )
+from markers import needs_support_data
 
 from app.contracts import (
     Approval,
@@ -443,3 +447,20 @@ def test_fake_extract_model_gives_structured_output() -> None:
         True,
     )
     assert len(model.seen) == 1
+
+
+def test_fakes_import_without_pytest() -> None:
+    # The UI container has no dev packages: importing pytest there = ModuleNotFoundError.
+    # Loaded the way pytest loads it (tests/ on sys.path): a third-party package installs its
+    # own top-level `tests` in site-packages, so `import tests.fakes` would find that one.
+    code = 'import sys; sys.modules["pytest"] = None; import fakes; print("ok")'
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": f"{ROOT / 'tests'}{os.pathsep}{ROOT}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"

@@ -8,7 +8,8 @@ tool. When a real tool arrives, the caller changes one line.
     procurement = FakeProcurement()       # MCP reads + execute (idempotency in a dict)
     bridge = FakeBridge()                 # for the UI: a ready MC-17 card, no LangGraph
 
-Tests that need the data use `pytestmark = needs_support_data` (skip with a hint, rule 81).
+No pytest import here: the UI loads FakeBridge in Docker without dev packages. Tests that
+need the data use `pytestmark = needs_support_data` from tests/markers.py (skip with a hint).
 CSV files are CRLF as delivered: always read with newline="" (csv) or splitlines().
 """
 
@@ -25,7 +26,6 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -94,7 +94,6 @@ DATA_HINT = (
     f"support-data/ not found at {SUPPORT_DATA}: it is part of the repo "
     "(git checkout develop -- support-data) and must stay unchanged."
 )
-needs_support_data = pytest.mark.skipif(not SUPPORT_DATA.is_dir(), reason=DATA_HINT)
 
 
 def _data_dir(data_dir: Path) -> Path:
