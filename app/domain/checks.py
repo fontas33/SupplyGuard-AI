@@ -29,6 +29,7 @@ SUPPLIERS = "structured/suppliers.csv"
 INVENTORY = "structured/inventory.csv"
 GRAPH_UPSTREAM = "graph/rel_sources_from.csv"
 POLICIES = "config/policies.json"
+EXTERNAL_INFO = "mcp:external-info"  # evidence prefix of a RiskFeed alert, + "#<region>"
 
 
 @dataclass(frozen=True)
@@ -122,8 +123,12 @@ def check_shared_upstream(offer: SupplierOffer, ctx: ChallengeContext) -> Challe
     offer_up = ctx.upstream.get(offer.supplier_id)
     if delayed_up is None or offer_up != delayed_up:
         return None
+    # a.text is third-party data (possible prompt injection): never copied into the message.
+    # The UI shows it from the evidence id; the message names only region, severity, topic.
     high = [a for a in ctx.alerts if a.severity == "high"]
-    alert_text = "".join(f" External feed ({a.region}, high): {a.text}" for a in high)
+    alert_text = "".join(
+        f" External feed: {a.severity} alert for {a.region} ({a.topic})." for a in high
+    )
     return ChallengeFinding(
         severity="warn",
         check="shared_upstream",
@@ -134,6 +139,7 @@ def check_shared_upstream(offer: SupplierOffer, ctx: ChallengeContext) -> Challe
         evidence_ids=[
             row_ref(GRAPH_UPSTREAM, offer.supplier_id),
             row_ref(GRAPH_UPSTREAM, ctx.delayed_supplier_id),
+            *dict.fromkeys(f"{EXTERNAL_INFO}#{a.region}" for a in high),
         ],
     )
 
@@ -255,41 +261,60 @@ def _purchase_findings(
     return found
 
 
-def _transfer_findings(action: StockTransfer, ctx: ChallengeContext) -> list[ChallengeFinding]:
-    """Fail-closed: no stock data for the source location = block, never a silent pass."""
-    evidence = [row_ref(INVENTORY, f"{action.component_id}:{action.from_location}")]
-    available = ctx.usable.get(action.from_location)
+def _transfer_findings(
+    component_id: str, from_location: str, qty: int, ctx: ChallengeContext
+) -> list[ChallengeFinding]:
+    """One source location: qty = the SUM of every transfer out of it in the option.
+
+    Fail-closed: no stock data for the source location = block, never a silent pass.
+    """
+    evidence = [row_ref(INVENTORY, f"{component_id}:{from_location}")]
+    available = ctx.usable.get(from_location)
     if available is None:
         return [
             ChallengeFinding(
                 severity="block",
                 check="usable_stock",
                 message=(
-                    f"transfer {action.qty:,} from {action.from_location}: no stock data for "
-                    f"{action.from_location}, so the transfer cannot be checked. Pick a location "
+                    f"transfer {qty:,} from {from_location}: no stock data for "
+                    f"{from_location}, so the transfer cannot be checked. Pick a location "
                     "with inventory data."
                 ),
                 evidence_ids=evidence,
             )
         ]
-    if available >= action.qty:
+    if available >= qty:
         return []
     return [
         ChallengeFinding(
             severity="block",
             check="usable_stock",
-            message=(
-                f"transfer {action.qty:,} from {action.from_location}: usable is {available:,}."
-            ),
+            message=f"transfer {qty:,} from {from_location}: usable is {available:,}.",
             evidence_ids=evidence,
         )
     ]
+
+
+def _transfer_totals(option: RecoveryOption) -> dict[tuple[str, str], int]:
+    """(component_id, from_location) -> total qty of all transfers out of it, first-seen order.
+
+    Two transfers of 500 from a location with 800 usable are each fine alone, but together
+    they move 1,000: the check must see the sum.
+    """
+    totals: dict[tuple[str, str], int] = {}
+    for action in option.actions:
+        if isinstance(action, StockTransfer):
+            key = (action.component_id, action.from_location)
+            totals[key] = totals.get(key, 0) + action.qty
+    return totals
 
 
 def option_findings(
     option: RecoveryOption, offers: Sequence[SupplierOffer], ctx: ChallengeContext
 ) -> list[ChallengeFinding]:
     """Every check of an option: its purchases, transfers, cost and evidence. Blocks first.
+
+    Transfers are checked per source location on their SUM (one finding per location).
 
     Run again after every change of supplier / qty / price (a changed plan is a new plan).
     """
@@ -298,7 +323,7 @@ def option_findings(
     for action in option.actions:
         if isinstance(action, CreatePO):
             found += _purchase_findings(action, by_id, ctx)
-        elif isinstance(action, StockTransfer):
-            found += _transfer_findings(action, ctx)
+    for (component_id, location), qty in _transfer_totals(option).items():
+        found += _transfer_findings(component_id, location, qty, ctx)
     found += [f for f in (check_cost_cap(option, ctx), check_evidence(option)) if f is not None]
     return sorted(found, key=lambda f: f.severity != "block")

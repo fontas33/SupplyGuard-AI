@@ -141,7 +141,8 @@ def test_residual_is_named_with_d_and_e_on_plan_1_only() -> None:
 def test_plan_2_carries_the_shared_upstream_warning() -> None:
     risks = " ".join(plans()["plan_2"].risks)
     assert "S005 Delta Micro Systems shares upstream U01 with S001" in risks
-    assert "Veltro" in risks  # the high TW alert of the external feed
+    assert "External feed: high alert for TW (wafer supply)." in risks
+    assert "Veltro" not in risks  # third-party alert text is never copied into the plan
     assert "shares upstream" not in " ".join(plans()["plan_1"].risks)
 
 
@@ -190,3 +191,27 @@ def test_independent_upstream_beats_a_cheaper_shared_one() -> None:
     assert [o.supplier_id for o in eligible_offers(inputs)] == ["S004", "S005"]
     plan_1 = build_options(inputs)[0]
     assert [a.supplier_id for a in plan_1.actions if isinstance(a, CreatePO)] == ["S004"]
+
+
+# --- C: smallest qty with the same uncovered --------------------------------------------------
+
+
+def _purchases(option: RecoveryOption) -> dict[str, int]:
+    return {a.supplier_id: a.qty for a in option.actions if isinstance(a, CreatePO)}
+
+
+def test_no_open_pos_delta_buys_1950_not_2350_and_400_stay_uncovered() -> None:
+    plan_2 = {o.option_id: o for o in build_options(mc17_inputs(open_pos=[]))}["plan_2"]
+    # min(capacity, missing) would be 2,350; the last 400 would arrive too late to cover
+    # anything, so 1,950 leaves the same 400 uncovered for less money.
+    assert _purchases(plan_2) == {"S004": 3000, "S005": 1950}
+    assert plan_2.uncovered_units == 400
+
+
+def test_golden_purchases_unchanged_cordillera_3000_delta_850() -> None:
+    assert _purchases(plans()["plan_1"]) == {"S004": 3000}
+    assert _purchases(plans()["plan_2"]) == {"S004": 3000, "S005": 850}
+    assert plans()["plan_1"].recovery_cost_eur == Decimal("30378.00")
+    assert plans()["plan_1"].uncovered_units == 850
+    assert plans()["plan_2"].recovery_cost_eur == Decimal("39218.00")
+    assert plans()["plan_2"].uncovered_units == 0

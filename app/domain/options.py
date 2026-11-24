@@ -264,14 +264,45 @@ def _missing(blocks: Sequence[Block], inputs: OptionInputs) -> int:
     )
 
 
+def _smallest_qty(
+    blocks: Sequence[Block], offer: SupplierOffer, missing: int, inputs: OptionInputs
+) -> int:
+    """The SMALLEST qty that covers as much as the upper bound max(min(capacity, missing), MOQ).
+
+    'Still missing' is counted over the whole window, but an order only arrives after its lead
+    time: the units it brings for days already short are no use, so buying all of 'missing'
+    can buy units that cover nothing (MC-17 with no open POs: Delta 2,350 and 1,950 both leave
+    400 uncovered). We keep the uncovered of the upper bound and look for the lowest qty in
+    [MOQ, upper bound] with that same uncovered.
+
+    uncovered(qty) never increases as qty grows (more units can only cover more), so the
+    qtys with the target uncovered form one range [answer, upper bound]: binary search finds
+    its start in O(log n) calls of uncovered_units.
+    """
+    high = max(min(offer.monthly_capacity_units, missing), offer.moq_units)
+
+    def uncovered(qty: int) -> int:
+        return _missing([*blocks, purchase_block(offer, qty, inputs)], inputs)
+
+    target = uncovered(high)
+    low = offer.moq_units
+    while low < high:
+        mid = (low + high) // 2
+        if uncovered(mid) == target:
+            high = mid
+        else:
+            low = mid + 1
+    return high
+
+
 def _fill(blocks: list[Block], offers: Sequence[SupplierOffer], inputs: OptionInputs) -> None:
-    """Greedy C: qty = min(capacity, still missing), at least the MOQ, in the given order."""
+    """Greedy C, in the given order: for each offer the smallest qty (>= MOQ, <= capacity)
+    that leaves as few units uncovered as min(capacity, still missing) would (_smallest_qty)."""
     for offer in offers:
         missing = _missing(blocks, inputs)
         if missing <= 0:
             return
-        qty = max(min(offer.monthly_capacity_units, missing), offer.moq_units)
-        blocks.append(purchase_block(offer, qty, inputs))
+        blocks.append(purchase_block(offer, _smallest_qty(blocks, offer, missing, inputs), inputs))
 
 
 # --- options ----------------------------------------------------------------------------------
