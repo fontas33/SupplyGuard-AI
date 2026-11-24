@@ -145,15 +145,20 @@ def test_bom_lines_mc17_carry_the_qty_per_unit() -> None:
     assert {b.component_id for b in lines} == {"MC-17"}  # exact, not MC-170..179
 
 
-def test_bom_lines_match_the_erp_bom_csv() -> None:
+def test_whole_bom_of_the_graph_matches_the_erp_bom_csv() -> None:
+    # Every line, not only MC-17: graph USED_IN (Neo4j seed) vs ERP bill_of_materials.csv.
     from_csv = sorted(
         (r["product_id"], r["component_id"], int(r["qty_per_unit"]))
         for r in read_csv(SUPPORT_DATA, "structured/bill_of_materials.csv")
-        if r["component_id"] == "MC-17"
     )
-    from_graph = [
-        (b.product_id, b.component_id, b.qty_per_unit) for b in FakeGraph().bom_lines("MC-17")
-    ]
+    graph = FakeGraph()
+    components = sorted({r[":START_ID(Component)"] for r in graph.used_in})
+    from_graph = sorted(
+        (b.product_id, b.component_id, b.qty_per_unit)
+        for c in components
+        for b in graph.bom_lines(c)
+    )
+    assert len(from_csv) == 616  # guard: the whole BOM, not a filtered part
     assert from_graph == from_csv
 
 
