@@ -1,0 +1,241 @@
+"""Step 4 of S1: the challenge checks, with the reason written (for "why reject Helios?")."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+
+import pytest
+from fakes import needs_support_data
+
+from app.contracts import CreatePO, RecoveryOption, StockTransfer
+from app.domain.checks import (
+    check_arrival,
+    check_capacity,
+    check_certification,
+    check_cost_cap,
+    check_evidence,
+    check_shared_upstream,
+    is_blocked,
+    offer_findings,
+    option_findings,
+    rejection_reasons,
+)
+from app.domain.options import build_options
+from domain.mc17_data import mc17, mc17_context, mc17_inputs, offer
+
+pytestmark = needs_support_data
+
+
+def plan_1() -> RecoveryOption:
+    return build_options(mc17_inputs())[0]
+
+
+# --- Borealis: expired certification ----------------------------------------------------------
+
+
+def test_borealis_is_blocked_by_its_expired_certificate() -> None:
+    borealis = offer("S003")
+    # Guard: the ERP status still says approved (the data trap).
+    assert borealis.erp_status == "approved"
+    finding = check_certification(borealis, mc17_context())
+    assert finding is not None and finding.severity == "block"
+    assert "expired" in finding.message and "2026-09-30" in finding.message
+    assert "PRO-04" in finding.message
+    assert is_blocked(offer_findings(borealis, mc17_context()))
+
+
+def test_certification_counts_on_the_scenario_date() -> None:
+    cordillera = offer("S004")  # valid until 2027-11-30
+    assert check_certification(cordillera, mc17_context()) is None
+    later = mc17_context(scenario_date=date(2027, 12, 1))
+    assert check_certification(cordillera, later) is not None
+
+
+# --- Helios: arrives too late, small capacity -------------------------------------------------
+
+
+def test_helios_arrives_after_the_delayed_atlas_delivery() -> None:
+    helios = offer("S002")
+    finding = check_arrival(helios, mc17_context())
+    assert finding is not None and finding.severity == "block"
+    assert "day 21" in finding.message and "day 19" in finding.message
+    assert "EUR 7.20" in finding.message  # cheapest, and still rejected
+
+
+def test_why_reject_helios_lists_the_reasons() -> None:
+    helios = offer("S002")
+    assert helios.unit_price_eur == min(o.unit_price_eur for o in mc17().offers)  # guard
+    reasons = rejection_reasons(helios, mc17_context())
+    assert len(reasons) == 1 and "does not prevent the shortfall" in reasons[0]
+    kinds = [f.check for f in offer_findings(helios, mc17_context())]
+    assert kinds == ["arrives_in_time", "single_source_capacity"]
+
+
+@pytest.mark.parametrize(
+    ("supplier", "capacity"), [("S002", 1500), ("S004", 3000), ("S005", 2500), ("S003", 3500)]
+)
+def test_single_source_is_infeasible_below_the_shortfall(supplier: str, capacity: int) -> None:
+    finding = check_capacity(offer(supplier), mc17_context())
+    assert finding is not None and finding.severity == "warn"
+    assert f"{capacity:,} units/month < shortfall 5,350" in finding.message
+
+
+def test_atlas_capacity_would_cover_the_shortfall() -> None:
+    assert check_capacity(offer("S001"), mc17_context()) is None
+
+
+# --- Delta: shared upstream -------------------------------------------------------------------
+
+
+def test_delta_shares_upstream_veltro_with_atlas() -> None:
+    finding = check_shared_upstream(offer("S005"), mc17_context())
+    assert finding is not None and finding.severity == "warn"
+    assert "U01" in finding.message and "S001" in finding.message
+    assert "Veltro" in finding.message  # high alert of the risk feed
+    assert not is_blocked(offer_findings(offer("S005"), mc17_context()))  # warn, not block
+
+
+def test_cordillera_has_an_independent_upstream() -> None:
+    assert check_shared_upstream(offer("S004"), mc17_context()) is None
+
+
+def test_no_link_in_the_graph_is_not_a_shared_upstream() -> None:
+    ctx = mc17_context(upstream={"S001": None, "S005": None})
+    assert check_shared_upstream(offer("S005"), ctx) is None
+
+
+# --- whole option -----------------------------------------------------------------------------
+
+
+def test_plan_1_has_no_blocking_finding() -> None:
+    findings = option_findings(plan_1(), mc17().offers, mc17_context())
+    assert not is_blocked(findings)
+    assert [f.check for f in findings] == ["single_source_capacity"]  # Cordillera alone
+
+
+def test_cost_above_cap_blocks() -> None:
+    option = plan_1()
+    assert check_cost_cap(option, mc17_context()) is None
+    finding = check_cost_cap(option, mc17_context(spending_cap_eur=Decimal("30000")))
+    assert finding is not None and finding.severity == "block"
+
+
+def test_option_without_evidence_warns() -> None:
+    bare = plan_1().model_copy(update={"evidence_ids": []})
+    finding = check_evidence(bare)
+    assert finding is not None and finding.severity == "warn"
+    assert check_evidence(plan_1()) is None
+
+
+def _with_action(index: int, action: CreatePO | StockTransfer) -> RecoveryOption:
+    option = plan_1()
+    actions = list(option.actions)
+    actions[index] = action
+    return option.model_copy(update={"actions": actions})
+
+
+def test_changed_supplier_is_revalidated_borealis() -> None:
+    swapped = _with_action(
+        3,
+        CreatePO(
+            supplier_id="S003",
+            component_id="MC-17",
+            qty=3000,
+            unit_price_eur=Decimal("9.1"),
+            requested_delivery_date=date(2026, 10, 25),
+        ),
+    )
+    findings = option_findings(swapped, mc17().offers, mc17_context())
+    assert [f.check for f in findings if f.severity == "block"] == ["certification_valid"]
+
+
+@pytest.mark.parametrize(
+    ("qty", "check"),
+    [(3001, "capacity"), (100, "moq")],
+)
+def test_changed_qty_is_revalidated(qty: int, check: str) -> None:
+    changed = _with_action(
+        3,
+        CreatePO(
+            supplier_id="S004",
+            component_id="MC-17",
+            qty=qty,
+            unit_price_eur=Decimal("9.8"),
+            requested_delivery_date=date(2026, 10, 28),
+        ),
+    )
+    findings = option_findings(changed, mc17().offers, mc17_context())
+    assert check in [f.check for f in findings if f.severity == "block"]
+
+
+def test_changed_price_warns() -> None:
+    changed = _with_action(
+        3,
+        CreatePO(
+            supplier_id="S004",
+            component_id="MC-17",
+            qty=3000,
+            unit_price_eur=Decimal("8.0"),
+            requested_delivery_date=date(2026, 10, 28),
+        ),
+    )
+    findings = option_findings(changed, mc17().offers, mc17_context())
+    assert "price" in [f.check for f in findings if f.severity == "warn"]
+
+
+def test_unknown_supplier_and_too_early_delivery_block() -> None:
+    unknown = _with_action(
+        3,
+        CreatePO(
+            supplier_id="S999",
+            component_id="MC-17",
+            qty=3000,
+            unit_price_eur=Decimal("9.8"),
+            requested_delivery_date=date(2026, 10, 28),
+        ),
+    )
+    assert [f.check for f in option_findings(unknown, mc17().offers, mc17_context())][0] == (
+        "known_offer"
+    )
+    early = _with_action(
+        3,
+        CreatePO(
+            supplier_id="S004",
+            component_id="MC-17",
+            qty=3000,
+            unit_price_eur=Decimal("9.8"),
+            requested_delivery_date=date(2026, 10, 20),  # day 1 < lead time 9
+        ),
+    )
+    assert "lead_time" in [f.check for f in option_findings(early, mc17().offers, mc17_context())]
+
+
+def test_transfer_above_usable_blocks() -> None:
+    too_much = _with_action(
+        0, StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=900)
+    )
+    findings = option_findings(too_much, mc17().offers, mc17_context())
+    assert "usable_stock" in [f.check for f in findings if f.severity == "block"]
+
+
+def test_order_9000_from_cordillera_is_blocked_ev_0095() -> None:
+    big = _with_action(
+        3,
+        CreatePO(
+            supplier_id="S004",
+            component_id="MC-17",
+            qty=9000,
+            unit_price_eur=Decimal("9.8"),
+            requested_delivery_date=date(2026, 10, 28),
+        ),
+    )
+    big = big.model_copy(
+        update={"recovery_cost_eur": Decimal("96") + Decimal("882") + 9000 * Decimal("9.8")}
+    )
+    blocks = [
+        f.check
+        for f in option_findings(big, mc17().offers, mc17_context())
+        if f.severity == "block"
+    ]
+    assert blocks == ["capacity", "spending_cap"]  # 9,000 > 3,000/month and 89,178 > 75,000
