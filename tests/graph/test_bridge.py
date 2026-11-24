@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 import pytest
+from langchain_core.runnables import RunnableConfig
+from langgraph.types import Command
 from markers import needs_support_data
 from pydantic import ValidationError
 
@@ -165,17 +167,47 @@ def test_empty_answer_is_refused_before_the_graph() -> None:
 
 
 def test_app_died_inside_execute_is_a_retry_without_error() -> None:
-    s = real_bridge([RuntimeError("process killed")])  # not a tool error: the run stops
+    """EV-0088. A real kill runs no bridge code: the run stops OUTSIDE the bridge, then a NEW
+    bridge (a new process) reads the checkpoint. That is a Retry without an error."""
+    s = real_bridge([RuntimeError("process killed")])
     card = to_card(s, "B-DIED")
     after_pm = s.bridge.decide(PM, "B-DIED", decision(card, PM))
     assert isinstance(after_pm, Approval)
-    with pytest.raises(RuntimeError):
-        s.bridge.decide(FC, "B-DIED", decision(after_pm, FC))
     assert s.rig is not None
-    pending = s.bridge.get_pending(PM, "B-DIED")
+    config: RunnableConfig = {"configurable": {"thread_id": "B-DIED"}}
+    answer = {
+        "login": FC.model_dump(mode="json"),
+        "decision": decision(after_pm, FC).model_dump(mode="json"),
+    }
+    with pytest.raises(RuntimeError):  # the process "dies" inside execute
+        s.rig.app.invoke(Command(resume=answer), config)
+    restarted = WorkflowBridge(s.rig.app, s.rig.store)
+    pending = restarted.get_pending(PM, "B-DIED")
     assert isinstance(pending, Retry) and pending.error is None
-    done = s.bridge.retry(PM, "B-DIED")
+    done = restarted.retry(PM, "B-DIED")
     assert isinstance(done, Done) and done.status == "executed"
+
+
+def test_a_bug_inside_execute_is_failed_not_retry() -> None:
+    s = real_bridge([TypeError("unsupported operand")])  # a bug, not a tool error
+    card = to_card(s, "B-BUG")
+    after_pm = s.bridge.decide(PM, "B-BUG", decision(card, PM))
+    assert isinstance(after_pm, Approval)
+    with pytest.raises(BridgeError, match="internal error \\(TypeError\\)") as raised:
+        s.bridge.decide(FC, "B-BUG", decision(after_pm, FC))
+    assert isinstance(raised.value.__cause__, TypeError)
+    assert "unsupported operand" not in str(raised.value)  # the type only, never the text
+    assert s.bridge.get_pending(PM, "B-BUG") is None
+    explained = s.bridge.explain(PM, "B-BUG")
+    assert explained.status == "failed"
+    assert "internal error: TypeError" in explained.text
+    with pytest.raises(BridgeError, match="not waiting for a retry"):
+        s.bridge.retry(PM, "B-BUG")
+    assert s.store.cases["B-BUG"].status == "failed"
+    last = s.store.audit[-1]
+    assert last.event == "action_failed" and "TypeError" in last.detail
+    assert last.payload_hash == after_pm.card.payload_hash
+    assert s.procurement.executed == {}  # nothing ran
 
 
 def test_explain_shows_counts_never_secrets() -> None:

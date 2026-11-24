@@ -14,7 +14,8 @@ from langchain_core.runnables import RunnableConfig
 
 from app.contracts import IncidentState, ProcurementAction
 
-Ending = Literal["refused", "blocked", "rejected", "executed"]
+# failed = a bug (not a tool error) stopped the run: the bridge marks it, nothing resumes it.
+Ending = Literal["refused", "blocked", "rejected", "executed", "failed"]
 LastDecision = Literal["approve", "reject", "change"]
 
 
