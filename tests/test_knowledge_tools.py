@@ -12,9 +12,9 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from fakes import SUPPORT_DATA, FakeGraph, FakeInventory
 
 from app.contracts import GraphTools, InventoryTools
+from app.fakes import SUPPORT_DATA, FakeGraph, FakeInventory
 from app.knowledge.graph_tools import Neo4jGraphTools
 from app.knowledge.inventory_tools import PostgresInventoryTools
 
