@@ -3,7 +3,7 @@ Load the provided data package (support-data/) into the services. Owner: Platfor
 
     docker compose run --rm --build seed        # inside Docker (waits for the databases)
     uv run python scripts/seed.py               # from your laptop (services already up)
-    uv run python scripts/seed.py --reset       # wipe the graph first, then load
+    uv run python scripts/seed.py --reset       # wipe the graph and tables first, then load
 
 Safe to run again: the graph load uses MERGE and "IF NOT EXISTS", so a second run changes
 nothing. Each step checks what it loaded against the source files and fails loudly if they
@@ -12,6 +12,7 @@ differ.
 Steps today:
   graph  -> Neo4j, with the provided support-data/graph/load.cypher (LOAD CSV runs on the
             Neo4j server, which reads the CSVs from its /import folder: see docker-compose.yml)
+  tables -> PostgreSQL, one table per support-data/structured/*.csv (scripts/load_structured.py)
 Knowledge adds its steps here (operational tables in Postgres, documents in pgvector/ChromaDB),
 so the whole team keeps ONE command for the data.
 """
@@ -28,6 +29,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+from scripts.load_structured import step_tables  # noqa: E402
 
 GRAPH_DIR = ROOT / "support-data" / "graph"
 LOAD_CYPHER = GRAPH_DIR / "load.cypher"
@@ -153,6 +156,7 @@ def step_graph(reset: bool) -> None:
 # name -> (what it does, function). Knowledge appends its steps here.
 STEPS: dict[str, tuple[str, Callable[[bool], None]]] = {
     "graph": ("Neo4j graph from support-data/graph", step_graph),
+    "tables": ("PostgreSQL tables from support-data/structured", step_tables),
 }
 
 
