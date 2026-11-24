@@ -13,7 +13,7 @@ Steps today:
   graph  -> Neo4j, with the provided support-data/graph/load.cypher (LOAD CSV runs on the
             Neo4j server, which reads the CSVs from its /import folder: see docker-compose.yml)
   tables -> PostgreSQL, one table per support-data/structured/*.csv (scripts/load_structured.py)
-  documents -> pgvector collection sg_documents (scripts/ingest_documents.py; embedding calls)
+  documents -> pgvector + ChromaDB collection sg_documents (scripts/ingest_documents.py)
   memories -> pgvector collection sg_memories, the approved past cases (scripts/ingest_memories.py)
 Knowledge adds its steps here (operational tables in Postgres, documents in pgvector/ChromaDB),
 so the whole team keeps ONE command for the data.
@@ -165,7 +165,7 @@ def step_graph(reset: bool) -> None:
 STEPS: dict[str, tuple[str, Callable[[bool], None]]] = {
     "graph": ("Neo4j graph from support-data/graph", step_graph),
     "tables": ("PostgreSQL tables from support-data/structured", step_tables),
-    "documents": ("pgvector documents from support-data/documents", step_documents),
+    "documents": ("pgvector + ChromaDB documents from support-data/documents", step_documents),
     "memories": ("pgvector memories of approved past cases", step_memories),
 }
 
