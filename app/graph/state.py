@@ -12,7 +12,7 @@ from typing import Literal
 
 from langchain_core.runnables import RunnableConfig
 
-from app.contracts import IncidentState, ProcurementAction
+from app.contracts import ApprovalDecision, IncidentState, ProcurementAction
 
 # failed = a bug (not a tool error) stopped the run: the bridge marks it, nothing resumes it.
 Ending = Literal["refused", "blocked", "rejected", "executed", "failed"]
@@ -23,6 +23,9 @@ class WorkflowState(IncidentState, total=False):
     plan: list[ProcurementAction]  # the actions of the current card (changes edit these)
     chosen_option_id: str
     last_decision: LastDecision | None  # newest accepted decision on THIS card
+    # The approvals of THIS card exactly as given (login role, card hash): the last gate before
+    # a write (authorize_execution) re-checks THESE, not a list rebuilt from approvers (S3b A).
+    decisions: list[ApprovalDecision]
     execution_error: str | None  # the tool error of the last execute run (-> Retry)
     committed_eur: Decimal  # approved and executed so far in this case (cap: RT-07)
     ending: Ending  # how the case ended, for the report and the bridge

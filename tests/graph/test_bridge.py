@@ -33,8 +33,9 @@ from app.contracts import (
 )
 from app.fakes import FakeBridge, FakeCaseStore, FakeProcurement, load_users
 from app.graph.bridge import WorkflowBridge
-from app.graph.errors import refusal_reason
+from app.graph.errors import gate_reason, refusal_reason
 from app.graph.scope import PENALTY_HIDDEN
+from app.guardrails.approval import NotApprovable
 from graph.helpers import ATLAS_12, Rig, extract
 
 pytestmark = needs_support_data
@@ -402,6 +403,31 @@ def test_a_refusal_is_done_failed_in_both_bridges(make: Make) -> None:
     assert done.message == refusal_reason(0, card.card.actions[0].op, "no")
     assert s.bridge.get_pending(PM, "B-REF") is None  # nothing to retry
     assert s.store.cases["B-REF"].status == "failed"
+
+
+@BRIDGES
+def test_the_last_gate_blocks_the_same_way_in_both_bridges(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S3b (gamma): authorize_execution says no -> Done(failed) with ONE text (gate_reason) in
+    both bridges, nothing sent to the procurement system, never a Retry card."""
+    stop = NotApprovable([], "the stock changed since the approval")
+
+    def gate(*args: Any, **kwargs: Any) -> list[Any]:
+        raise stop
+
+    monkeypatch.setattr("app.graph.execution.authorize_execution", gate)
+    monkeypatch.setattr("app.fakes.authorize_execution", gate)
+    s = make([])
+    card = to_card(s, "B-GATE")
+    after_pm = s.bridge.decide(PM, "B-GATE", decision(card, PM))
+    assert isinstance(after_pm, Approval)
+    done = s.bridge.decide(FC, "B-GATE", decision(after_pm, FC))
+    assert isinstance(done, Done) and done.status == "failed"
+    assert done.message == gate_reason(stop) and done.results == []
+    assert s.bridge.get_pending(PM, "B-GATE") is None  # nothing to retry
+    assert s.store.cases["B-GATE"].status == "failed"
+    assert s.procurement.calls == []
 
 
 def test_every_graph_run_carries_the_trace_config() -> None:
