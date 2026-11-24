@@ -38,9 +38,10 @@ class Rig:
     checkpointer: InMemorySaver = field(
         default_factory=lambda: InMemorySaver(serde=checkpoint_serializer())
     )
+    compiled: CompiledStateGraph[WorkflowState] | None = None
 
     def build(self, model: BaseChatModel) -> CompiledStateGraph[WorkflowState]:
-        return build_graph(
+        self.compiled = build_graph(
             procurement=self.procurement,
             inventory=self.inventory,
             graph=self.graph_tools,
@@ -51,6 +52,12 @@ class Rig:
             model=model,
             checkpointer=self.checkpointer,
         )
+        return self.compiled
+
+    @property
+    def app(self) -> CompiledStateGraph[WorkflowState]:
+        assert self.compiled is not None, "call build(model) first"
+        return self.compiled
 
 
 ATLAS_12 = {

@@ -9,6 +9,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from markers import needs_support_data
 
+from app.fakes import load_users
 from app.graph.draw_graph import mermaid, save_snapshot
 from graph.helpers import Rig, extract
 
@@ -33,5 +34,15 @@ def test_a_snapshot_is_never_overwritten(tmp_path: Path) -> None:
 def test_out_of_scope_goes_to_refuse_and_each_node_appends_one_step() -> None:
     graph = Rig().build(extract(kind="out_of_scope"))
     config: RunnableConfig = {"configurable": {"thread_id": "C-OOS"}}
-    final = graph.invoke({"messages": [HumanMessage("What is the weather in Paris?")]}, config)
+    user = load_users()["u-pm-01"]
+    final = graph.invoke(
+        {"messages": [HumanMessage("What is the weather in Paris?")], "user": user}, config
+    )
     assert [s.node for s in final["trace"]] == ["intake", "refuse"]  # no doubles
+
+
+def test_a_run_without_a_logged_in_user_fails_early() -> None:
+    graph = Rig().build(extract(kind="out_of_scope"))
+    config: RunnableConfig = {"configurable": {"thread_id": "C-NOUSER"}}
+    with pytest.raises(ValueError, match="no logged-in user"):
+        graph.invoke({"messages": [HumanMessage("hi")]}, config)

@@ -13,9 +13,10 @@ for trace / security_findings ONLY its new items (operator.add appends: old + ne
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -31,10 +32,18 @@ from app.contracts import (
     RiskFeed,
     TraceStep,
 )
-from app.graph.routes import route_after_intake
-from app.graph.state import WorkflowState
+from app.graph.intake import ClarifyNode, IntakeNode
+from app.graph.policies import Policies, load_policies
+from app.graph.routes import route_after_clarify, route_after_intake
+from app.graph.state import WorkflowState, get_case_id
 
 logger = logging.getLogger(__name__)
+
+# Fixed answer for anything that is not a supplier incident. Written by code, not the LLM.
+REFUSAL_MESSAGE = (
+    "I can't help with that. I analyse supplier disruptions (a delayed supplier and component) "
+    "and propose recovery plans from our data and policies."
+)
 
 NODES = (
     "intake",
@@ -61,16 +70,25 @@ class Workflow:
     memory: CaseMemory
     store: CaseStore
     model: BaseChatModel
+    policies: Policies = field(default_factory=load_policies)
+
+    def __post_init__(self) -> None:
+        self._intake = IntakeNode(self.model)
+        self._clarify = ClarifyNode(self.inventory, self.graph, self.policies)
 
     def _skeleton(self, node: str) -> WorkflowState:
         logger.info("%s: skeleton node", node)
         return {"trace": [TraceStep(node=node, summary="skeleton")]}
 
     def intake(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
-        return self._skeleton("intake")
+        """LLM labels the newest message (ExtractedIncident); injection -> finding."""
+        result: WorkflowState = self._intake(state)  # type: ignore[assignment]
+        return result
 
     def clarify(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
-        return self._skeleton("clarify")
+        """Ask (interrupt) until supplier, component, delay are known. Reads only."""
+        result: WorkflowState = self._clarify(state, get_case_id(config))  # type: ignore[assignment]
+        return result
 
     def investigate(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
         return self._skeleton("investigate")
@@ -91,7 +109,15 @@ class Workflow:
         return self._skeleton("report")
 
     def refuse(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
-        return self._skeleton("refuse")
+        """Fixed answer from code (out of scope, or clarify could not complete the case)."""
+        text = state.get("ending_reason") or REFUSAL_MESSAGE
+        logger.info("refuse: %s", get_case_id(config))
+        return {
+            "ending": "refused",
+            "ending_reason": text,
+            "messages": [AIMessage(text)],
+            "trace": [TraceStep(node="refuse", summary="Refused", reason=text)],
+        }
 
 
 def build_graph(
@@ -123,7 +149,7 @@ def build_graph(
 
     builder.add_edge(START, "intake")
     builder.add_conditional_edges("intake", route_after_intake)
-    builder.add_edge("clarify", "investigate")
+    builder.add_conditional_edges("clarify", route_after_clarify)
     builder.add_edge("investigate", "options")
     builder.add_edge("options", "challenge")
     builder.add_edge("challenge", "approve")
