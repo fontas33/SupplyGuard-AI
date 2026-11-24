@@ -72,6 +72,11 @@ class PostgresProcurementTools:
         self._writer = writer
         self._connect = connect
 
+    @property
+    def writer(self) -> ProcurementWriter:
+        """Whatever executes the writes (the demo wraps it to kill the app on purpose)."""
+        return self._writer
+
     def _rows(self, query: str, *params: object) -> list[dict[str, Any]]:
         from psycopg.rows import dict_row
 
