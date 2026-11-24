@@ -12,3 +12,9 @@
 | `04-s2-approve.mmd` | S2 Βήμα 4: το approve έχει τέσσερις εξόδους: ξανά approve (ο επόμενος ρόλος στο ΙΔΙΟ hash: PM και μετά FC), challenge (change → έλεγχος ξανά, νέο hash), execute (μόνο όταν ενέκριναν όλοι), report (reject). |
 | `05-s2-retry.mmd` | S2 Βήμα 5: execute → report, ή execute → `wait_retry` όταν πέσει ένα tool (OSError) ή αρνηθεί ένα βήμα. Το `wait_retry` περιμένει το κουμπί Retry (`interrupt`) και γυρίζει στο execute με τα ΙΔΙΑ idempotency keys· η έγκριση μένει. Ένα bug (TypeError/KeyError) δεν φτάνει εδώ: σκάει. |
 | `06-s2-final.mmd` | Τέλος S2 (Βήμα 7): ίδιο σχήμα με το 05· άλλαξε το περιεχόμενο, όχι οι ακμές. Το `report` είναι πια πραγματικό: IncidentReport (revenue χωριστά από penalty), status `failed` όταν μπλοκάρει, audit `case_closed`, μνήμη μόνο για εκτελεσμένα cases. Αυτό είναι το σχήμα που παραδίδεται στο S3. |
+
+**S3 (πραγματικά tools, Postgres, restart): κανένα νέο στιγμιότυπο.** Το σχήμα βγαίνει ίδιο με το
+`06-s2-final.mmd` (το ελέγξαμε με `draw_graph.mermaid()`). Άλλαξε ό,τι κρύβεται πίσω από τους
+κόμβους: πραγματικά tools μέσα από το `ToolBundle` (`app/adapters/`), Postgres checkpointer, case
+store σε δικούς μας πίνακες, «risk UNKNOWN» όταν πέφτει το feed, και ο investigate που ξανατρέχει
+μετά από crash χωρίς διπλό case. Το restart το δείχνει το `scripts/restart_demo.py`, όχι ένα σχήμα.
