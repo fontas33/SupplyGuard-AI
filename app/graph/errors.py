@@ -22,6 +22,8 @@ import psycopg
 from mcp.shared.exceptions import McpError
 from neo4j.exceptions import ServiceUnavailable
 
+from app.contracts import BridgeError
+
 
 class ToolUnavailable(ConnectionError):
     """A tool's service did not answer (e.g. an MCP server is down). An OSError: a Retry."""
@@ -50,3 +52,18 @@ class RiskFeedUnavailable(RuntimeError):
     def __init__(self, message: str, *, hint: str | None = None) -> None:
         super().__init__(message if hint is None else f"{message} Hint: {hint}")
         self.hint = hint
+
+
+def failed_reason(exc: BaseException) -> str:
+    """What the state, the audit and the trace keep: the TYPE only, never the text (data)."""
+    return f"internal error: {type(exc).__name__}"
+
+
+def internal_error(case_id: str, exc: BaseException) -> BridgeError:
+    """ONE text for a bug in WorkflowBridge and FakeBridge (the UI sees the same in both)."""
+    return BridgeError(
+        f"case {case_id} stopped on an internal error ({type(exc).__name__}) and is "
+        "marked failed. Nothing more runs in it.",
+        hint="this is a bug, not a temporary error: Retry would repeat it. "
+        "The server log has the details; open a new case after the fix",
+    )

@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 import pytest
+from langchain_core.runnables import RunnableConfig
+from langgraph.types import Command
 from markers import needs_support_data
 from pydantic import ValidationError
 
@@ -20,6 +22,7 @@ from app.contracts import (
     BridgeError,
     Done,
     Impact,
+    PlanChange,
     Question,
     Retry,
     UserContext,
@@ -74,6 +77,17 @@ def decision(card: Approval, user: UserContext, kind: str = "approve") -> Approv
     )
 
 
+def qty_change(card: Approval, qty: int) -> ApprovalDecision:
+    """The PM's "Request change": qty of the purchase order (action 3 of plan 1)."""
+    return ApprovalDecision(
+        decision="change",
+        user_id=PM.user_id,
+        role=PM.role,
+        payload_hash=card.card.payload_hash,
+        change=PlanChange(action_index=3, qty=qty),
+    )
+
+
 def to_card(s: Setup, case_id: str) -> Approval:
     question = s.bridge.start(PM, case_id, TEXT)
     assert isinstance(question, Question)
@@ -119,17 +133,55 @@ def test_access_rules_come_first(make: Make) -> None:
     with pytest.raises(BridgeError, match="viewer"):
         s.bridge.start(RO, "B-RO", TEXT)
     to_card(s, "B-2")
-    with pytest.raises(BridgeError, match="exists"):
+    with pytest.raises(BridgeError, match="not available"):
         s.bridge.start(PM, "B-2", TEXT)
     for call in (
         lambda: s.bridge.get_pending(AN, "B-2"),
         lambda: s.bridge.explain(AN, "B-2"),
         lambda: s.bridge.retry(AN, "B-2"),
     ):
-        with pytest.raises(BridgeError, match="not visible"):
+        with pytest.raises(BridgeError, match="not available"):
             call()
     assert [c.case_id for c in s.bridge.list_cases(PM)] == ["B-2"]
     assert s.bridge.list_cases(AN) == []
+
+
+def error_text(call: Callable[[], object]) -> str:
+    with pytest.raises(BridgeError) as raised:
+        call()
+    return str(raised.value)
+
+
+METHODS = ["answer", "decide", "retry", "get_pending", "explain"]
+
+
+@BRIDGES
+@pytest.mark.parametrize("method", METHODS)
+def test_unknown_and_hidden_case_give_the_same_text(make: Make, method: str) -> None:
+    """A user without access cannot tell which case ids exist (Anthi's review, PR #15)."""
+    s = make([])
+    card = to_card(s, "B-HIDDEN")  # created by the PM: the analyst may not see it
+    calls: dict[str, Callable[[str], object]] = {
+        "answer": lambda cid: s.bridge.answer(AN, cid, {"supplier_id": "S001"}),
+        "decide": lambda cid: s.bridge.decide(AN, cid, decision(card, AN)),
+        "retry": lambda cid: s.bridge.retry(AN, cid),
+        "get_pending": lambda cid: s.bridge.get_pending(AN, cid),
+        "explain": lambda cid: s.bridge.explain(AN, cid),
+    }
+    call = calls[method]
+    hidden = error_text(lambda: call("B-HIDDEN"))
+    unknown = error_text(lambda: call("B-NOWHERE"))
+    assert hidden.replace("B-HIDDEN", "<id>") == unknown.replace("B-NOWHERE", "<id>")
+    assert "role" not in hidden and "exist" not in hidden and "visible" not in hidden
+
+
+@BRIDGES
+def test_start_on_a_used_id_says_the_same_as_a_hidden_case(make: Make) -> None:
+    s = make([])
+    to_card(s, "B-USED")
+    used = error_text(lambda: s.bridge.start(AN, "B-USED", TEXT))
+    hidden = error_text(lambda: s.bridge.get_pending(AN, "B-USED"))
+    assert used == hidden == error_text(lambda: s.bridge.explain(AN, "B-USED"))
 
 
 @BRIDGES
@@ -149,6 +201,66 @@ def test_tool_error_is_a_retry_and_change_is_refused(make: Make) -> None:
     assert len(s.procurement.executed) == len(card.card.actions)  # nothing ran twice
 
 
+@BRIDGES
+def test_change_qty_4000_is_checked_again(make: Make) -> None:
+    """S004 can make 3,000: qty 4,000 is costed again and blocked, in BOTH bridges."""
+    s = make([])
+    card = to_card(s, "B-CHG")
+    change = qty_change(card, 4000)
+    changed = s.bridge.decide(PM, "B-CHG", change)
+    assert isinstance(changed, Approval)
+    assert changed.card.total_cost_eur == Decimal("40178.00")  # not the old 30,378
+    assert changed.card.error is not None and "blocked" in changed.card.error
+    assert changed.card.payload_hash != card.card.payload_hash
+    assert changed.card.approvals_so_far == []
+
+
+@BRIDGES
+@pytest.mark.parametrize(("fee", "blocked"), [("10", True), ("6", False)])
+def test_change_of_expedite_fee_is_checked_against_the_contract(
+    make: Make, fee: str, blocked: bool
+) -> None:
+    """PRO-02 (Thomas' review): 10% per the e-mail blocks, 6% per the contract passes."""
+    s = make([])
+    card = to_card(s, "B-FEE")
+    change = ApprovalDecision(
+        decision="change",
+        user_id=PM.user_id,
+        role=PM.role,
+        payload_hash=card.card.payload_hash,
+        change=PlanChange(action_index=2, fee_pct=Decimal(fee)),  # 2 = expedite PO-2026-9002
+    )
+    changed = s.bridge.decide(PM, "B-FEE", change)
+    assert isinstance(changed, Approval)
+    conflicts = [w for w in changed.card.warnings if w.check == "expedite_fee_conflict"]
+    if blocked:
+        assert changed.card.total_cost_eur == Decimal("30966.00")  # 30,378 - 882 + 1,470
+        assert [w.severity for w in conflicts] == ["block"]
+        assert "DOC-CON-S004-v1" in conflicts[0].evidence_ids
+        assert changed.card.error is not None and "PRO-02" in changed.card.error
+    else:
+        assert conflicts == [] and changed.card.error is None
+        assert changed.card.total_cost_eur == Decimal("30378.00")
+
+
+def test_change_gives_the_same_card_in_both_bridges() -> None:
+    fake, real = fake_bridge([]), real_bridge([])
+    cards = []
+    for s in (fake, real):
+        card = to_card(s, "B-PAR")
+        change = qty_change(card, 4000)
+        changed = s.bridge.decide(PM, "B-PAR", change)
+        assert isinstance(changed, Approval)
+        cards.append(changed.card)
+    a, b = cards
+    assert a.payload_hash == b.payload_hash
+    assert a.total_cost_eur == b.total_cost_eur
+    assert a.error == b.error
+    assert [(w.check, w.severity) for w in a.warnings] == [
+        (w.check, w.severity) for w in b.warnings
+    ]
+
+
 def test_both_bridges_build_the_same_card() -> None:
     fake, real = fake_bridge([]), real_bridge([])
     a, b = to_card(fake, "B-SAME"), to_card(real, "B-SAME")
@@ -165,17 +277,48 @@ def test_empty_answer_is_refused_before_the_graph() -> None:
 
 
 def test_app_died_inside_execute_is_a_retry_without_error() -> None:
-    s = real_bridge([RuntimeError("process killed")])  # not a tool error: the run stops
+    """EV-0088. A real kill runs no bridge code: the run stops OUTSIDE the bridge, then a NEW
+    bridge (a new process) reads the checkpoint. That is a Retry without an error."""
+    s = real_bridge([RuntimeError("process killed")])
     card = to_card(s, "B-DIED")
     after_pm = s.bridge.decide(PM, "B-DIED", decision(card, PM))
     assert isinstance(after_pm, Approval)
-    with pytest.raises(RuntimeError):
-        s.bridge.decide(FC, "B-DIED", decision(after_pm, FC))
     assert s.rig is not None
-    pending = s.bridge.get_pending(PM, "B-DIED")
+    config: RunnableConfig = {"configurable": {"thread_id": "B-DIED"}}
+    answer = {
+        "login": FC.model_dump(mode="json"),
+        "decision": decision(after_pm, FC).model_dump(mode="json"),
+    }
+    with pytest.raises(RuntimeError):  # the process "dies" inside execute
+        s.rig.app.invoke(Command(resume=answer), config)
+    restarted = WorkflowBridge(s.rig.app, s.rig.store)
+    pending = restarted.get_pending(PM, "B-DIED")
     assert isinstance(pending, Retry) and pending.error is None
-    done = s.bridge.retry(PM, "B-DIED")
+    done = restarted.retry(PM, "B-DIED")
     assert isinstance(done, Done) and done.status == "executed"
+
+
+@BRIDGES
+def test_a_bug_inside_execute_is_failed_not_retry(make: Make) -> None:
+    s = make([TypeError("unsupported operand")])  # a bug, not a tool error
+    card = to_card(s, "B-BUG")
+    after_pm = s.bridge.decide(PM, "B-BUG", decision(card, PM))
+    assert isinstance(after_pm, Approval)
+    with pytest.raises(BridgeError, match="internal error \\(TypeError\\)") as raised:
+        s.bridge.decide(FC, "B-BUG", decision(after_pm, FC))
+    assert isinstance(raised.value.__cause__, TypeError)
+    assert "unsupported operand" not in str(raised.value)  # the type only, never the text
+    assert s.bridge.get_pending(PM, "B-BUG") is None
+    explained = s.bridge.explain(PM, "B-BUG")
+    assert explained.status == "failed"
+    assert "internal error: TypeError" in explained.text
+    with pytest.raises(BridgeError, match="not waiting for a retry"):
+        s.bridge.retry(PM, "B-BUG")
+    assert s.store.cases["B-BUG"].status == "failed"
+    last = s.store.audit[-1]
+    assert last.event == "action_failed" and "TypeError" in last.detail
+    assert last.payload_hash == after_pm.card.payload_hash
+    assert s.procurement.executed == {}  # nothing ran
 
 
 def test_explain_shows_counts_never_secrets() -> None:

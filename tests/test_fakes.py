@@ -412,7 +412,7 @@ def test_bridge_mc17_happy_path(users: dict[str, UserContext]) -> None:
     coordinator = users["u-ic-01"]  # sees every case, but is not the approver PM
     refused = bridge.decide(coordinator, "CASE-1", approve(card, coordinator))
     assert isinstance(refused, Approval) and refused.card.error is not None
-    with pytest.raises(BridgeError, match="not visible"):  # the analyst cannot even see it
+    with pytest.raises(BridgeError, match="not available"):  # the analyst cannot even see it
         bridge.decide(analyst, "CASE-1", approve(card, analyst))
 
     after_pm = bridge.decide(pm, "CASE-1", approve(card, pm))
@@ -463,7 +463,8 @@ def test_bridge_change_of_conditions_fits_only_its_action(users: dict[str, UserC
     assert refused.card.payload_hash == card.card.payload_hash  # nothing changed
     right = PlanChange(action_index=expedite, fee_pct=Decimal("10"))
     changed = bridge.decide(pm, "CASE-C", approve(card, pm, "change", change=right))
-    assert isinstance(changed, Approval) and changed.card.error is None
+    assert isinstance(changed, Approval)  # the field fits: the change is applied ...
+    assert changed.card.error is not None and "PRO-02" in changed.card.error  # ... and blocked
     new = changed.card.actions[expedite]
     assert isinstance(new, ExpeditePO) and new.fee_pct == Decimal("10.00")
     assert changed.card.payload_hash != card.card.payload_hash
@@ -555,8 +556,10 @@ def test_a_bug_in_execute_is_not_a_retry(users: dict[str, UserContext]) -> None:
     procurement = FakeProcurement()
     procurement.errors = [TypeError("bug in the adapter")]
     bridge = FakeBridge(procurement=procurement)
-    with pytest.raises(TypeError, match="bug"):
+    with pytest.raises(BridgeError, match="internal error \\(TypeError\\)") as raised:
         _approved_by_pm_and_fc(bridge, users, "CASE-R3")
+    assert isinstance(raised.value.__cause__, TypeError)
+    assert bridge.get_pending(users["u-pm-01"], "CASE-R3") is None
 
 
 def test_bridge_checks_access_before_anything_else(users: dict[str, UserContext]) -> None:
@@ -564,12 +567,12 @@ def test_bridge_checks_access_before_anything_else(users: dict[str, UserContext]
     pm, analyst, viewer, fc = (users[u] for u in ("u-pm-01", "u-an-01", "u-ro-01", "u-fc-01"))
     card = bridge.start(pm, "CASE-5", "Atlas Components delay on MC-17")
     assert isinstance(card, Approval)
-    with pytest.raises(BridgeError, match="not visible") as error:
+    with pytest.raises(BridgeError, match="not available") as error:
         bridge.explain(analyst, "CASE-5")
     assert error.value.hint is not None
-    with pytest.raises(BridgeError, match="not visible"):
+    with pytest.raises(BridgeError, match="not available"):
         bridge.get_pending(viewer, "CASE-5")
-    with pytest.raises(BridgeError, match="not visible"):
+    with pytest.raises(BridgeError, match="not available"):
         bridge.answer(viewer, "CASE-5", {"supplier_id": "S001"})
     pending = bridge.get_pending(fc, "CASE-5")  # FC is a case-wide role
     assert isinstance(pending, Approval)

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -54,11 +54,11 @@ from app.domain.calc import (
     recovery_cost,
     uncovered_units,
 )
-from app.domain.checks import EXTERNAL_INFO, is_blocked, option_findings
+from app.domain.checks import EXTERNAL_INFO, check_expedite_fee, is_blocked, option_findings
 from app.domain.options import build_options, expedite_fee
 from app.graph.case_data import CaseData, UpstreamRegions, alert_findings, collect_case_data
 from app.graph.intake import require_user
-from app.graph.policies import Policies, load_role_directory
+from app.graph.policies import Policies, contract_in_force, load_role_directory
 
 logger = logging.getLogger(__name__)
 
@@ -342,11 +342,11 @@ def evaluate_plan(
     """
     inputs = data.inputs
     ctx = inputs.ctx
+    pos = {p.po_id: p for p in inputs.open_pos}
     if list(actions) == list(base.actions):
         option = base
         extra: list[ChallengeFinding] = []
     else:
-        pos = {p.po_id: p for p in inputs.open_pos}
         breakdown: dict[str, Decimal] = {}
         arrivals: list[Arrival] = []
         extra = []
@@ -387,6 +387,13 @@ def evaluate_plan(
                 ),
             }
         )
+    for action in actions:  # PRO-02 on EVERY expedite, changed or not (the contract wins)
+        po = pos.get(action.po_id) if isinstance(action, ExpeditePO) else None
+        if isinstance(action, ExpeditePO) and po is not None and po.expedite_allowed:
+            contract = contract_in_force(po.supplier_id, ctx.scenario_date)
+            fee = check_expedite_fee(action, po, contract)
+            if fee is not None:
+                extra.append(fee)
     findings = [*extra, *option_findings(option, inputs.offers, ctx)]
     findings.sort(key=lambda f: f.severity != "block")
     return option.model_copy(update={"feasible": not is_blocked(findings)}), findings
@@ -443,6 +450,67 @@ def action_line(step: int, action: ProcurementAction) -> str:
     return f"{step + 1}. {what}"
 
 
+@dataclass(frozen=True)
+class CheckedPlan:
+    """The CURRENT actions, checked: costed option, findings, blocks, and the card."""
+
+    option: RecoveryOption
+    plan_findings: list[ChallengeFinding]  # option_findings of the actions only
+    findings: list[ChallengeFinding]  # tier error + missing approvers + plan findings
+    blocks: list[str]  # the plan findings with severity block (messages)
+    card: ApprovalRequest  # card.error is set when blocks is not empty
+
+
+def check_plan(
+    *,
+    case: IncidentCase,
+    data: CaseData,
+    base: RecoveryOption,
+    actions: Sequence[ProcurementAction],
+    committed: Decimal,
+    policies: Policies,
+    evidence_ids: Sequence[str],
+) -> CheckedPlan:
+    """Cost, option_findings, approval roles, payload_hash and the card for these actions.
+
+    Pure (reads only data/policies). ONE function for the graph (ChallengeNode) and the
+    FakeBridge: a change gets the same cost, the same block and the same hash in both.
+    """
+    actions = list(actions)
+    option, plan_findings = evaluate_plan(base, actions, data)
+    findings = list(plan_findings)
+    blocks = [f.message for f in plan_findings if f.severity == "block"]
+    try:
+        roles = card_roles(option.recovery_cost_eur, case.spending_cap_eur, policies)
+    except CalcError as exc:
+        roles = []
+        findings = [
+            ChallengeFinding(severity="block", check="approval_tier", message=str(exc)),
+            *findings,
+        ]
+    findings = [*missing_approvers(roles, load_role_directory()), *findings]
+    error = None
+    if blocks:
+        error = "The changed plan is blocked: " + "; ".join(blocks) + " Change it or reject."
+    card = ApprovalRequest(
+        case_id=case.case_id,
+        option_id=option.option_id,
+        actions=actions,
+        total_cost_eur=option.recovery_cost_eur,
+        spending_cap_eur=case.spending_cap_eur,
+        committed_eur=committed,
+        required_roles=roles,
+        warnings=findings,
+        evidence_ids=list(dict.fromkeys([*option.evidence_ids, *evidence_ids])),
+        payload_hash=payload_hash(case_id=case.case_id, actions=actions),
+        preview="\n".join(action_line(i, a) for i, a in enumerate(actions)),
+        error=error,
+    )
+    return CheckedPlan(
+        option=option, plan_findings=plan_findings, findings=findings, blocks=blocks, card=card
+    )
+
+
 class ChallengeNode:
     def __init__(self, read: CaseReader, store: CaseStore, policies: Policies) -> None:
         self.read = read
@@ -455,54 +523,35 @@ class ChallengeNode:
         data = self.read(case, committed_eur=committed)
         option_id = state["chosen_option_id"]
         base = next(o for o in state["options"] if o.option_id == option_id)
-        actions: list[ProcurementAction] = list(state["plan"])
-        option, findings = evaluate_plan(base, actions, data)
+        checked = check_plan(
+            case=case,
+            data=data,
+            base=base,
+            actions=state["plan"],
+            committed=committed,
+            policies=self.policies,
+            evidence_ids=[e.evidence_id for e in state.get("evidence", [])],
+        )
+        option, findings, blocks, card = (
+            checked.option,
+            checked.findings,
+            checked.blocks,
+            checked.card,
+        )
         after_change = state.get("last_decision") == "change"
-        blocks = [f.message for f in findings if f.severity == "block"]
         reset: dict[str, Any] = {"approvers": [], "approved_hash": None, "last_decision": None}
         if blocks and not after_change:
             reason = "Plan blocked by the challenge: " + "; ".join(blocks)
             return {
                 **reset,
-                "challenge": findings,
+                "challenge": checked.plan_findings,
                 "approval": None,
                 "ending": "blocked",
                 "ending_reason": reason,
                 "trace": [TraceStep(node="challenge", summary="Blocked", reason=reason)],
             }
-        try:
-            roles = card_roles(option.recovery_cost_eur, case.spending_cap_eur, self.policies)
-        except CalcError as exc:
-            roles, findings = (
-                [],
-                [
-                    ChallengeFinding(severity="block", check="approval_tier", message=str(exc)),
-                    *findings,
-                ],
-            )
-        findings = [*missing_approvers(roles, load_role_directory()), *findings]
-        digest = payload_hash(case_id=case.case_id, actions=actions)
-        error = None
-        if blocks:
-            error = "The changed plan is blocked: " + "; ".join(blocks) + " Change it or reject."
-        card = ApprovalRequest(
-            case_id=case.case_id,
-            option_id=option.option_id,
-            actions=actions,
-            total_cost_eur=option.recovery_cost_eur,
-            spending_cap_eur=case.spending_cap_eur,
-            committed_eur=committed,
-            required_roles=roles,
-            warnings=findings,
-            evidence_ids=list(
-                dict.fromkeys(
-                    [*option.evidence_ids, *(e.evidence_id for e in state.get("evidence", []))]
-                )
-            ),
-            payload_hash=digest,
-            preview="\n".join(action_line(i, a) for i, a in enumerate(actions)),
-            error=error,
-        )
+        digest = card.payload_hash
+        roles = card.required_roles
         self.store.set_status(case.case_id, "waiting", waiting_for="approval")
         self.store.record_audit(
             AuditEvent(

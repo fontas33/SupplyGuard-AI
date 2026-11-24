@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -40,7 +41,6 @@ from app.contracts import (
     ActionResult,
     Approval,
     ApprovalDecision,
-    ApprovalRequest,
     AuditEvent,
     BomLine,
     BridgeError,
@@ -84,17 +84,19 @@ from app.contracts import (
     looks_like_injection,
     make_idempotency_key,
     match_suppliers,
-    payload_hash,
 )
 from app.domain.calc import approval_tier
 from app.domain.options import build_options
 from app.graph.case_data import collect_case_data
 from app.graph.change import PlanChangeError, apply_change
-from app.graph.errors import TOOL_ERRORS
+from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
+from app.graph.plan import CaseReader, check_plan
 from app.graph.policies import load_policies
-from app.graph.scope import visible_impact
+from app.graph.scope import case_not_available, visible_impact
 
 ROOT = Path(__file__).resolve().parents[1]
+logger = logging.getLogger(__name__)
+
 SUPPORT_DATA = ROOT / "support-data"
 DATA_HINT = (
     f"support-data/ not found at {SUPPORT_DATA}: it is part of the repo "
@@ -698,12 +700,22 @@ class FakeBridge:
         if self.procurement is None:
             self.procurement = FakeProcurement(self.data_dir)
         self.inventory = FakeInventory(self.data_dir)
+        self.policies = load_policies(self.data_dir / "config" / "policies.json")
+        # The graph's reader over fresh fakes (reads only; self.procurement keeps the writes).
+        self.read = CaseReader(
+            FakeProcurement(self.data_dir),
+            self.inventory,
+            FakeGraph(self.data_dir),
+            FakeRiskFeed(self.data_dir),
+            FakeUpstreamRegions(self.data_dir),
+            self.policies,
+        )
 
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
-        if case_id in self.cases:
-            raise BridgeError(f"case {case_id} exists", hint="create a new case_id per incident")
         if user.role is Role.VIEWER:
             raise BridgeError("a viewer cannot open cases", hint="log in with an operational role")
+        if case_id in self.cases:  # same text as a hidden case: no hint that the id exists
+            raise case_not_available(user, case_id, "start() on a case_id in use")
         case = mc17_case(case_id, user.user_id, self.data_dir)
         self.store.create_case(case, title=text.strip()[:80] or "MC-17 incident")
         state = _FakeCase(user=user, status="", trace=[TraceStep(node="intake", summary=text)])
@@ -834,42 +846,41 @@ class FakeBridge:
 
     # helpers
     def _case(self, case_id: str) -> _FakeCase:
-        state = self.cases.get(case_id)
-        if state is None:
-            raise BridgeError(f"unknown case {case_id}", hint="call start() first")
-        return state
+        """Internal: only after _visible (the case exists and the user may see it)."""
+        return self.cases[case_id]
 
     def _visible(self, user: UserContext, case_id: str) -> _FakeCase:
-        """Access check FIRST, in code, before anything is read or changed (can_see_case)."""
-        state = self._case(case_id)
+        """Access check FIRST, in code, before anything is read or changed (can_see_case).
+        Unknown and hidden give the SAME text, like WorkflowBridge (case_not_available)."""
+        state = self.cases.get(case_id)
+        if state is None:
+            raise case_not_available(user, case_id, "unknown case")
         if not can_see_case(user, state.user.user_id):
-            raise BridgeError(
-                f"case {case_id} is not visible to {user.user_id} ({user.role.value})",
-                hint="only its creator or a case-wide role (PM, coordinator, FC, FD) may open it",
-            )
+            raise case_not_available(user, case_id, f"not visible to role {user.role.value}")
         return state
 
     def _card(self, case_id: str, actions: list[ProcurementAction] | None = None) -> Approval:
+        """Plan 1, or the changed actions, through the SAME check_plan as the graph's
+        challenge: cost again, option_findings, roles, hash. A block -> card.error."""
         state = self._case(case_id)
-        plan, option, impact, roles = mc17_plan_1(self.data_dir)
-        actions = actions if actions is not None else plan
-        option = option.model_copy(update={"actions": actions})
-        digest = payload_hash(case_id=case_id, actions=actions)
-        card = ApprovalRequest(
-            case_id=case_id,
-            option_id=option.option_id,
-            actions=actions,
-            total_cost_eur=option.recovery_cost_eur,
-            spending_cap_eur=Decimal("75000"),
-            committed_eur=state.committed_eur,
-            required_roles=roles,
+        case = mc17_case(case_id, state.user.user_id, self.data_dir)
+        data = self.read(case, committed_eur=state.committed_eur)
+        base = next(o for o in build_options(data.inputs) if o.option_id == "plan_1")
+        checked = check_plan(
+            case=case,
+            data=data,
+            base=base,
+            actions=base.actions if actions is None else actions,
+            committed=state.committed_eur,
+            policies=self.policies,
             evidence_ids=["DOC-CON-S004-v1", "structured/inventory.csv"],
-            payload_hash=digest,
-            preview="\n".join(json.dumps(a.model_dump(mode="json")) for a in actions),
         )
+        card = checked.card
         state.status = "approval"
-        state.approval = Approval(case_id=case_id, card=card, option=option, impact=impact)
-        state.trace.append(TraceStep(node="approval", summary=f"card {digest[:12]}"))
+        state.approval = Approval(
+            case_id=case_id, card=card, option=checked.option, impact=data.impact
+        )
+        state.trace.append(TraceStep(node="approval", summary=f"card {card.payload_hash[:12]}"))
         self.store.set_status(case_id, "waiting", waiting_for="approval")
         return state.approval
 
@@ -889,9 +900,13 @@ class FakeBridge:
                     idempotency_key=make_idempotency_key(case_id, card.payload_hash, step),
                     approved_by=state.approved_by,
                 )
-            except TOOL_ERRORS as exc:  # temporary: Retry. A bug (TypeError...) goes up.
+            except TOOL_ERRORS as exc:  # temporary: Retry
                 error = f"step {step} ({action.op}): {type(exc).__name__}: {exc}"
                 break
+            except Exception as exc:  # a bug: failed, never Retry (same as WorkflowBridge)
+                logger.exception("fake bridge: case %s stopped on a bug", case_id)
+                self._fail(case_id, card.payload_hash, failed_reason(exc), results)
+                raise internal_error(case_id, exc) from exc
             results.append(result)
             if not result.success:
                 error = f"step {step} ({action.op}): {result.message}"
@@ -906,6 +921,25 @@ class FakeBridge:
         state.trace.append(TraceStep(node="execute", summary=f"Not executed: {error}"))
         self.store.set_status(case_id, "waiting", waiting_for="execution")
         return state.retry
+
+    def _fail(
+        self, case_id: str, approved_hash: str, reason: str, results: list[ActionResult]
+    ) -> None:
+        """Like WorkflowBridge._mark_failed: trace, status failed, audit action_failed."""
+        state = self._case(case_id)
+        state.results = results
+        state.trace.append(TraceStep(node="report", summary=f"Stopped: {reason}", reason=reason))
+        self.store.record_audit(
+            AuditEvent(
+                case_id=case_id,
+                actor="system",
+                event="action_failed",
+                payload_hash=approved_hash,
+                detail=f"{reason} (a bug, not a tool error: no Retry)",
+                at=datetime.now(UTC),
+            )
+        )
+        self._finish(case_id, "failed", reason, results)
 
     def _finish(
         self,

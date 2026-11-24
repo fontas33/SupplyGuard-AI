@@ -28,6 +28,7 @@ from app.contracts import (
     ActionResult,
     Approval,
     ApprovalDecision,
+    BridgeError,
     Done,
     ProcurementAction,
     Question,
@@ -187,7 +188,7 @@ def test_without_postgres_the_restart_loses_the_card(world: World) -> None:
         return WorkflowBridge.real(tools=fresh, model=model, checkpointer=saver)
 
     to_card(memory_process(), world.case_id)
-    with pytest.raises(Exception, match="unknown case"):
+    with pytest.raises(BridgeError, match="is not available"):  # #15: same text as hidden
         memory_process().get_pending(PM, world.case_id)
 
 

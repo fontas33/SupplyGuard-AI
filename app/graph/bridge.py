@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import HumanMessage
@@ -32,6 +33,7 @@ from app.contracts import (
     Approval,
     ApprovalDecision,
     ApprovalRequest,
+    AuditEvent,
     BridgeError,
     CaseStore,
     CaseSummary,
@@ -49,8 +51,15 @@ from app.contracts import (
     WaitingFor,
     can_see_case,
 )
+from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
 from app.graph.routes import approval_complete
-from app.graph.scope import PENALTY_HIDDEN, can_see_penalty, visible_impact, visible_report
+from app.graph.scope import (
+    PENALTY_HIDDEN,
+    can_see_penalty,
+    case_not_available,
+    visible_impact,
+    visible_report,
+)
 from app.graph.state import WorkflowState
 
 if TYPE_CHECKING:
@@ -60,6 +69,9 @@ if TYPE_CHECKING:
     from app.adapters.tools import ToolBundle
 
 logger = logging.getLogger(__name__)
+
+# What a CaseStore write may raise: unknown case (ValueError) or the store is down.
+STORE_ERRORS: tuple[type[Exception], ...] = (ValueError, *TOOL_ERRORS)
 
 Waiting = Question | Approval | Retry
 
@@ -79,6 +91,7 @@ DONE_STATUS: dict[str, DoneStatus] = {
     "rejected": "rejected",
     "refused": "refused",
     "blocked": "failed",
+    "failed": "failed",
 }
 
 
@@ -179,13 +192,11 @@ class WorkflowBridge:
             )
         if not text.strip():
             raise BridgeError("The message is empty.", hint="do not call start() for blank input")
-        if self._values(case_id):
-            raise BridgeError(
-                f"case {case_id} exists.", hint="create a new case_id per incident (str(uuid4()))"
-            )
+        if self._values(case_id):  # same text as a hidden case: no hint that the id exists
+            raise case_not_available(user, case_id, "start() on a case_id in use")
         logger.info("bridge.start: case %s by %s", case_id, user.user_id)
         new: WorkflowState = {"messages": [HumanMessage(text)], "user": user}
-        self.graph.invoke(new, _config(case_id))
+        self._invoke(case_id, new)
         return self._outcome(user, case_id)
 
     def answer(self, user: UserContext, case_id: str, answers: Mapping[str, str | None]) -> Outcome:
@@ -199,7 +210,7 @@ class WorkflowBridge:
                 hint='send None for "don\'t know", e.g. {"supplier_id": None}, never {}',
             )
         logger.info("bridge.answer: case %s, fields %s", case_id, sorted(answers))
-        self.graph.invoke(Command(resume=dict(answers)), _config(case_id))
+        self._invoke(case_id, Command(resume=dict(answers)))
         return self._outcome(user, case_id)
 
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
@@ -221,7 +232,7 @@ class WorkflowBridge:
             "login": user.model_dump(mode="json"),
             "decision": decision.model_dump(mode="json"),
         }
-        self.graph.invoke(Command(resume=answer), _config(case_id))
+        self._invoke(case_id, Command(resume=answer))
         return self._outcome(user, case_id)
 
     def retry(self, user: UserContext, case_id: str) -> Outcome:
@@ -232,9 +243,9 @@ class WorkflowBridge:
         logger.info("bridge.retry: case %s by %s", case_id, user.user_id)
         config = _config(case_id)
         if self.graph.get_state(config).interrupts:  # paused in wait_retry (a tool error)
-            self.graph.invoke(Command(resume={"login": user.model_dump(mode="json")}), config)
+            self._invoke(case_id, Command(resume={"login": user.model_dump(mode="json")}))
         else:  # the app died inside execute: continue from the checkpoint
-            self.graph.invoke(None, config)
+            self._invoke(case_id, None)
         return self._outcome(user, case_id)
 
     # --- read only --------------------------------------------------------------------------
@@ -251,7 +262,7 @@ class WorkflowBridge:
         snapshot = self._visible(user, case_id)
         if snapshot.next and not snapshot.interrupts and "execute" not in snapshot.next:
             logger.warning("bridge: case %s was cut at %s; continuing it", case_id, snapshot.next)
-            self.graph.invoke(None, _config(case_id))
+            self._invoke(case_id, None)  # a bug here also ends the case as failed (#15)
             snapshot = self.graph.get_state(_config(case_id))
         return self._pending(user, case_id, snapshot)
 
@@ -283,23 +294,71 @@ class WorkflowBridge:
 
     # --- helpers ----------------------------------------------------------------------------
 
+    def _invoke(self, case_id: str, payload: Any) -> None:
+        """Run the graph. A bug (any error outside TOOL_ERRORS) is NOT a Retry: the case is
+        marked failed (state, CaseStore, audit) and the UI gets a BridgeError.
+
+        A tool error never reaches here (execute catches it -> wait_retry). A real kill of the
+        process runs no code at all: the checkpoint stays before/inside execute and a new
+        process reads it as Retry(error=None) (EV-0088). Only an exception we SEE is a bug.
+        """
+        try:
+            self.graph.invoke(payload, _config(case_id))
+        except BridgeError:
+            raise
+        except TOOL_ERRORS:  # not from a node (execute catches them): the checkpointer is down
+            raise
+        except Exception as exc:
+            logger.exception("bridge: case %s stopped on a bug", case_id)
+            self._mark_failed(case_id, failed_reason(exc))
+            raise internal_error(case_id, exc) from exc
+
+    def _mark_failed(self, case_id: str, reason: str) -> None:
+        """The case ends as failed: ending in the state (graph at END: as_node="report", so
+        nothing resumes it), status + audit in the CaseStore. Never the exception text."""
+        self.graph.update_state(
+            _config(case_id),
+            {
+                "ending": "failed",
+                "ending_reason": reason,
+                "execution_error": None,
+                "trace": [
+                    TraceStep(node="report", summary="Stopped: internal error", reason=reason)
+                ],
+            },
+            as_node="report",
+        )
+        values = self._values(case_id)
+        approval: ApprovalRequest | None = values.get("approval")
+        try:  # the store may not know the case yet (a bug before investigate created it)
+            self.store.set_status(case_id, "failed")
+            self.store.record_audit(
+                AuditEvent(
+                    case_id=case_id,
+                    actor="system",
+                    event="action_failed",
+                    payload_hash=approval.payload_hash if approval else None,
+                    detail=f"{reason} (a bug, not a tool error: no Retry)",
+                    at=datetime.now(UTC),
+                )
+            )
+        except STORE_ERRORS:
+            logger.exception("bridge: case %s could not be marked failed in the CaseStore", case_id)
+
     def _values(self, case_id: str) -> dict[str, Any]:
         values: dict[str, Any] = self.graph.get_state(_config(case_id)).values
         return values
 
     def _visible(self, user: UserContext, case_id: str) -> StateSnapshot:
-        """Access check FIRST, in code: an unknown case and a hidden case give the same kind
-        of error before anything is read out or changed."""
+        """Access check FIRST, in code, before anything is read out or changed. An unknown
+        case and a hidden case give the SAME error text (case_not_available)."""
         _require_id(case_id)
         snapshot = self.graph.get_state(_config(case_id))
         owner: UserContext | None = snapshot.values.get("user")
         if owner is None:
-            raise BridgeError(f"unknown case {case_id}.", hint="call start() first")
+            raise case_not_available(user, case_id, "unknown case")
         if not can_see_case(user, owner.user_id):
-            raise BridgeError(
-                f"case {case_id} is not visible to {user.user_id} ({user.role.value}).",
-                hint="only its creator or a case-wide role (PM, coordinator, FC, FD) may open it",
-            )
+            raise case_not_available(user, case_id, f"not visible to role {user.role.value}")
         return snapshot
 
     def _pending(self, user: UserContext, case_id: str, snapshot: StateSnapshot) -> Waiting | None:

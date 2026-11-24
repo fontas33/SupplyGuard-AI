@@ -13,6 +13,9 @@ from datetime import date
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ValidationError
 
 from app.contracts import Role, UserContext
 from app.domain.calc import ApprovalTier, CalcError, parse_approval_tiers
@@ -72,3 +75,44 @@ def load_role_directory(path: Path = USERS_FILE) -> dict[Role, tuple[str, ...]]:
     for user in users:
         directory[user.role] = (*directory.get(user.role, ()), user.user_id)
     return directory
+
+
+DOCUMENTS_INDEX = POLICIES_FILE.parents[1] / "documents" / "documents_index.csv"
+
+
+class ContractDoc(BaseModel):
+    """One contract row of documents/documents_index.csv (a file: validated at the boundary)."""
+
+    source_id: str
+    doc_type: Literal["contract"]
+    supplier_id: str
+    version: int
+    effective_date: date
+
+
+@cache
+def load_contracts(path: Path = DOCUMENTS_INDEX) -> tuple[ContractDoc, ...]:
+    """The contract rows of the documents index. A missing file or a bad row fails early."""
+    if not path.is_file():
+        raise CalcError(f"documents index not found at {path}", hint="support-data/documents/")
+    with path.open(newline="", encoding="utf-8") as handle:
+        rows = [r for r in csv.DictReader(handle) if r.get("doc_type") == "contract"]
+    try:
+        return tuple(ContractDoc.model_validate(r) for r in rows)
+    except ValidationError as exc:
+        raise CalcError(
+            f"documents_index.csv has a bad contract row: {exc}",
+            hint="source_id, supplier_id, version (int) and effective_date (YYYY-MM-DD)",
+        ) from exc
+
+
+def contract_in_force(
+    supplier_id: str, on: date, contracts: tuple[ContractDoc, ...] | None = None
+) -> str | None:
+    """The supplier's contract in force on that date: latest effective_date <= on (PRO-02:
+    a later version supersedes an earlier one). None = no contract in the index."""
+    rows = load_contracts() if contracts is None else contracts
+    valid = [c for c in rows if c.supplier_id == supplier_id and c.effective_date <= on]
+    if not valid:
+        return None
+    return max(valid, key=lambda c: (c.effective_date, c.version)).source_id
