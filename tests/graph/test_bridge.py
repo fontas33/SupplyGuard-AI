@@ -298,8 +298,9 @@ def test_app_died_inside_execute_is_a_retry_without_error() -> None:
     assert isinstance(done, Done) and done.status == "executed"
 
 
-def test_a_bug_inside_execute_is_failed_not_retry() -> None:
-    s = real_bridge([TypeError("unsupported operand")])  # a bug, not a tool error
+@BRIDGES
+def test_a_bug_inside_execute_is_failed_not_retry(make: Make) -> None:
+    s = make([TypeError("unsupported operand")])  # a bug, not a tool error
     card = to_card(s, "B-BUG")
     after_pm = s.bridge.decide(PM, "B-BUG", decision(card, PM))
     assert isinstance(after_pm, Approval)

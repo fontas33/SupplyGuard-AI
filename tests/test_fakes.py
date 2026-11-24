@@ -556,8 +556,10 @@ def test_a_bug_in_execute_is_not_a_retry(users: dict[str, UserContext]) -> None:
     procurement = FakeProcurement()
     procurement.errors = [TypeError("bug in the adapter")]
     bridge = FakeBridge(procurement=procurement)
-    with pytest.raises(TypeError, match="bug"):
+    with pytest.raises(BridgeError, match="internal error \\(TypeError\\)") as raised:
         _approved_by_pm_and_fc(bridge, users, "CASE-R3")
+    assert isinstance(raised.value.__cause__, TypeError)
+    assert bridge.get_pending(users["u-pm-01"], "CASE-R3") is None
 
 
 def test_bridge_checks_access_before_anything_else(users: dict[str, UserContext]) -> None:

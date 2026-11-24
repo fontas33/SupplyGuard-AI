@@ -51,7 +51,7 @@ from app.contracts import (
     WaitingFor,
     can_see_case,
 )
-from app.graph.errors import TOOL_ERRORS
+from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
 from app.graph.routes import approval_complete
 from app.graph.scope import (
     PENALTY_HIDDEN,
@@ -254,18 +254,12 @@ class WorkflowBridge:
             raise
         except Exception as exc:
             logger.exception("bridge: case %s stopped on a bug", case_id)
-            self._mark_failed(case_id, type(exc).__name__)
-            raise BridgeError(
-                f"case {case_id} stopped on an internal error ({type(exc).__name__}) and is "
-                "marked failed. Nothing more runs in it.",
-                hint="this is a bug, not a temporary error: Retry would repeat it. "
-                "The server log has the details; open a new case after the fix",
-            ) from exc
+            self._mark_failed(case_id, failed_reason(exc))
+            raise internal_error(case_id, exc) from exc
 
-    def _mark_failed(self, case_id: str, error_type: str) -> None:
+    def _mark_failed(self, case_id: str, reason: str) -> None:
         """The case ends as failed: ending in the state (graph at END: as_node="report", so
         nothing resumes it), status + audit in the CaseStore. Never the exception text."""
-        reason = f"internal error: {error_type}"
         self.graph.update_state(
             _config(case_id),
             {

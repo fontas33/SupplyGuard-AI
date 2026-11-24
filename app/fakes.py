@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -88,12 +89,14 @@ from app.domain.calc import approval_tier
 from app.domain.options import build_options
 from app.graph.case_data import collect_case_data
 from app.graph.change import PlanChangeError, apply_change
-from app.graph.errors import TOOL_ERRORS
+from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
 from app.graph.plan import CaseReader, check_plan
 from app.graph.policies import load_policies
 from app.graph.scope import case_not_available, visible_impact
 
 ROOT = Path(__file__).resolve().parents[1]
+logger = logging.getLogger(__name__)
+
 SUPPORT_DATA = ROOT / "support-data"
 DATA_HINT = (
     f"support-data/ not found at {SUPPORT_DATA}: it is part of the repo "
@@ -881,9 +884,13 @@ class FakeBridge:
                     idempotency_key=make_idempotency_key(case_id, card.payload_hash, step),
                     approved_by=state.approved_by,
                 )
-            except TOOL_ERRORS as exc:  # temporary: Retry. A bug (TypeError...) goes up.
+            except TOOL_ERRORS as exc:  # temporary: Retry
                 error = f"step {step} ({action.op}): {type(exc).__name__}: {exc}"
                 break
+            except Exception as exc:  # a bug: failed, never Retry (same as WorkflowBridge)
+                logger.exception("fake bridge: case %s stopped on a bug", case_id)
+                self._fail(case_id, card.payload_hash, failed_reason(exc), results)
+                raise internal_error(case_id, exc) from exc
             results.append(result)
             if not result.success:
                 error = f"step {step} ({action.op}): {result.message}"
@@ -898,6 +905,25 @@ class FakeBridge:
         state.trace.append(TraceStep(node="execute", summary=f"Not executed: {error}"))
         self.store.set_status(case_id, "waiting", waiting_for="execution")
         return state.retry
+
+    def _fail(
+        self, case_id: str, approved_hash: str, reason: str, results: list[ActionResult]
+    ) -> None:
+        """Like WorkflowBridge._mark_failed: trace, status failed, audit action_failed."""
+        state = self._case(case_id)
+        state.results = results
+        state.trace.append(TraceStep(node="report", summary=f"Stopped: {reason}", reason=reason))
+        self.store.record_audit(
+            AuditEvent(
+                case_id=case_id,
+                actor="system",
+                event="action_failed",
+                payload_hash=approved_hash,
+                detail=f"{reason} (a bug, not a tool error: no Retry)",
+                at=datetime.now(UTC),
+            )
+        )
+        self._finish(case_id, "failed", reason, results)
 
     def _finish(
         self,
