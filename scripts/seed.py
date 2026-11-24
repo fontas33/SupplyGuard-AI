@@ -12,6 +12,7 @@ differ.
 Steps today:
   graph  -> Neo4j, with the provided support-data/graph/load.cypher (LOAD CSV runs on the
             Neo4j server, which reads the CSVs from its /import folder: see docker-compose.yml)
+  documents -> pgvector collection sg_documents (scripts/ingest_documents.py; embedding calls)
 Knowledge adds its steps here (operational tables in Postgres, documents in pgvector/ChromaDB),
 so the whole team keeps ONE command for the data.
 """
@@ -28,6 +29,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+from scripts.ingest_documents import step_documents  # noqa: E402
 
 GRAPH_DIR = ROOT / "support-data" / "graph"
 LOAD_CYPHER = GRAPH_DIR / "load.cypher"
@@ -153,6 +156,7 @@ def step_graph(reset: bool) -> None:
 # name -> (what it does, function). Knowledge appends its steps here.
 STEPS: dict[str, tuple[str, Callable[[bool], None]]] = {
     "graph": ("Neo4j graph from support-data/graph", step_graph),
+    "documents": ("pgvector documents from support-data/documents", step_documents),
 }
 
 
