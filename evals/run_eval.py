@@ -125,6 +125,9 @@ def main() -> None:
 
     from langsmith import evaluate
 
+    from evals.upload_dataset import load_langsmith_env
+
+    load_langsmith_env()
     evaluators: list[Any] = [supplyguard_evaluator]
     if args.judge:
         from evals.judge import judge_evaluator

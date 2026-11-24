@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
@@ -181,3 +183,21 @@ def test_keyword_baseline_never_leaks_and_finds_the_procedures() -> None:
         "margins by customer tier", get_user("u-pm-01"), 20
     )
     assert len(QUERIES) >= 12
+
+
+def test_langsmith_scripts_read_the_endpoint_from_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """401 'Invalid token' came from a client that never read .env (US endpoint, EU key)."""
+    from evals.upload_dataset import load_langsmith_env
+
+    for name in ("LANGSMITH_API_KEY", "LANGSMITH_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / ".env"
+    with pytest.raises(SystemExit, match="LANGSMITH_API_KEY"):
+        load_langsmith_env(env_file)
+    env_file.write_text(
+        "LANGSMITH_API_KEY=lsv2_test\nLANGSMITH_ENDPOINT=https://eu.api.smith.langchain.com\n"
+    )
+    load_langsmith_env(env_file)
+    assert os.environ["LANGSMITH_ENDPOINT"] == "https://eu.api.smith.langchain.com"

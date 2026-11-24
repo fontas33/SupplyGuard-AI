@@ -7,15 +7,37 @@ Safe to run again: examples are matched by case_id, so old experiments stay comp
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
 from langsmith import Client
 
+from app.guardrails.data import REPO_ROOT
 from evals.dataset import load_cases, to_example
 
 DATASET_NAME = "supplyguard-eval"
 
 
+def load_langsmith_env(env_file: Path | None = None) -> None:
+    """Read .env (LANGSMITH_API_KEY, LANGSMITH_ENDPOINT, ...) before any LangSmith call.
+
+    Without it the client falls back to the US endpoint, and a key of the EU workspace that the
+    project uses (https://eu.api.smith.langchain.com) is answered with 401 "Invalid token".
+    """
+    load_dotenv(env_file or REPO_ROOT / ".env")  # values already in the environment win
+    if not os.getenv("LANGSMITH_API_KEY"):
+        raise SystemExit("LANGSMITH_API_KEY is not set: add it to .env (never to the repo).")
+
+
+def langsmith_client(env_file: Path | None = None) -> Client:
+    load_langsmith_env(env_file)
+    return Client()
+
+
 def main() -> None:
-    client = Client()
+    client = langsmith_client()
+    print(f"LangSmith endpoint: {client.api_url}")
     if client.has_dataset(dataset_name=DATASET_NAME):
         dataset = client.read_dataset(dataset_name=DATASET_NAME)
     else:
