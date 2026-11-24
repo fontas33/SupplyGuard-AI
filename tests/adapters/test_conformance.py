@@ -7,7 +7,9 @@ it. No service is contacted: each class is built with a stand-in connection that
 
 from typing import Any
 
-from app.contracts import DocumentRetriever, GraphTools, InventoryTools
+from app.adapters.procurement import PostgresProcurementTools
+from app.contracts import DocumentRetriever, GraphTools, InventoryTools, ProcurementTools
+from app.fakes import FakeProcurement
 from app.knowledge.graph_tools import Neo4jGraphTools
 from app.knowledge.inventory_tools import PostgresInventoryTools
 from app.knowledge.retriever import PgVectorRetriever
@@ -15,6 +17,10 @@ from app.knowledge.retriever import PgVectorRetriever
 
 def _never_connect() -> Any:
     raise AssertionError("the conformance test must not open a connection")
+
+
+def accept_procurement(tools: ProcurementTools) -> ProcurementTools:
+    return tools
 
 
 def accept_graph(tools: GraphTools) -> GraphTools:
@@ -42,3 +48,8 @@ def test_postgres_inventory_tools_is_inventory_tools() -> None:
 def test_pgvector_retriever_is_document_retriever() -> None:
     retriever = PgVectorRetriever(store=object())
     assert accept_retriever(retriever) is retriever
+
+
+def test_postgres_procurement_tools_is_procurement_tools() -> None:
+    tools = PostgresProcurementTools(writer=FakeProcurement(), connect=_never_connect)
+    assert accept_procurement(tools) is tools

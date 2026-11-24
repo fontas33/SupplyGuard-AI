@@ -1,0 +1,126 @@
+"""One bundle with every tool the graph needs: real_tools() or fake_tools(). Owner: Workflow.
+
+Both return the same ToolBundle, so swapping fake -> real is one line where the graph is built,
+and the graph never knows which one it got. What has no real implementation yet stays fake and
+SAYS so: a warning in the log and the part in `simulated`, which the bridge shows to the user
+("procurement.execute: simulated"). Never a silent fake in the demo.
+
+Real today (S3, step 0): procurement reads (Postgres), inventory (Postgres), graph (Neo4j),
+retriever (pgvector). Still simulated: procurement.execute (no procurement MCP yet), risk
+(McpRiskFeed = step 2), memory (PgVectorCaseMemory, PR #12, not on develop yet), store (no
+CaseStore tables yet).
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Literal, get_args
+
+from app.adapters.procurement import PostgresProcurementTools
+from app.contracts import (
+    CaseMemory,
+    CaseStore,
+    DocumentRetriever,
+    GraphTools,
+    InventoryTools,
+    ProcurementTools,
+    RiskFeed,
+)
+from app.fakes import (
+    FakeCaseMemory,
+    FakeCaseStore,
+    FakeGraph,
+    FakeInventory,
+    FakeProcurement,
+    FakeRetriever,
+    FakeRiskFeed,
+)
+
+logger = logging.getLogger(__name__)
+
+ToolPart = Literal[
+    "procurement.reads",
+    "procurement.execute",
+    "inventory",
+    "graph",
+    "retriever",
+    "risk",
+    "memory",
+    "store",
+]
+ALL_PARTS: frozenset[ToolPart] = frozenset(get_args(ToolPart))
+
+
+@dataclass(frozen=True)
+class ToolBundle:
+    """Every Protocol build_graph takes, plus which parts are simulated (fakes)."""
+
+    procurement: ProcurementTools
+    inventory: InventoryTools
+    graph: GraphTools
+    retriever: DocumentRetriever
+    risk: RiskFeed
+    memory: CaseMemory
+    store: CaseStore
+    simulated: frozenset[ToolPart]
+
+    def __post_init__(self) -> None:
+        unknown = set(self.simulated) - ALL_PARTS
+        if unknown:
+            raise ValueError(
+                f"unknown simulated parts {sorted(unknown)}; "
+                f"hint: use the names of ToolPart {sorted(ALL_PARTS)}"
+            )
+
+    def simulated_notice(self) -> list[str]:
+        """One line per simulated part, sorted: what the bridge shows ('risk: simulated')."""
+        return [f"{part}: simulated" for part in sorted(self.simulated)]
+
+
+def _announce(bundle: ToolBundle, kind: str) -> ToolBundle:
+    for line in bundle.simulated_notice():
+        logger.warning("%s tools: %s", kind, line)
+    return bundle
+
+
+def fake_tools() -> ToolBundle:
+    """Every part is a fake from app/fakes.py (tests, UI work without Docker)."""
+    return _announce(
+        ToolBundle(
+            procurement=FakeProcurement(),
+            inventory=FakeInventory(),
+            graph=FakeGraph(),
+            retriever=FakeRetriever(),
+            risk=FakeRiskFeed(),
+            memory=FakeCaseMemory(),
+            store=FakeCaseStore(),
+            simulated=ALL_PARTS,
+        ),
+        "fake",
+    )
+
+
+def real_tools() -> ToolBundle:
+    """The real implementations the team has delivered; the rest stay fakes, declared.
+
+    Nothing connects here: Postgres opens a connection per call, the Neo4j driver and the
+    pgvector store connect on first use.
+    """
+    from app.knowledge.graph_tools import Neo4jGraphTools
+    from app.knowledge.inventory_tools import PostgresInventoryTools
+    from app.knowledge.retriever import PgVectorRetriever
+
+    return _announce(
+        ToolBundle(
+            procurement=PostgresProcurementTools(writer=FakeProcurement()),
+            inventory=PostgresInventoryTools(),
+            graph=Neo4jGraphTools(),
+            retriever=PgVectorRetriever(),
+            risk=FakeRiskFeed(),
+            memory=FakeCaseMemory(),
+            store=FakeCaseStore(),
+            simulated=frozenset({"procurement.execute", "risk", "memory", "store"}),
+        ),
+        "real",
+    )
