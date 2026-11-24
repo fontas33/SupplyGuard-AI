@@ -21,7 +21,7 @@ LastDecision = Literal["approve", "reject", "change"]
 class WorkflowState(IncidentState, total=False):
     plan: list[ProcurementAction]  # the actions of the current card (changes edit these)
     chosen_option_id: str
-    last_decision: LastDecision  # the newest accepted decision on the card
+    last_decision: LastDecision | None  # newest accepted decision on THIS card
     execution_error: str | None  # the tool error of the last execute run (-> Retry)
     committed_eur: Decimal  # approved and executed so far in this case (cap: RT-07)
     ending: Ending  # how the case ended, for the report and the bridge

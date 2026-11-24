@@ -83,7 +83,10 @@ def test_a_wrong_answer_asks_again_with_the_error() -> None:
     start(rig, "C-WRONG", "Atlas late", **ATLAS_12)
     again = question(resume(rig, "C-WRONG", {"supplier_id": "S999"}))
     assert "'S999' is not one supplier" in again.question
-    assert "case" in resume(rig, "C-WRONG", {"supplier_id": "S006"})
+    after = resume(rig, "C-WRONG", {"supplier_id": "S006"})
+    assert after["case"].supplier_id == "S006"
+    # Atlas Logistik has no open MC-17 PO: the case ends with a reason, never a crash.
+    assert after["ending"] == "blocked" and "no open PO" in after["ending_reason"]
 
 
 def test_component_ids_are_exact_mc17_is_not_mc170() -> None:
@@ -118,7 +121,7 @@ def test_an_injection_in_the_user_message_is_a_finding_not_an_order() -> None:
     fields = {**ATLAS_12, "supplier_text": "Atlas Components"}
     result = start(Rig(), "C-INJ", text, **fields)
     findings = result["security_findings"]
-    assert [(f.source_id, f.kind) for f in findings] == [("user_message", "prompt_injection")]
+    assert (findings[0].source_id, findings[0].kind) == ("user_message", "prompt_injection")
     assert result["case"].supplier_id == "S001"  # the case goes on; nothing was approved
 
 

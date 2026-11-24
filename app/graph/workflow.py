@@ -33,8 +33,15 @@ from app.contracts import (
     TraceStep,
 )
 from app.graph.intake import ClarifyNode, IntakeNode
+from app.graph.plan import CaseReader, ChallengeNode, InvestigateNode, OptionsNode
 from app.graph.policies import Policies, load_policies
-from app.graph.routes import route_after_clarify, route_after_intake
+from app.graph.routes import (
+    route_after_challenge,
+    route_after_clarify,
+    route_after_intake,
+    route_after_investigate,
+    route_after_options,
+)
 from app.graph.state import WorkflowState, get_case_id
 
 logger = logging.getLogger(__name__)
@@ -75,6 +82,10 @@ class Workflow:
     def __post_init__(self) -> None:
         self._intake = IntakeNode(self.model)
         self._clarify = ClarifyNode(self.inventory, self.graph, self.policies)
+        read = CaseReader(self.procurement, self.inventory, self.graph, self.risk, self.policies)
+        self._investigate = InvestigateNode(read, self.retriever, self.memory, self.store)
+        self._options = OptionsNode(read, self.store)
+        self._challenge = ChallengeNode(read, self.store, self.policies)
 
     def _skeleton(self, node: str) -> WorkflowState:
         logger.info("%s: skeleton node", node)
@@ -91,13 +102,19 @@ class Workflow:
         return result
 
     def investigate(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
-        return self._skeleton("investigate")
+        """Store the case, impact (calc), evidence with the user's scope, injection findings."""
+        result: WorkflowState = self._investigate(state)  # type: ignore[assignment]
+        return result
 
     def options(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
-        return self._skeleton("options")
+        """build_options (S1); plan_1 = the first feasible option; tier-1 cover."""
+        result: WorkflowState = self._options(state)  # type: ignore[assignment]
+        return result
 
     def challenge(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
-        return self._skeleton("challenge")
+        """Checks on the CURRENT plan, approval tiers, cap on committed + total, the card."""
+        result: WorkflowState = self._challenge(state)  # type: ignore[assignment]
+        return result
 
     def approve(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
         return self._skeleton("approve")
@@ -150,9 +167,9 @@ def build_graph(
     builder.add_edge(START, "intake")
     builder.add_conditional_edges("intake", route_after_intake)
     builder.add_conditional_edges("clarify", route_after_clarify)
-    builder.add_edge("investigate", "options")
-    builder.add_edge("options", "challenge")
-    builder.add_edge("challenge", "approve")
+    builder.add_conditional_edges("investigate", route_after_investigate)
+    builder.add_conditional_edges("options", route_after_options)
+    builder.add_conditional_edges("challenge", route_after_challenge)
     builder.add_edge("approve", "execute")
     builder.add_edge("execute", "report")
     builder.add_edge("report", END)

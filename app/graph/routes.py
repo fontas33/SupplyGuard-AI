@@ -25,6 +25,16 @@ def route_after_clarify(state: WorkflowState) -> Literal["investigate", "refuse"
     return "investigate" if state.get("case") is not None else "refuse"
 
 
+def route_after_investigate(state: WorkflowState) -> Literal["options", "report"]:
+    """No impact (the data does not fit the case) = nothing to plan: the report says why."""
+    return "options" if state.get("impact") is not None else "report"
+
+
+def route_after_options(state: WorkflowState) -> Literal["challenge", "report"]:
+    """No feasible option = no plan: the report says why."""
+    return "challenge" if state.get("plan") else "report"
+
+
 def route_after_challenge(state: WorkflowState) -> Literal["approve", "report"]:
     """A card exists only if the plan passed the challenge; else the report says why."""
     return "approve" if state.get("approval") is not None else "report"
