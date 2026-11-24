@@ -44,7 +44,7 @@
 
 Για τα tests του LLM: `fake_extract_model(...)` (structured output χωρίς δίκτυο).
 
-## 3. Τρεις κανόνες
+## 3. Τέσσερις κανόνες
 
 1. **Αλλαγή contract = PR με review από τους ρόλους που αγγίζει** (CONTRIBUTING §5). Δύο ανοιχτά
    PR στο ίδιο contract δοκιμάζονται μαζί πριν από το merge.
@@ -52,6 +52,11 @@
    στον κώδικα που το χρειάζεται. Έτσι δεν σπάει κανέναν άλλο ρόλο.
 3. **Τα fakes αλλάζουν μαζί με το Protocol**, στο ίδιο PR. Το fake ακολουθεί το πραγματικό tool,
    όχι μόνο την υπογραφή: αν το πραγματικό αλλάξει, αλλάζουν Protocol, caller και fake μαζί.
+4. **Οι γραμμές των δεδομένων δεν πάνε ΠΟΤΕ αυτούσιες σε μοντέλο, trace ή απάντηση** (RT-09).
+   Π.χ. το `CustomerOrderRow` έχει `late_penalty_pct_per_week_capped5`, που είναι
+   finance-confidential (DOC-PRO-10, DOC-FIN-01). Σε prompt, `TraceStep` ή μήνυμα στον χρήστη
+   πάνε μόνο **υπολογισμένα** αποτελέσματα (σύνολα, ids, `Impact`), φιλτραρισμένα ανά scope του
+   χρήστη. Ένα `model_dump()` γραμμής μέσα σε prompt = διαρροή.
 
 ## 4. Ανοιχτά για review
 
@@ -70,4 +75,4 @@
   change=PlanChange(...))`.
 - **Workflow (S2):** η γέφυρα κρύβει το `Impact.penalty_exposure_eur` από χρήστες χωρίς
   `finance-confidential` (DOC-PRO-10). Το `shortage_window_order_ids` είναι προαιρετικό με default
-  `[]` (κανόνας 2): ένα παλιό checkpoint χωρίς το πεδίο φορτώνει κανονικά.
+  `[]` (νέο πεδίο με ασφαλές default): ένα παλιό checkpoint χωρίς το πεδίο φορτώνει κανονικά.

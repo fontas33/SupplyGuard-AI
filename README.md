@@ -55,11 +55,17 @@ docker compose run --rm --build seed
 Πάντα **με `--build`**: το `run` χρησιμοποιεί όπως είναι ένα image που υπάρχει ήδη, οπότε χωρίς
 αυτό μπορεί να τρέξει παλιός κώδικας. Ή από το laptop: `uv run python scripts/seed.py`.
 
-Σήμερα φορτώνει τον **γράφο** (Neo4j) με το έτοιμο `support-data/graph/load.cypher` και
-ελέγχει ότι οι κόμβοι και οι σχέσεις ταιριάζουν με τα CSV (αλλιώς σταματά με σφάλμα). Το
-Knowledge προσθέτει τα δικά του βήματα (Postgres, pgvector, ChromaDB) στο ίδιο script.
-Ασφαλές να ξανατρέξει: δεν φορτώνει τίποτα δύο φορές. `--reset` σβήνει πρώτα τον γράφο,
-`--only graph` τρέχει ένα βήμα.
+Σήμερα φορτώνει:
+- `graph`: τον **γράφο** (Neo4j) με το έτοιμο `support-data/graph/load.cypher` και ελέγχει ότι
+  οι κόμβοι και οι σχέσεις ταιριάζουν με τα CSV (αλλιώς σταματά με σφάλμα).
+- `tables`: τους **επιχειρησιακούς πίνακες** (PostgreSQL), έναν ανά CSV του
+  `support-data/structured/`, με το ίδιο όνομα και τις ίδιες στήλες (`scripts/load_structured.py`).
+  Οι τιμές μένουν όπως παραδόθηκαν: κενό κείμενο = `''` (όχι `NULL`), και το `SUM()` σε ακέραιες
+  στήλες επιστρέφει `Decimal`.
+
+Ασφαλές να ξανατρέξει: δεν φορτώνει τίποτα δύο φορές, και **δεν σβήνει** ό,τι έγραψε η εφαρμογή
+(π.χ. παραγγελίες του MCP). Αν ένας πίνακας διαφέρει από το CSV, σταματά με σφάλμα χωρίς να αλλάξει
+τίποτα. `--reset` σβήνει και ξαναφορτώνει από την αρχή, `--only graph` / `--only tables` τρέχει ένα βήμα.
 
 ### Χρήσιμες εντολές
 
@@ -142,4 +148,5 @@ Markers για tests που θέλουν service: `@pytest.mark.db`, `@pytest.ma
 | `Missing environment variable ...` | Λείπει από το `.env`: σύγκρινε με το `.env.example` |
 | `can't open file '/app/scripts/seed.py'` | Παλιό image: τρέξε το seed **με** `--build` |
 | `Neo4j does not match support-data/graph` | `uv run python scripts/seed.py --reset` (σβήνει και ξαναφορτώνει τον γράφο) |
+| `<πίνακας>: Postgres has ... rows` | Ο πίνακας διαφέρει από το CSV (π.χ. έγραψε ο MCP). `uv run python scripts/seed.py --only tables --reset` τον ξαναφτιάχνει (**σβήνει** ό,τι έγραψε η εφαρμογή) |
 | Το Neo4j «τρώει» πολλή μνήμη | Ρύθμισε το όριο του WSL2 στο `C:\Users\<εσύ>\.wslconfig` (`memory=6GB`) |

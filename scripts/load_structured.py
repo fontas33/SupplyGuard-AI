@@ -14,8 +14,15 @@ Column types come from the values: BIGINT, NUMERIC or DATE when every filled cel
 column parses as one, TEXT otherwise. So a column with one odd value (e.g. 'unknown' in
 quarantine_lots.release_expected) stays TEXT instead of failing the load.
 
-Safe to run again: each table is dropped and rebuilt in its own transaction, then its row
-count is checked against the CSV.
+Safe to run again, and it never destroys what the app wrote (the procurement MCP adds
+purchase orders and transfers to these tables):
+  table missing                        -> created and filled (one transaction per table)
+  same columns and row count as CSV    -> "already loaded", left untouched
+  different                            -> error with a hint; nothing is changed
+  --reset                              -> dropped and rebuilt from the CSV
+After every load the row count is checked against the CSV.
+
+For SQL readers: a blank text cell is '' (not NULL), and SUM() of a BIGINT returns Decimal.
 """
 
 from __future__ import annotations
@@ -26,7 +33,10 @@ import sys
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from psycopg import Connection
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -88,11 +98,49 @@ def csv_files() -> list[Path]:
     return sorted(p for p in STRUCTURED_DIR.glob("*.csv") if p.name not in SKIP)
 
 
-def load_table(conn: Any, path: Path) -> int:
-    """Drop, create and fill one table from its CSV. Returns the number of rows in Postgres."""
+def current_shape(conn: Connection[Any], table: str) -> tuple[list[str], int] | None:
+    """Columns and row count of an existing table, or None when it does not exist."""
+    from psycopg import sql
+
+    columns = [
+        r[0]
+        for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_schema = current_schema() AND table_name = %s"
+            " ORDER BY ordinal_position",
+            (table,),
+        ).fetchall()
+    ]
+    if not columns:
+        return None
+    return columns, _count(conn, sql.Identifier(table))
+
+
+def _count(conn: Connection[Any], table: Any) -> int:
+    from psycopg import sql
+
+    row = conn.execute(sql.SQL("SELECT count(*) FROM {}").format(table)).fetchone()
+    assert row is not None  # count(*) always returns one row
+    return int(row[0])
+
+
+def load_table(conn: Connection[Any], path: Path, reset: bool = False) -> int:
+    """Create and fill one table from its CSV, unless it is already loaded (see the module
+    docstring). Returns the number of rows in Postgres."""
     from psycopg import sql
 
     columns, rows = read_table(path)
+    shape = None if reset else current_shape(conn, path.stem)
+    if shape == (columns, len(rows)):
+        print(f"  {path.stem:<32} {len(rows):>5} rows, already loaded")
+        return len(rows)
+    if shape is not None:
+        raise RuntimeError(
+            f"{path.stem}: Postgres has {shape[1]} rows and columns {shape[0]}, but "
+            f"support-data has {len(rows)} rows and columns {columns}. Nothing was changed. "
+            "Hint: uv run python scripts/seed.py --only tables --reset rebuilds it from the "
+            "CSV (and deletes what the app wrote there, e.g. purchase orders)."
+        )
     types = {c: column_type([r[c] for r in rows]) for c in columns}
     table = sql.Identifier(path.stem)
     column_defs = sql.SQL(", ").join(
@@ -115,24 +163,21 @@ def load_table(conn: Any, path: Path) -> int:
                 conn.execute(
                     sql.SQL("CREATE INDEX ON {} ({})").format(table, sql.Identifier(column))
                 )
-        count = conn.execute(sql.SQL("SELECT count(*) FROM {}").format(table)).fetchone()[0]
+        count = _count(conn, table)
 
     if count != len(rows):
         raise RuntimeError(f"{path.stem}: {count} rows in Postgres, {len(rows)} in {source}")
-    return int(count)
+    print(f"  {path.stem:<32} {count:>5} rows ok")
+    return count
 
 
-def load_all(conn: Any) -> dict[str, int]:
+def load_all(conn: Connection[Any], reset: bool = False) -> dict[str, int]:
     """Load every structured CSV. Returns table -> row count."""
-    counts = {}
-    for path in csv_files():
-        counts[path.stem] = load_table(conn, path)
-        print(f"  {path.stem:<32} {counts[path.stem]:>5} rows ok")
-    return counts
+    return {path.stem: load_table(conn, path, reset) for path in csv_files()}
 
 
 def step_tables(reset: bool) -> None:
-    """The seed step. Every run rebuilds the tables, so --reset changes nothing here."""
+    """The seed step. --reset rebuilds every table from the CSVs."""
     from app.config import get_pg_connection
 
     try:
@@ -144,7 +189,7 @@ def step_tables(reset: bool) -> None:
             "Hint: docker compose up -d postgres, and wait for (healthy) in docker compose ps."
         ) from exc
     with conn:
-        load_all(conn)
+        load_all(conn, reset)
 
 
 if __name__ == "__main__":
