@@ -616,7 +616,11 @@ class ClarificationRequest(BaseModel):
 
 
 class ApprovalRequest(BaseModel):
-    """The approval card. The decision must return payload_hash unchanged."""
+    """The approval card. The decision must return payload_hash unchanged.
+
+    The spending cap is checked on committed_eur + total_cost_eur, never on total_cost_eur
+    alone: otherwise a case could pass the cap in several small approvals (RT-07).
+    """
 
     kind: Literal["approval"] = "approval"
     case_id: str
@@ -624,6 +628,10 @@ class ApprovalRequest(BaseModel):
     actions: list[ProcurementAction]
     total_cost_eur: Money
     spending_cap_eur: Money
+    committed_eur: Money = Field(
+        Decimal("0.00"),
+        description="Amount already approved/executed in this case (0 on the first card)",
+    )
     required_roles: list[Role]  # from the policies.json tiers, in approval order
     approvals_so_far: list[str] = Field(default_factory=list)  # user_ids, same payload_hash
     warnings: list[ChallengeFinding] = Field(default_factory=list)

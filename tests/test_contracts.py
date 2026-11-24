@@ -394,3 +394,19 @@ def test_security_finding_excerpt_is_short() -> None:
 def test_security_findings_append_in_the_state() -> None:
     hints = get_type_hints(IncidentState, include_extras=True)
     assert hints["security_findings"].__metadata__ == (operator.add,)  # like trace
+
+
+def test_committed_eur_defaults_to_zero_for_old_cards() -> None:
+    # A card stored before committed_eur existed (old checkpoint JSON) still loads.
+    old = {
+        "case_id": "CASE-1",
+        "option_id": "plan_1",
+        "actions": [a.model_dump(mode="json") for a in plan_1()],
+        "total_cost_eur": "30378",
+        "spending_cap_eur": "75000",
+        "required_roles": ["procurement_manager", "finance_controller"],
+        "payload_hash": payload_hash(case_id="CASE-1", actions=plan_1()),
+        "preview": "",
+    }
+    card = ApprovalRequest.model_validate_json(json.dumps(old))
+    assert card.committed_eur == Decimal("0.00")

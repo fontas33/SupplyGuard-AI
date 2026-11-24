@@ -697,6 +697,7 @@ class _FakeCase:
     question: Question | None = None
     approval: Approval | None = None
     done: Done | None = None
+    committed_eur: Decimal = Decimal("0.00")  # approved/executed so far; no card after execution
 
 
 @dataclass
@@ -890,6 +891,7 @@ class FakeBridge:
             actions=actions,
             total_cost_eur=option.recovery_cost_eur,
             spending_cap_eur=Decimal("75000"),
+            committed_eur=state.committed_eur,
             required_roles=_PLAN_1_ROLES,
             evidence_ids=["DOC-CON-S004-v1", "structured/inventory.csv"],
             payload_hash=digest,

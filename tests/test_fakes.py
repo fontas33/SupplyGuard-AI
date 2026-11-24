@@ -400,6 +400,7 @@ def test_bridge_mc17_happy_path(users: dict[str, UserContext]) -> None:
     card = bridge.answer(pm, "CASE-1", {"supplier_id": "S001"})
     assert isinstance(card, Approval)
     assert card.card.total_cost_eur == Decimal("30378.00")
+    assert card.card.committed_eur == Decimal("0.00")  # first card: nothing committed yet
     assert card.card.payload_hash == payload_hash(case_id="CASE-1", actions=card.card.actions)
 
     coordinator = users["u-ic-01"]  # sees every case, but is not the approver PM
