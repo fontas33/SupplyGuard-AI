@@ -119,7 +119,6 @@ from app.config import (
     get_neo4j_driver,
     get_chroma_client,
     get_checkpointer,
-    EXTERNAL_INFO_URL,
     MCP_EXTERNAL_INFO_URL,
 )
 ```
