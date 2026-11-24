@@ -124,7 +124,23 @@ uv run python -m evals.retrieval --with pgvector,chroma,hybrid  # + οι retriev
 ### Retrieval benchmark
 
 14 ερωτήσεις με τα σωστά source ids (golden scenario + procedures), recall@5, MRR, scope leaks
-(πρέπει 0) και `stale@1` (το πρώτο αποτέλεσμα είναι superseded σύμβαση). Ο keyword (BM25)
-baseline: recall@5 1.000, MRR 0.885, leaks 0, stale@1 1 (το Atlas v2 βγαίνει πρώτο). Τα
-pgvector / Chroma / hybrid μπαίνουν στο `RETRIEVERS` όταν είναι έτοιμα· το hybrid με
-`reciprocal_rank_fusion`.
+(πρέπει 0), `stale@1` (το πρώτο αποτέλεσμα είναι superseded σύμβαση) και ms ανά ερώτηση.
+
+```powershell
+docker compose up -d postgres chroma
+uv run python scripts/seed.py --only documents          # θέλει τα Azure embedding keys στο .env
+uv run python -m evals.retrieval --with pgvector,chroma,hybrid,hybrid-bm25 --markdown
+```
+
+- Κάθε `DocumentRetriever` μετράει **ανά έγγραφο**: ζητά k × 4 chunks και κρατά το πρώτο chunk
+  κάθε εγγράφου. Αν λίγα έγγραφα γεμίσουν τα chunks, βγαίνουν λιγότερα από k έγγραφα, άρα το
+  recall@k μπορεί μόνο να πέσει, ποτέ να ανέβει.
+- Το `ms/q` δεν μετράει μία πρώτη κλήση (σύνδεση στη βάση, client των embeddings), ώστε pgvector
+  και Chroma να συγκρίνονται δίκαια.
+- Το **`hybrid-bm25`** είναι ο hybrid μόνο στο BM25 σκέλος του, χωρίς βάση. Βγάζει τα ίδια με τον
+  `keyword` baseline, γιατί και οι δύο είναι BM25 πάνω στα ίδια έγγραφα: δείχνει ότι το keyword
+  σκέλος του hybrid δουλεύει, όχι κάτι παραπάνω.
+- Ένα store που δεν τρέχει γράφεται `skipped` με τον λόγο, τα υπόλοιπα τυπώνονται, και το exit
+  code είναι 1: μια σύγκριση που δεν έτρεξε δεν μοιάζει ποτέ με αποτέλεσμα.
+- `stale@1 = 1` στον keyword: στην ερώτηση για το lead time της Atlas βγαίνει πρώτο το
+  `DOC-CON-S001-v2`. Γι' αυτό η απάντηση περνά κάθε συμβόλαιο από το `policy.check_source_current`.
