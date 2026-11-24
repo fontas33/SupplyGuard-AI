@@ -32,10 +32,12 @@ from app.contracts import (
     RiskFeed,
     TraceStep,
 )
+from app.graph.approval import ApproveNode
 from app.graph.intake import ClarifyNode, IntakeNode
 from app.graph.plan import CaseReader, ChallengeNode, InvestigateNode, OptionsNode
 from app.graph.policies import Policies, load_policies
 from app.graph.routes import (
+    route_after_approve,
     route_after_challenge,
     route_after_clarify,
     route_after_intake,
@@ -86,6 +88,7 @@ class Workflow:
         self._investigate = InvestigateNode(read, self.retriever, self.memory, self.store)
         self._options = OptionsNode(read, self.store)
         self._challenge = ChallengeNode(read, self.store, self.policies)
+        self._approve = ApproveNode(self.store)
 
     def _skeleton(self, node: str) -> WorkflowState:
         logger.info("%s: skeleton node", node)
@@ -117,7 +120,9 @@ class Workflow:
         return result
 
     def approve(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
-        return self._skeleton("approve")
+        """One decision per run (interrupt). PM then FC = two runs on the same hash."""
+        result: WorkflowState = self._approve(state, get_case_id(config))  # type: ignore[assignment]
+        return result
 
     def execute(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
         return self._skeleton("execute")
@@ -170,7 +175,7 @@ def build_graph(
     builder.add_conditional_edges("investigate", route_after_investigate)
     builder.add_conditional_edges("options", route_after_options)
     builder.add_conditional_edges("challenge", route_after_challenge)
-    builder.add_edge("approve", "execute")
+    builder.add_conditional_edges("approve", route_after_approve)
     builder.add_edge("execute", "report")
     builder.add_edge("report", END)
     builder.add_edge("refuse", END)

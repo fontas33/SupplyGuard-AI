@@ -59,7 +59,7 @@ def test_atlas_is_two_suppliers_so_the_graph_asks() -> None:
 def test_a_named_supplier_is_not_asked() -> None:
     rig = Rig()
     result = start(rig, "C-NAMED", "x", **{**ATLAS_12, "supplier_text": "Atlas Components"})
-    assert "__interrupt__" not in result or not result["__interrupt__"]
+    assert result["__interrupt__"][0].value["kind"] == "approval"  # no question: the card
     assert result["case"].supplier_id == "S001"
     assert [s.node for s in result["trace"]][:2] == ["intake", "clarify"]
 

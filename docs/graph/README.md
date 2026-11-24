@@ -9,3 +9,4 @@
 | `01-s2-skeleton.mmd` | S2 Βήμα 1: όλα τα nodes στη σειρά (intake → … → report) και το `refuse`. Μόνο ένα route (intake → clarify ή refuse): εκτός θέματος = άρνηση από κώδικα. |
 | `02-s2-clarify.mmd` | S2 Βήμα 2: το clarify ρωτά με `interrupt()` («ποιος Atlas;») και πάει στο `refuse` όταν ο χρήστης πει δύο φορές «δεν ξέρω» ή το όριο είναι πάνω από €90k. Νέα διακλάδωση clarify → investigate ή refuse. |
 | `03-s2-plan.mmd` | S2 Βήμα 3: investigate → options → challenge είναι κώδικας (όχι LLM). Νέες έξοδοι προς το `report`: δεδομένα που δεν ταιριάζουν στο case (π.χ. κανένα ανοιχτό PO), κανένα εφικτό πλάνο, ή πλάνο που μπλοκάρει ο challenge (π.χ. όριο σε committed + total). |
+| `04-s2-approve.mmd` | S2 Βήμα 4: το approve έχει τέσσερις εξόδους: ξανά approve (ο επόμενος ρόλος στο ΙΔΙΟ hash: PM και μετά FC), challenge (change → έλεγχος ξανά, νέο hash), execute (μόνο όταν ενέκριναν όλοι), report (reject). |
