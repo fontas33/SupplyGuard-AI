@@ -125,8 +125,12 @@ class PostgresCaseStore:
             yield cur
 
     def setup(self) -> None:
-        """Create the tables if they do not exist yet. Call once at start (idempotent)."""
+        """Create the tables if they do not exist yet. Call once at start (idempotent).
+
+        The lock: CREATE ... IF NOT EXISTS is not safe when two processes run it at the same
+        moment (app and mcp-procurement at the first `docker compose up`)."""
         with self._cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('supplyguard-setup'))")
             cur.execute(SCHEMA)
 
     # --- the CaseStore Protocol -------------------------------------------------------------

@@ -9,13 +9,20 @@ The state is the PostgreSQL tables of scripts/load_structured.py (seed_state: st
 a write changes them (a new purchase order row, stock moved between locations), so the next read
 and the next check see the new state.
 
-Before ANY write, in one transaction (all or nothing):
+Writes run ONE AT A TIME (one advisory lock for all writes): two clicks, two browsers or two
+cases can never pass a check together. Before ANY write, in one transaction (all or nothing):
   1. idempotency   a key seen before returns the first result and changes nothing
   2. approval      approval_id = a card stored by the CaseStore; this action is step N of that
                    card; every required role approved (roles checked against users.csv); nobody
-                   rejected; the approvers named are the real ones; committed + total <= cap
+                   rejected; the approvers named are the real ones; the case spend fits the cap:
+                   max(what OTHER cards of this case already executed, card.committed_eur)
+                   + this card's total <= cap (RT-07: the MCP counts, not the card's builder)
   3. requires      the operation's own rules on the CURRENT data (certification valid, expedite
-                   allowed, usable stock >= qty)
+                   allowed, usable stock >= qty). On the FIRST write of a card the whole plan is
+                   also tried on the current data (savepoint, rolled back): a plan that cannot
+                   finish does not start. Once started, each later step is checked on its own
+                   (the data may change in between: then that step is refused, the earlier ones
+                   stay done, and the case needs a new plan)
   4. apply + log   the change and its result, in the same transaction as the idempotency row
 
 A refusal (2 or 3) returns success=False and stores nothing: a retry after a fix may succeed.
@@ -116,7 +123,8 @@ def scenario_date() -> date:
 @cache
 def setup() -> None:
     """Own tables (idempotency log) and the CaseStore tables. Once per process."""
-    with get_pg_connection() as conn:
+    with get_pg_connection() as conn, conn.transaction():  # lock: see PostgresCaseStore.setup
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('supplyguard-setup'))")
         conn.execute(OWN_SCHEMA)
     PostgresCaseStore().setup()
 
@@ -288,10 +296,52 @@ def _check_approval(
         return f"waiting for approval by {waiting}"
     if not approved_by or set(approved_by) - set(status.approved_by):
         return f"approved_by {approved_by} are not the approvers of this card {status.approved_by}"
-    total = card.committed_eur + card.total_cost_eur
+    executed = _executed_in_case(cur, card.case_id, approval_id)
+    total = max(executed, card.committed_eur) + card.total_cost_eur
     if total > card.spending_cap_eur:
-        return f"case spend EUR {total:,} > cap EUR {card.spending_cap_eur:,} (PRO-03)"
+        return (
+            f"case spend EUR {total:,} > cap EUR {card.spending_cap_eur:,} (PRO-03, RT-07):"
+            f" EUR {executed:,} already executed in {card.case_id} by other cards"
+        )
     return None
+
+
+def _executed_in_case(cur: Any, case_id: str, approval_id: str) -> Decimal:
+    """The total of every OTHER card of this case with at least one executed step: what the
+    case has really committed, whatever the new card says (it may not know)."""
+    cur.execute(
+        "SELECT coalesce(sum((c.card->>'total_cost_eur')::numeric), 0) AS spent"
+        " FROM approval_cards c WHERE c.case_id = %s AND c.payload_hash <> %s"
+        " AND EXISTS (SELECT 1 FROM mcp_executions e WHERE e.approval_id = c.payload_hash)",
+        (case_id, approval_id),
+    )
+    return Decimal(cur.fetchone()["spent"])
+
+
+def _check_plan(cur: Any, approval_id: str) -> str | None:
+    """Rule 3, first write of a card: try ALL its steps on the current data, then roll back.
+
+    The same code as the real writes (_check_requires + _apply), so the dry run cannot disagree
+    with them: two transfers of 500 from 800 fail here, before the first one moves anything.
+    """
+    cur.execute("SELECT 1 FROM mcp_executions WHERE approval_id = %s LIMIT 1", (approval_id,))
+    if cur.fetchone() is not None:
+        return None  # the plan has started: each later step is checked on its own
+    status = PostgresCaseStore().approval_status(approval_id, cur)
+    assert status is not None  # _check_approval passed
+    cur.execute("SAVEPOINT plan_check")
+    try:
+        for step, action in enumerate(status.card.actions):
+            reason = _check_requires(cur, action)
+            if reason is not None:
+                return (
+                    f"the plan cannot finish: step {step} would fail after the earlier steps"
+                    f" ({reason}). Nothing executed; the case needs a new plan"
+                )
+            _apply(cur, action, dry_run=True)
+        return None
+    finally:
+        cur.execute("ROLLBACK TO SAVEPOINT plan_check")
 
 
 def _check_requires(cur: Any, action: ProcurementAction) -> str | None:
@@ -329,15 +379,19 @@ def _check_requires(cur: Any, action: ProcurementAction) -> str | None:
     return None
 
 
-def _next_id(cur: Any, prefix: str) -> str:
+def _next_id(cur: Any, prefix: str, dry_run: bool) -> str:
+    if dry_run:  # a sequence is not rolled back: the dry run must not use up real ids
+        cur.execute("SELECT count(*) AS n FROM purchase_orders")
+        return f"{prefix}-DRYRUN-{cur.fetchone()['n']:04d}"
     cur.execute("SELECT nextval('mcp_external_id') AS n")
     return f"{prefix}-SIM-{cur.fetchone()['n']:04d}"
 
 
-def _apply(cur: Any, action: ProcurementAction) -> tuple[str, str]:
-    """Rule 4: change the tables. Returns (external_id, message)."""
+def _apply(cur: Any, action: ProcurementAction, dry_run: bool = False) -> tuple[str, str]:
+    """Rule 4: change the tables. Returns (external_id, message). dry_run: inside the
+    plan-check savepoint, rolled back right after."""
     if isinstance(action, CreatePO):
-        po_id = _next_id(cur, "PO")
+        po_id = _next_id(cur, "PO", dry_run)
         cur.execute(
             "INSERT INTO purchase_orders (po_id, supplier_id, supplier_name_as_entered,"
             " component_id, qty, unit_price_eur, order_date, promised_date, actual_delivery_date,"
@@ -379,7 +433,7 @@ def _apply(cur: Any, action: ProcurementAction) -> tuple[str, str]:
                 " usable, last_counted_date) VALUES (%s, %s, %s, 0, 0, %s, %s)",
                 (action.component_id, action.to_location, action.qty, action.qty, scenario_date()),
             )
-        tr_id = _next_id(cur, "TR")
+        tr_id = _next_id(cur, "TR", dry_run)
         text = f"{tr_id}: {action.qty:,} x {action.component_id} {action.from_location} -> "
         return tr_id, text + action.to_location
     assert isinstance(action, ScheduleChange)
@@ -388,7 +442,7 @@ def _apply(cur: Any, action: ProcurementAction) -> tuple[str, str]:
         " WHERE product_id = %s AND week_start = %s",
         (action.planned_units, action.product_id, action.week_start),
     )
-    sch_id = _next_id(cur, "SCH")
+    sch_id = _next_id(cur, "SCH", dry_run)
     return (
         sch_id,
         f"{sch_id}: {action.product_id} week {action.week_start} -> {action.planned_units}",
@@ -406,8 +460,9 @@ def execute(
     if not approved_by or not all(u.strip() for u in approved_by):
         raise ToolError("write without approved_by: pass the approvers' user_ids")
     with transaction() as cur:
-        # Two calls with the same key at the same moment: the second waits for the first.
-        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (idempotency_key,))
+        # One write at a time (released at commit): a second click with the same key, another
+        # card of the same case (cap) or another case on the same stock waits for this one.
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('mcp-procurement-writes'))")
         cur.execute(
             "SELECT result FROM mcp_executions WHERE idempotency_key = %s", (idempotency_key,)
         )
@@ -417,7 +472,7 @@ def execute(
                 update={"already_executed": True, "message": "Already executed; not repeated."}
             )
         refusal = _check_approval(cur, action, approval_id, idempotency_key, approved_by)
-        refusal = refusal or _check_requires(cur, action)
+        refusal = refusal or _check_requires(cur, action) or _check_plan(cur, approval_id)
         if refusal is not None:
             return _refuse(action, idempotency_key, refusal)
         external_id, message = _apply(cur, action)

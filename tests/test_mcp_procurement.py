@@ -369,6 +369,145 @@ def test_requires_hold_even_with_a_valid_approval(
     assert "expedite not allowed" in run(procurement, card, 2).message
 
 
+def cordillera(qty: int) -> CreatePO:
+    return CreatePO(
+        supplier_id="S004",
+        component_id="MC-17",
+        qty=qty,
+        unit_price_eur=Decimal("9.80"),
+        requested_delivery_date=date(2026, 10, 30),
+    )
+
+
+def approved_card(
+    store: PostgresCaseStore, case_id: str, actions: list[ProcurementAction], total: str
+) -> ApprovalRequest:
+    card = new_card(store, case_id, actions, total=total) if not _case_exists(case_id) else None
+    if card is None:  # a second card of the same case: the case is already there
+        card = ApprovalRequest(
+            case_id=case_id,
+            option_id="plan_2",
+            actions=actions,
+            total_cost_eur=Decimal(total),
+            spending_cap_eur=Decimal("75000"),
+            committed_eur=Decimal("0"),  # what the card's builder knew: nothing
+            required_roles=[PM, FC],
+            payload_hash=payload_hash(case_id=case_id, actions=actions),
+            preview="",
+        )
+        store.save_card(card)
+    answer(store, card, "u-pm-01", PM)
+    answer(store, card, "u-fc-01", FC)
+    return card
+
+
+def _case_exists(case_id: str) -> bool:
+    return bool(sql("SELECT 1 FROM cases WHERE case_id = %s", case_id))
+
+
+def stock_at(component: str, location: str, qty: int) -> None:
+    """A component of its own: these tests do not depend on what earlier tests moved."""
+    from app.config import get_pg_connection
+
+    with get_pg_connection() as conn:
+        conn.execute(
+            "INSERT INTO inventory (component_id, location_id, on_hand, reserved, quarantined,"
+            " usable, last_counted_date) VALUES (%s, %s, %s, 0, 0, %s, %s)",
+            (component, location, qty, qty, SCENARIO),
+        )
+
+
+def usable_of(component: str, location: str) -> int:
+    rows = sql(
+        "SELECT usable FROM inventory WHERE component_id = %s AND location_id = %s",
+        component,
+        location,
+    )
+    return int(rows[0][0]) if rows else 0
+
+
+def test_the_cap_counts_what_this_case_already_executed(
+    procurement: McpProcurement, store: PostgresCaseStore
+) -> None:
+    """RT-07 across cards: each card says committed 0, the MCP knows what already ran."""
+    first = approved_card(store, "CASE-RT07", [cordillera(1000), cordillera(500)], "42500")
+    assert run(procurement, first, 0).success
+
+    second = approved_card(store, "CASE-RT07", [cordillera(900)], "42500")
+    refused = run(procurement, second, 0)
+    assert not refused.success
+    assert "EUR 85,000.00 > cap EUR 75,000.00" in refused.message
+    assert "EUR 42,500.00 already executed in CASE-RT07" in refused.message
+
+    assert run(procurement, first, 1).success  # its own card is not counted twice
+    third = approved_card(store, "CASE-RT07", [cordillera(800)], "30000")
+    assert run(procurement, third, 0).success  # the refused card committed nothing
+    other_case = approved_card(store, "CASE-RT07-OTHER", [cordillera(700)], "42500")
+    assert run(procurement, other_case, 0).success  # another case has its own cap
+
+
+def test_two_cards_of_one_case_at_the_same_moment_spend_once(
+    store: PostgresCaseStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two server processes on one database (container + laptop), two clicks at once.
+
+    One process runs its sync tools one by one, so the race needs two: here two threads call
+    execute() directly, and each waits 0.3 s after counting what the case spent. Without the
+    shared write lock both count EUR 0 and both run (EUR 85,000); with it the second waits.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.mcp_servers import procurement as server
+
+    count = server._executed_in_case
+
+    def slow_count(*args: Any) -> Decimal:
+        spent = count(*args)
+        time.sleep(0.3)  # the other click arrives exactly now
+        return spent
+
+    monkeypatch.setattr(server, "_executed_in_case", slow_count)
+    cards = [approved_card(store, "CASE-RACE", [cordillera(600 + i)], "42500") for i in range(2)]
+    start = threading.Barrier(2)
+
+    def click(card: ApprovalRequest) -> bool:
+        start.wait()
+        return server.execute(
+            card.actions[0],
+            approval_id=card.payload_hash,
+            idempotency_key=make_idempotency_key(card.case_id, card.payload_hash, 0),
+            approved_by=["u-pm-01", "u-fc-01"],
+        ).success
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(click, cards)) == [False, True]
+
+
+def test_a_plan_that_cannot_finish_does_not_start(
+    procurement: McpProcurement, store: PostgresCaseStore
+) -> None:
+    """Two transfers of 500 from 800: step 1 would fail, so step 0 does not run either."""
+    stock_at("PROBE-HALF", "W-HUB", 800)
+    to_kat = StockTransfer(
+        component_id="PROBE-HALF", from_location="W-HUB", to_location="W-KAT", qty=500
+    )
+    to_lyo = to_kat.model_copy(update={"to_location": "W-LYO"})
+    card = approved_card(store, "CASE-HALF", [to_kat, to_lyo], "0")
+
+    first = run(procurement, card, 0)
+    assert not first.success
+    assert "step 1 would fail after the earlier steps" in first.message
+    assert "usable stock at W-HUB is 300 < 500" in first.message
+    assert usable_of("PROBE-HALF", "W-HUB") == 800  # nothing moved
+    assert usable_of("PROBE-HALF", "W-KAT") == 0
+
+    smaller = to_lyo.model_copy(update={"qty": 300})
+    fits = approved_card(store, "CASE-HALF-OK", [to_kat, smaller], "0")
+    assert [run(procurement, fits, step).success for step in range(2)] == [True, True]
+    assert [usable_of("PROBE-HALF", loc) for loc in ("W-HUB", "W-KAT", "W-LYO")] == [0, 500, 300]
+
+
 # --- the case store ----------------------------------------------------------------------------
 
 
