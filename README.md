@@ -36,7 +36,7 @@ docker compose up -d postgres neo4j chroma external-info
 docker compose ps                             # περίμενε μέχρι να γράφουν (healthy)
 uv sync
 uv run python scripts/check_services.py       # όλα OK; (περιμένει το Neo4j έως 60")
-uv run chainlit run app/ui/main.py -w         # το UI με auto-reload
+uv run python -m chainlit run app/ui/main.py -w # το UI με auto-reload
 ```
 
 | Τι | Πού |
@@ -99,8 +99,14 @@ Knowledge προσθέτει τα δικά του βήματα (Postgres, pgvect
 Όλοι παίρνουν συνδέσεις **από το `app/config.py`**, όχι διαβάζοντας μόνοι τους μεταβλητές:
 ```python
 from app.config import (
-    get_chat_model, get_embeddings, get_pg_connection, sqlalchemy_url,
-    get_neo4j_driver, get_chroma_client, get_checkpointer, EXTERNAL_INFO_URL,
+    get_chat_model,
+    get_embeddings,
+    get_pg_connection,
+    sqlalchemy_url,
+    get_neo4j_driver,
+    get_chroma_client,
+    get_checkpointer,
+    EXTERNAL_INFO_URL,
 )
 ```
 - **Μία** μεταβλητή περιβάλλοντος χρειάζεσαι; Πρόσθεσέ τη στο `.env.example` **και** στο

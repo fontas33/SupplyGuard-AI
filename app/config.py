@@ -85,6 +85,7 @@ def get_chroma_client() -> ClientAPI:
 
 # --- Language model (Azure OpenAI) --------------------------------------------
 
+
 @lru_cache
 def get_chat_model(temperature: float = 0.0, max_retries: int | None = None) -> BaseChatModel:
     """The ONE chat model of the project (Azure OpenAI; the deployment comes from .env, so the
@@ -168,13 +169,16 @@ def make_checkpointer() -> PostgresSaver:
     from psycopg_pool import ConnectionPool
 
     # cast: row_factory=dict_row (in kwargs) makes the rows dicts; mypy cannot see that.
-    pool = cast("ConnectionPool[Connection[DictRow]]", ConnectionPool(
-        DATABASE_URL,
-        min_size=1,
-        max_size=4,
-        open=True,
-        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
-    ))
+    pool = cast(
+        "ConnectionPool[Connection[DictRow]]",
+        ConnectionPool(
+            DATABASE_URL,
+            min_size=1,
+            max_size=4,
+            open=True,
+            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        ),
+    )
     saver = PostgresSaver(pool, serde=checkpoint_serializer())
     saver.setup()
     return saver
@@ -184,7 +188,7 @@ def make_checkpointer() -> PostgresSaver:
 def get_checkpointer() -> PostgresSaver:
     """The ONE checkpointer of the process (Postgres): pass it to build_graph().
 
-        from app.config import get_checkpointer
-        graph = build_graph(checkpointer=get_checkpointer(), ...)
+    from app.config import get_checkpointer
+    graph = build_graph(checkpointer=get_checkpointer(), ...)
     """
     return make_checkpointer()

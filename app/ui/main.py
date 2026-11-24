@@ -1,7 +1,7 @@
 """
 SupplyGuard AI Chainlit UI. Owner: Interface.
 
-Run from the project root:  uv run chainlit run app/ui/main.py -w
+Run from the project root:  uv run python -m chainlit run app/ui/main.py -w
 
 A placeholder so `docker compose up` has an app to start. Interface replaces it with the
 real chat (incident case, progress, evidence, approval) on top of the workflow.

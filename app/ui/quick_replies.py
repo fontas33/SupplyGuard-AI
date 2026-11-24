@@ -16,8 +16,7 @@ EMPTY_REPLY = "Please enter a message describing a supply-chain disruption."
 QUICK_REPLIES = {
     **{
         greeting: (
-            f"{greeting.capitalize()}! How can I help you investigate a "
-            "supply-chain disruption?"
+            f"{greeting.capitalize()}! How can I help you investigate a supply-chain disruption?"
         )
         for greeting in GREETINGS
     },

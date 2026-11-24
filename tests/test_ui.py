@@ -59,9 +59,7 @@ def test_incoming_message_preserves_the_chat_thread_id() -> None:
         ("Thank you.", "You're welcome! Send another supply disruption whenever you're ready."),
     ],
 )
-def test_standalone_greetings_and_thanks_get_fixed_replies(
-    text: str, expected: str
-) -> None:
+def test_standalone_greetings_and_thanks_get_fixed_replies(text: str, expected: str) -> None:
     assert quick_replies.quick_reply(text) == expected
 
 
