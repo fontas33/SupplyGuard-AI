@@ -92,18 +92,22 @@ def expected_graph() -> tuple[Counter[str], Counter[str]]:
 
 def graph_counts(driver: Any) -> tuple[Counter[str], Counter[str]]:
     """What Neo4j holds now: nodes per label, relationships per type."""
-    nodes = Counter({
-        r["label"]: r["n"]
-        for r in driver.execute_query(
-            "MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS n"
-        ).records
-    })
-    rels = Counter({
-        r["type"]: r["n"]
-        for r in driver.execute_query(
-            "MATCH ()-[r]->() RETURN type(r) AS type, count(*) AS n"
-        ).records
-    })
+    nodes = Counter(
+        {
+            r["label"]: r["n"]
+            for r in driver.execute_query(
+                "MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS n"
+            ).records
+        }
+    )
+    rels = Counter(
+        {
+            r["type"]: r["n"]
+            for r in driver.execute_query(
+                "MATCH ()-[r]->() RETURN type(r) AS type, count(*) AS n"
+            ).records
+        }
+    )
     return nodes, rels
 
 

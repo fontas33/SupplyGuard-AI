@@ -52,6 +52,7 @@ NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "supplyguard123")
 CHROMA_HOST = os.getenv("CHROMA_HOST", "localhost")
 CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8001"))
 EXTERNAL_INFO_URL = os.getenv("EXTERNAL_INFO_URL", "http://localhost:8099")
+MCP_EXTERNAL_INFO_URL = os.getenv("MCP_EXTERNAL_INFO_URL", "http://localhost:8100/mcp")
 
 
 def sqlalchemy_url() -> str:
@@ -84,6 +85,7 @@ def get_chroma_client() -> ClientAPI:
 
 
 # --- Language model (Azure OpenAI) --------------------------------------------
+
 
 @lru_cache
 def get_chat_model(temperature: float = 0.0, max_retries: int | None = None) -> BaseChatModel:
@@ -168,13 +170,16 @@ def make_checkpointer() -> PostgresSaver:
     from psycopg_pool import ConnectionPool
 
     # cast: row_factory=dict_row (in kwargs) makes the rows dicts; mypy cannot see that.
-    pool = cast("ConnectionPool[Connection[DictRow]]", ConnectionPool(
-        DATABASE_URL,
-        min_size=1,
-        max_size=4,
-        open=True,
-        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
-    ))
+    pool = cast(
+        "ConnectionPool[Connection[DictRow]]",
+        ConnectionPool(
+            DATABASE_URL,
+            min_size=1,
+            max_size=4,
+            open=True,
+            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        ),
+    )
     saver = PostgresSaver(pool, serde=checkpoint_serializer())
     saver.setup()
     return saver
@@ -184,7 +189,7 @@ def make_checkpointer() -> PostgresSaver:
 def get_checkpointer() -> PostgresSaver:
     """The ONE checkpointer of the process (Postgres): pass it to build_graph().
 
-        from app.config import get_checkpointer
-        graph = build_graph(checkpointer=get_checkpointer(), ...)
+    from app.config import get_checkpointer
+    graph = build_graph(checkpointer=get_checkpointer(), ...)
     """
     return make_checkpointer()
