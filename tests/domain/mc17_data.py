@@ -19,11 +19,11 @@ from fakes import (
     FakeInventory,
     FakeProcurement,
     FakeRiskFeed,
-    read_csv,
     scenario_date,
 )
 
 from app.contracts import (
+    BomLine,
     CustomerOrderRow,
     FactoryId,
     InventoryRow,
@@ -35,7 +35,6 @@ from app.contracts import (
 from app.domain.calc import (
     AT_RISK_WINDOW_DAYS,
     ApprovalTier,
-    BomLine,
     daily_demand_by_factory,
     day_number,
     parse_approval_tiers,
@@ -66,10 +65,8 @@ def policies() -> dict[str, Any]:
 
 @cache
 def bom() -> tuple[BomLine, ...]:
-    return tuple(
-        BomLine(r["product_id"], r["component_id"], int(r["qty_per_unit"]))
-        for r in read_csv(SUPPORT_DATA, "structured/bill_of_materials.csv")
-    )
+    """MC-17 BOM lines through GraphTools.bom_lines (FakeGraph on graph/rel_used_in.csv)."""
+    return tuple(FakeGraph().bom_lines(COMPONENT))
 
 
 @dataclass(frozen=True)

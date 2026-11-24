@@ -18,6 +18,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from app.contracts import (
     CENT,
+    BomLine,
     CustomerOrderRow,
     FactoryId,
     Impact,
@@ -131,17 +132,11 @@ def usable_by_location(rows: Iterable[InventoryRow], component_id: str) -> dict[
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class BomLine:
-    """One structured/bill_of_materials.csv row (internal data)."""
-
-    product_id: str
-    component_id: str
-    qty_per_unit: int
-
-
 def affected_products(bom: Iterable[BomLine], component_id: str) -> list[str]:
-    """Products whose BOM contains the component, exact id, sorted (6 products for MC-17)."""
+    """Products whose BOM contains the component, exact id, sorted (6 products for MC-17).
+
+    bom = GraphTools.bom_lines(component_id) (the contract's BomLine); filtered again here, so a
+    wider list (several components) gives the same answer."""
     return sorted({line.product_id for line in bom if line.component_id == component_id})
 
 
@@ -425,6 +420,7 @@ def build_impact(
         uncovered_units=uncovered_units(totals.usable, daily, delayed_day),
         affected_products=sorted(products),
         at_risk_order_ids=[o.order_id for o in risky],
+        shortage_window_order_ids=[o.order_id for o in missing_date],
         revenue_at_risk_eur=revenue_at_risk(risky),
         penalty_exposure_eur=penalty_exposure(missing_date, weeks),
     )

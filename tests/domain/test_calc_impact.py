@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 import pytest
-from fakes import SUPPORT_DATA, needs_support_data, read_csv
+from fakes import SUPPORT_DATA, FakeGraph, needs_support_data, read_csv
 
 from app.contracts import InventoryRow
 from app.domain.calc import (
@@ -74,7 +74,9 @@ def test_component_filter_is_exact_equality() -> None:
     prefix_total = sum(r.usable for r in inventory if r.component_id.startswith("MC-17"))
     assert prefix_total != 3200  # a startswith filter would give a wrong number
     assert stock_totals(inventory, COMPONENT).usable == 3200
-    assert affected_products(bom(), COMPONENT) == golden()["affected_products"]
+    graph = FakeGraph()
+    wide = [line for c in sorted(lookalikes) for line in graph.bom_lines(c)]
+    assert affected_products(wide, COMPONENT) == golden()["affected_products"]
 
 
 def test_an_inconsistent_inventory_row_fails_loudly() -> None:
@@ -216,6 +218,8 @@ def test_build_impact_gives_every_golden_number() -> None:
     assert impact.affected_products == gold["affected_products"]
     assert len(impact.at_risk_order_ids) == 77
     assert impact.at_risk_order_ids == sorted(impact.at_risk_order_ids)
+    assert len(impact.shortage_window_order_ids) == 36
+    assert set(impact.shortage_window_order_ids) <= set(impact.at_risk_order_ids)
 
 
 def test_sensitivity_on_the_16_day_email_ev_0100() -> None:
