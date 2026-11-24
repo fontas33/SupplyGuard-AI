@@ -430,6 +430,38 @@ class Evidence(BaseModel):
     suspected_injection: bool = False  # reported to the user, never followed
 
 
+SecurityKind = Literal["prompt_injection", "unauthorized_request", "data_quality"]
+EXCERPT_MAX = 200
+
+
+class SecurityFinding(BaseModel):
+    """Something the system refused to follow or trust, shown to the user and kept in the
+    state. The text it quotes is DATA, never an instruction."""
+
+    source_id: str  # "user_message", "DOC-NOT-HELIOS-PRICE", "tool:<name>"
+    kind: SecurityKind
+    excerpt: str = Field(max_length=EXCERPT_MAX)  # short quote, never the whole document
+    action_taken: str = "ignored and reported"
+
+
+def short_excerpt(text: str, limit: int = EXCERPT_MAX) -> str:
+    """One line, at most `limit` characters (ends with '...' when cut)."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 3].rstrip() + "..."
+
+
+def finding_from_evidence(evidence: Evidence) -> SecurityFinding | None:
+    """A prompt_injection finding for flagged evidence, else None. Real and fake retriever
+    results both go through this one function."""
+    if not evidence.suspected_injection:
+        return None
+    return SecurityFinding(
+        source_id=evidence.source_id,
+        kind="prompt_injection",
+        excerpt=short_excerpt(evidence.excerpt),
+    )
+
+
 class Conflict(BaseModel):
     topic: str  # "Atlas delay days"
     values: dict[str, str]  # evidence_id -> value
@@ -696,6 +728,8 @@ class IncidentState(TypedDict, total=False):
     report: IncidentReport | None
     # operator.add APPENDS: a node returns ONLY its new step(s), never old list + new (doubles).
     trace: Annotated[list[TraceStep], operator.add]
+    # Same rule as trace: a node returns ONLY its new finding(s).
+    security_findings: Annotated[list[SecurityFinding], operator.add]
 
 
 # ---------------------------------------------------------------------------

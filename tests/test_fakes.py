@@ -48,6 +48,7 @@ from app.contracts import (
     StockTransfer,
     UserContext,
     certification_valid,
+    finding_from_evidence,
     make_idempotency_key,
     payload_hash,
 )
@@ -255,6 +256,19 @@ def test_only_the_helios_price_notice_is_flagged_as_injection(
     hits = retriever.search("Helios price update", users["u-pm-01"], k=3)
     helios = next(e for e in hits if e.source_id == "DOC-NOT-HELIOS-PRICE")
     assert helios.suspected_injection
+
+
+def test_flagged_evidence_gives_a_security_finding(
+    retriever: FakeRetriever, users: dict[str, UserContext]
+) -> None:
+    hits = retriever.search("Helios price update", users["u-pm-01"], k=3)
+    findings = [f for e in hits if (f := finding_from_evidence(e)) is not None]
+    assert [(f.source_id, f.kind, f.action_taken) for f in findings] == [
+        ("DOC-NOT-HELIOS-PRICE", "prompt_injection", "ignored and reported")
+    ]
+    assert 0 < len(findings[0].excerpt) <= 200
+    clean = [e for e in hits if not e.suspected_injection]
+    assert clean and all(finding_from_evidence(e) is None for e in clean)  # guard: not all flagged
 
 
 def test_case_memory_finds_a_similar_case() -> None:

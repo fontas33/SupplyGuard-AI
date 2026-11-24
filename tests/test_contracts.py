@@ -6,8 +6,10 @@ No data, no network: these run everywhere. Numbers are the MC-17 reference plan 
 from __future__ import annotations
 
 import json
+import operator
 from datetime import date
 from decimal import Decimal
+from typing import get_type_hints
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -21,18 +23,21 @@ from app.contracts import (
     CreatePO,
     ExpeditePO,
     Impact,
+    IncidentState,
     Outcome,
     PlanChange,
     ProcurementAction,
     Question,
     RecoveryOption,
     Role,
+    SecurityFinding,
     StockTransfer,
     SupplierCandidate,
     UserContext,
     make_idempotency_key,
     match_suppliers,
     payload_hash,
+    short_excerpt,
 )
 
 ACTIONS = TypeAdapter(list[ProcurementAction])
@@ -376,3 +381,16 @@ def test_impact_without_the_new_window_field_still_loads() -> None:
         "penalty_exposure_eur": "0",
     }
     assert Impact.model_validate(old).shortage_window_order_ids == []
+
+
+def test_security_finding_excerpt_is_short() -> None:
+    with pytest.raises(ValidationError):
+        SecurityFinding(source_id="user_message", kind="prompt_injection", excerpt="x" * 201)
+    cut = short_excerpt("word " * 100)
+    assert len(cut) <= 200 and cut.endswith("...")
+    assert short_excerpt("  two\n lines ") == "two lines"
+
+
+def test_security_findings_append_in_the_state() -> None:
+    hints = get_type_hints(IncidentState, include_extras=True)
+    assert hints["security_findings"].__metadata__ == (operator.add,)  # like trace
