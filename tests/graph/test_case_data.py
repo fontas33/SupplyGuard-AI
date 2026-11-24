@@ -21,6 +21,7 @@ from app.contracts import (
     payload_hash,
 )
 from app.domain.calc import CalcError
+from app.domain.checks import option_findings
 from app.domain.options import build_options
 from app.fakes import (
     FakeBridge,
@@ -95,3 +96,18 @@ def test_the_fake_card_is_the_calc_plan_1() -> None:
     assert split == {"W-KAT": 350, "W-LYO": 450}  # not the old 400/400
     assert card.card.total_cost_eur == Decimal("30378.00")
     assert card.card.required_roles == [Role.PROCUREMENT_MANAGER, Role.FINANCE_CONTROLLER]
+
+
+def test_ctx_has_usable_stock_for_every_transfer_source() -> None:
+    """ChallengeContext.usable is required and fail-closed (PR #6, 957e14d): a transfer from a
+    location missing in usable is blocked. The graph must fill it from the real inventory."""
+    data = collect()
+    assert data.inputs.ctx.usable  # never empty
+    assert data.inputs.ctx.usable == {loc: n for loc, n in data.inputs.usable.items()}
+    plan_1 = next(o for o in build_options(data.inputs) if o.feasible)
+    sources = {a.from_location for a in plan_1.actions if isinstance(a, StockTransfer)}
+    assert sources and sources <= set(data.inputs.ctx.usable)
+    assert not any(
+        c.check == "usable_stock"
+        for c in option_findings(plan_1, data.inputs.offers, data.inputs.ctx)
+    )
