@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
 import sys
 import uuid
 from collections.abc import Callable
@@ -86,9 +87,11 @@ STARTER = "u-pm-01"  # opens the case; PM then FC approve
 
 
 def hard_exit() -> NoReturn:
-    """kill -9: no cleanup, no checkpoint after this point, nothing kept in memory."""
+    """A real kill -9 (SIGKILL to this process): no cleanup, no checkpoint after this point,
+    nothing kept in memory. The shell shows exit 137."""
     print("[start] *** the app dies here (kill -9) ***", flush=True)
-    os._exit(137)
+    os.kill(os.getpid(), signal.SIGKILL)
+    raise SystemExit(137)  # never reached: SIGKILL cannot be caught
 
 
 def user_with(role: Role) -> UserContext:

@@ -307,7 +307,11 @@ class WorkflowBridge:
         process reads it as Retry(error=None) (EV-0088). Only an exception we SEE is a bug.
         """
         try:
-            self.graph.invoke(payload, _config(case_id))
+            # durability="sync": each checkpoint is IN Postgres before the next step starts.
+            # LangGraph's default ("async") writes it in the background while execute already
+            # runs: a kill -9 there lost the "approved, go to execute" checkpoint and the case
+            # was silently forgotten (S3b step 4, real SIGKILL). Costs one wait per step.
+            self.graph.invoke(payload, _config(case_id), durability="sync")
         except BridgeError:
             raise
         except TOOL_ERRORS:  # not from a node (execute catches them): the checkpointer is down

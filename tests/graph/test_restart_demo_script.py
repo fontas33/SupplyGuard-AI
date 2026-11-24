@@ -8,9 +8,15 @@ procurement MCP server (a local process on this module's schema), as in the demo
 
 from __future__ import annotations
 
+import os
+import re
+import signal
+import subprocess
+import sys
 import uuid
 from collections.abc import Iterator
 from dataclasses import replace
+from pathlib import Path
 from typing import NoReturn
 
 import pytest
@@ -35,6 +41,7 @@ def die() -> NoReturn:
     raise Killed("kill -9 (test)")
 
 
+ROOT = Path(__file__).resolve().parents[2]
 MCP_URL: list[str] = []  # set by the module fixture
 
 
@@ -98,3 +105,26 @@ def test_resume_never_calls_the_llm() -> None:
     model = demo.NoLlmOnResume(messages=iter(()))
     with pytest.raises(RuntimeError, match="called the LLM"):
         model.invoke("hello")
+
+
+@pytest.mark.parametrize("kill_at", demo.KILL_POINTS)
+def test_a_real_kill_9_at_every_point_resumes_and_executes_once(case_id: str, kill_at: str) -> None:
+    """The script in its OWN process, killed with SIGKILL (not an exception): only what was
+    really written to Postgres survives. Caught in S3b: with LangGraph's default
+    durability="async", the checkpoint before execute was lost and the approved case was
+    silently forgotten (before_execute: "nothing waits", 0 rows)."""
+    env = {**os.environ, "MCP_PROCUREMENT_URL": MCP_URL[0]}  # PGOPTIONS: this module's schema
+    args = [sys.executable, "scripts/restart_demo.py", "--start", "--offline", "--kill-at", kill_at]
+    proc = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
+    assert proc.returncode == -signal.SIGKILL, proc.stderr[-2000:]
+    found = re.search(r"case_id=(\S+)", proc.stdout)
+    assert found is not None, proc.stdout
+    killed = found.group(1)
+
+    done = demo.resume(killed, tools=process_tools())  # a NEW process
+    assert isinstance(done, Done) and done.status == "executed", done
+    executed = demo.proof(killed)
+    assert len(executed) == len(done.results) == len(set(executed))  # one row per step
+    assert demo.approvals_recorded(killed) == ["u-pm-01", "u-fc-01"]
+    assert demo.resume(killed, tools=process_tools()) is None  # nothing runs again
+    assert demo.proof(killed) == executed
