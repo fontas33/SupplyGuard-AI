@@ -2,11 +2,12 @@
 #   docker compose up                                -> everything (Chainlit on http://localhost:8000)
 #   docker compose up -d postgres neo4j chroma external-info
 #                                                    -> only the services (run the code with uv)
+#   docker compose run --rm --build seed             -> load support-data/ (always with --build)
 #   docker compose down                              -> stop, KEEP the data (volumes)
 #   docker compose down -v                           -> stop AND delete all data (fresh start)
 name: supplyguard-ai
 
-# Shared by the app (and later the seed job): inside Docker, services are reached by name.
+# Shared by the app and the seed job: inside Docker, services are reached by name.
 x-app-env: &app-env
   DATABASE_URL: postgresql://${POSTGRES_USER:-supplyguard}:${POSTGRES_PASSWORD:-supplyguard}@postgres:5432/${POSTGRES_DB:-supplyguard}
   NEO4J_URI: bolt://neo4j:7687
@@ -99,6 +100,18 @@ services:
     ports:
       - "${APP_PORT:-8000}:8000"                    # Chainlit: http://localhost:8000
     depends_on: *wait-for-services
+
+  # One-off job, NOT started by `docker compose up`:  docker compose run --rm --build seed
+  # Always with --build: `run` reuses an existing image as is, so without it old code may run.
+  # Loads support-data/ (scripts/seed.py). Safe to run again: nothing is loaded twice.
+  seed:
+    build: .
+    image: supplyguard-ai-app
+    profiles: ["tools"]
+    env_file: .env
+    environment: *app-env
+    depends_on: *wait-for-services
+    command: ["python", "scripts/seed.py"]
 
 volumes:
   postgres_data:
