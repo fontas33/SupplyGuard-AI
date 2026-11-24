@@ -13,15 +13,6 @@ from decimal import Decimal
 from functools import cache
 from typing import Any
 
-from fakes import (
-    SUPPORT_DATA,
-    FakeGraph,
-    FakeInventory,
-    FakeProcurement,
-    FakeRiskFeed,
-    scenario_date,
-)
-
 from app.contracts import (
     BomLine,
     CustomerOrderRow,
@@ -43,6 +34,14 @@ from app.domain.calc import (
 )
 from app.domain.checks import ChallengeContext
 from app.domain.options import OptionInputs
+from app.fakes import (
+    SUPPORT_DATA,
+    FakeGraph,
+    FakeInventory,
+    FakeProcurement,
+    FakeRiskFeed,
+    scenario_date,
+)
 
 COMPONENT = "MC-17"
 DELAYED_SUPPLIER = "S001"

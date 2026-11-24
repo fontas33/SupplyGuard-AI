@@ -8,9 +8,9 @@ documents seed step) and is skipped without Docker.
 from __future__ import annotations
 
 import pytest
-from fakes import load_users
 
 from app.contracts import DocType, DocumentRetriever, Evidence, UserContext
+from app.fakes import load_users
 from app.knowledge.chroma_retriever import chroma_where
 from app.knowledge.hybrid import BM25, HybridRetriever, rrf, tokenize
 from app.knowledge.retriever import scope_filter

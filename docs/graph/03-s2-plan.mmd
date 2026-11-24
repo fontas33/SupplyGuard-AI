@@ -1,0 +1,35 @@
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	intake(intake)
+	clarify(clarify)
+	investigate(investigate)
+	options(options)
+	challenge(challenge)
+	approve(approve)
+	execute(execute)
+	report(report)
+	refuse(refuse)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> intake;
+	approve --> execute;
+	challenge -.-> approve;
+	challenge -.-> report;
+	clarify -.-> investigate;
+	clarify -.-> refuse;
+	execute --> report;
+	intake -.-> clarify;
+	intake -.-> refuse;
+	investigate -.-> options;
+	investigate -.-> report;
+	options -.-> challenge;
+	options -.-> report;
+	refuse --> __end__;
+	report --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc

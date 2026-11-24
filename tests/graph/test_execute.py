@@ -1,0 +1,144 @@
+"""execute + retry: each approved step runs once (idempotency keys), a tool error waits for
+Retry with the approval kept, a retry reuses the SAME keys, a bug is never a Retry."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from langgraph.types import Command
+from markers import needs_support_data
+
+from app.contracts import ActionResult, CreatePO, ProcurementAction, make_idempotency_key
+from app.graph.execution import ExecuteNode
+from graph.helpers import Rig
+from graph.test_approve import FC, PM, answer, cfg, send, to_card
+
+pytestmark = needs_support_data
+
+
+def approved(rig: Rig, case_id: str) -> tuple[str, dict[str, Any]]:
+    """Run to the card, PM then FC approve; return the hash and the last invoke output."""
+    card = to_card(rig, case_id)
+    after_pm, _ = send(rig, case_id, answer(card, PM))
+    assert after_pm is not None
+    out: dict[str, Any] = rig.app.invoke(Command(resume=answer(after_pm, FC)), cfg(case_id))
+    return card.payload_hash, out
+
+
+def retry_pause(out: dict[str, Any]) -> dict[str, Any] | None:
+    pauses = out.get("__interrupt__") or []
+    if not pauses:
+        return None
+    value: dict[str, Any] = pauses[0].value
+    assert value["kind"] == "retry"
+    return value
+
+
+def retry(rig: Rig, case_id: str) -> dict[str, Any]:
+    login = PM.model_dump(mode="json")
+    out: dict[str, Any] = rig.app.invoke(Command(resume={"login": login}), cfg(case_id))
+    return out
+
+
+def test_all_steps_run_once_with_the_one_key_format() -> None:
+    rig = Rig()
+    hashed, out = approved(rig, "E-OK")
+    assert retry_pause(out) is None
+    n = len(out["approval"].actions)
+    keys = [make_idempotency_key("E-OK", hashed, i) for i in range(n)]
+    assert rig.procurement.calls == keys
+    assert keys[0] == f"E-OK:{hashed[:12]}:0"
+    assert out["ending"] == "executed" and out["execution_error"] is None
+    assert out["committed_eur"] == out["approval"].total_cost_eur
+    assert rig.store.cases["E-OK"].status == "executed"
+    events = [e.event for e in rig.store.audit if e.event.startswith("action_")]
+    assert events == ["action_executed"] * n
+
+
+def test_tool_error_waits_for_retry_and_keeps_the_approval() -> None:
+    rig = Rig()
+    rig.procurement.errors = [None, OSError("ERP timeout")]
+    hashed, out = approved(rig, "E-ERR")
+    pause = retry_pause(out)
+    assert pause is not None and "OSError: ERP timeout" in pause["error"]
+    assert rig.app.get_state(cfg("E-ERR")).next == ("wait_retry",)
+    assert rig.store.cases["E-ERR"].status == "waiting"
+    assert rig.store.cases["E-ERR"].waiting_for == "execution"
+    assert out["approved_hash"] == hashed and out["approvers"] == ["u-pm-01", "u-fc-01"]
+    assert len(rig.procurement.executed) == 1  # step 1 ran, step 2 did not
+    final = retry(rig, "E-ERR")
+    assert retry_pause(final) is None and final["ending"] == "executed"
+    assert len(rig.store.approvals) == 2  # nobody approved again
+
+
+def test_double_retry_never_runs_a_step_twice() -> None:
+    rig = Rig()
+    rig.procurement.errors = [None, OSError("down"), None, OSError("down again")]
+    hashed, out = approved(rig, "E-2X")
+    assert retry_pause(out) is not None
+    assert retry_pause(retry(rig, "E-2X")) is not None  # second failure: still waiting
+    final = retry(rig, "E-2X")
+    assert final["ending"] == "executed"
+    n = len(final["approval"].actions)
+    keys = [make_idempotency_key("E-2X", hashed, i) for i in range(n)]
+    assert set(rig.procurement.calls) == set(keys)  # the SAME keys on every retry
+    assert sorted(rig.procurement.executed) == sorted(keys)  # each executed once
+    pos = [a for a in final["approval"].actions if isinstance(a, CreatePO)]
+    assert rig.procurement.created_pos == pos  # exactly one PO per create step
+    flags = [r.already_executed for r in final["results"]]
+    assert flags[0] is True and flags[-1] is False  # step 1 was done before, not repeated
+    executed = [e for e in rig.store.audit if e.event == "action_executed"]
+    assert len(executed) == n  # one audit line per real execution, none for repeats
+    assert final["committed_eur"] == final["approval"].total_cost_eur  # added once
+
+
+def test_a_refused_step_is_a_retry_too() -> None:
+    rig = Rig()
+    real = rig.procurement.execute
+    refused = [True]
+
+    def once_refused(action: ProcurementAction, **kw: Any) -> ActionResult:
+        if refused and kw["idempotency_key"].endswith(":1"):
+            refused.pop()
+            return ActionResult(
+                op=action.op,
+                idempotency_key=kw["idempotency_key"],
+                success=False,
+                message="supplier portal refused",
+            )
+        return real(action, **kw)
+
+    rig.procurement.execute = once_refused  # type: ignore[method-assign]
+    _, out = approved(rig, "E-NO")
+    pause = retry_pause(out)
+    assert pause is not None and "supplier portal refused" in pause["error"]
+    assert [e.event for e in rig.store.audit if e.event == "action_failed"] == ["action_failed"]
+    assert retry(rig, "E-NO")["ending"] == "executed"
+
+
+@pytest.mark.parametrize("bug", [TypeError("bad arg"), KeyError("qty")])
+def test_a_bug_is_not_a_retry(bug: Exception) -> None:
+    rig = Rig()
+    rig.procurement.errors = [bug]
+    with pytest.raises(type(bug)):
+        approved(rig, "E-BUG")
+    assert rig.store.cases["E-BUG"].status == "waiting"  # never "executed"
+    assert rig.procurement.executed == {}
+
+
+def test_an_invalid_retry_answer_keeps_waiting() -> None:
+    rig = Rig()
+    rig.procurement.errors = [OSError("down")]
+    approved(rig, "E-BAD")
+    out: dict[str, Any] = rig.app.invoke(Command(resume={"retry": True}), cfg("E-BAD"))
+    pause = retry_pause(out)
+    assert pause is not None and "invalid retry answer" in pause["error"]
+    assert rig.procurement.executed == {}
+
+
+def test_execute_refuses_without_a_complete_approval() -> None:
+    node = ExecuteNode(Rig().procurement, Rig().store)
+    with pytest.raises(ValueError, match="without a complete approval"):
+        node({"approval": None, "committed_eur": Decimal("0")}, "E-NONE")
