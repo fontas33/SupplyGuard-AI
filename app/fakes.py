@@ -20,7 +20,7 @@ import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
@@ -36,7 +36,6 @@ from langchain_core.tools import BaseTool
 from pydantic import Field, TypeAdapter
 
 from app.contracts import (
-    CENT,
     AccessScope,
     ActionResult,
     Approval,
@@ -73,7 +72,6 @@ from app.contracts import (
     ScheduleChange,
     ShipmentUpdateRow,
     StockTransfer,
-    Strategy,
     SupplierCandidate,
     SupplierOffer,
     SupplierRow,
@@ -88,8 +86,12 @@ from app.contracts import (
     match_suppliers,
     payload_hash,
 )
+from app.domain.calc import approval_tier
+from app.domain.options import build_options
+from app.graph.case_data import collect_case_data
 from app.graph.change import PlanChangeError, apply_change
 from app.graph.errors import TOOL_ERRORS
+from app.graph.policies import load_policies
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT_DATA = ROOT / "support-data"
@@ -600,91 +602,39 @@ def fake_extract_model(**fields: Any) -> FakeExtractModel:
 # --- FakeBridge (for the Interface) -------------------------------------------------------
 
 
+def mc17_case(case_id: str, created_by: str, data_dir: Path = SUPPORT_DATA) -> IncidentCase:
+    """The golden incident (GOLD-001 facts): Atlas S001, MC-17, 12 days, PO-2026-9001, cap 75k."""
+    return IncidentCase(
+        case_id=case_id,
+        created_by=created_by,
+        scenario_date=scenario_date(data_dir),
+        supplier_id="S001",
+        component_id="MC-17",
+        delay_days=12,
+        affected_po="PO-2026-9001",
+        spending_cap_eur=Decimal("75000"),
+    )
+
+
 def mc17_plan_1(
     data_dir: Path = SUPPORT_DATA,
-) -> tuple[list[ProcurementAction], RecoveryOption, Impact]:
-    """Reference plan 1 of golden_scenario.json as a card, built from the data files.
-
-    Display data for the UI until S1/S2: the 400/400 hub split and the money exposure
-    (baseline 60-day orders, penalty at its 5% cap) are placeholders the calc will replace.
-    """
-    procurement = FakeProcurement(data_dir)
-    graph = FakeGraph(data_dir)
-    day0 = scenario_date(data_dir)
-    cordillera = next(
-        o for o in procurement.get_supplier_catalog("MC-17") if o.supplier_id == "S004"
+) -> tuple[list[ProcurementAction], RecoveryOption, Impact, list[Role]]:
+    """Reference plan 1 as the S1 calc builds it (build_options over the fakes), with its
+    approval roles from the policies.json tiers. Never hand-written: the hub split is
+    KAT 350 / LYO 450 (hub_transfer_split), the cost EUR 30,378.00 -> PM then FC."""
+    case = mc17_case("FAKE", "fake", data_dir)
+    policies = load_policies(data_dir / "config" / "policies.json")
+    data = collect_case_data(
+        case=case,
+        procurement=FakeProcurement(data_dir),
+        inventory=FakeInventory(data_dir),
+        graph=FakeGraph(data_dir),
+        risk=FakeRiskFeed(data_dir),
+        policies=policies,
     )
-    expedite = next(
-        p
-        for p in procurement.get_open_purchase_orders(supplier_id="S004")
-        if p.component_id == "MC-17"
-    )
-    actions: list[ProcurementAction] = [
-        StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=400),
-        StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-LYO", qty=400),
-        ExpeditePO(
-            po_id=expedite.po_id,
-            days_gain=expedite.expedite_days_gain,
-            fee_pct=expedite.expedite_fee_pct,
-        ),
-        CreatePO(
-            supplier_id="S004",
-            component_id="MC-17",
-            qty=3000,
-            unit_price_eur=cordillera.unit_price_eur,
-            requested_delivery_date=day0 + timedelta(days=cordillera.lead_time_days),
-        ),
-    ]
-    fee = (expedite.qty * expedite.unit_price_eur * expedite.expedite_fee_pct / 100).quantize(CENT)
-    breakdown = {
-        "expedite_fee": fee,
-        "cordillera_purchase": (3000 * cordillera.unit_price_eur).quantize(CENT),
-        "transfers": (800 * Decimal("0.12")).quantize(CENT),
-    }
-    option = RecoveryOption(
-        option_id="plan_1",
-        strategies=[Strategy.A_TRANSFER, Strategy.B_EXPEDITE, Strategy.C_ALTERNATE],
-        actions=actions,
-        recovery_cost_eur=sum(breakdown.values(), Decimal("0")),
-        cost_breakdown=breakdown,
-        uncovered_units=850,
-        feasible=True,
-        risks=["850 units uncovered: reallocate to tier-1 orders (D) or reschedule (E)"],
-    )
-    inventory = procurement.get_inventory("MC-17")
-    products = graph.products_using("MC-17")
-    at_risk = [
-        o
-        for p in products
-        for o in procurement.get_customer_orders(p, day0 + timedelta(days=60))
-        if o.status == "open"
-    ]
-    revenue = sum((o.revenue_eur for o in at_risk), Decimal("0"))
-    penalty = sum(
-        (o.revenue_eur * Decimal("0.05") for o in at_risk if o.late_penalty_pct_per_week_capped5),
-        Decimal("0"),
-    ).quantize(CENT)
-    impact = Impact(
-        on_hand=sum(r.on_hand for r in inventory),
-        reserved=sum(r.reserved for r in inventory),
-        quarantined=sum(r.quarantined for r in inventory),
-        usable=sum(r.usable for r in inventory),
-        daily_demand=450,
-        days_of_cover={
-            r.location_id: round(r.usable / 150, 1) for r in inventory if r.location_id != "W-HUB"
-        },
-        first_stockout_day=7,
-        uncovered_units=5350,
-        affected_products=products,
-        at_risk_order_ids=sorted(o.order_id for o in at_risk),
-        revenue_at_risk_eur=revenue,
-        penalty_exposure_eur=penalty,
-    )
-    return actions, option, impact
-
-
-# policies.json tiers, as the S1 calc will compute them (placeholder for the fake card).
-_PLAN_1_ROLES = [Role.PROCUREMENT_MANAGER, Role.FINANCE_CONTROLLER]
+    option = next(o for o in build_options(data.inputs) if o.option_id == "plan_1")
+    roles = approval_tier(option.recovery_cost_eur, policies.tiers)
+    return list(option.actions), option, data.impact, roles
 
 
 @dataclass
@@ -732,16 +682,7 @@ class FakeBridge:
             raise BridgeError(f"case {case_id} exists", hint="create a new case_id per incident")
         if user.role is Role.VIEWER:
             raise BridgeError("a viewer cannot open cases", hint="log in with an operational role")
-        case = IncidentCase(
-            case_id=case_id,
-            created_by=user.user_id,
-            scenario_date=scenario_date(self.data_dir),
-            supplier_id="S001",
-            component_id="MC-17",
-            delay_days=12,
-            affected_po="PO-2026-9001",
-            spending_cap_eur=Decimal("75000"),
-        )
+        case = mc17_case(case_id, user.user_id, self.data_dir)
         self.store.create_case(case, title=text.strip()[:80] or "MC-17 incident")
         state = _FakeCase(user=user, status="", trace=[TraceStep(node="intake", summary=text)])
         self.cases[case_id] = state
@@ -888,7 +829,7 @@ class FakeBridge:
 
     def _card(self, case_id: str, actions: list[ProcurementAction] | None = None) -> Approval:
         state = self._case(case_id)
-        plan, option, impact = mc17_plan_1(self.data_dir)
+        plan, option, impact, roles = mc17_plan_1(self.data_dir)
         actions = actions if actions is not None else plan
         option = option.model_copy(update={"actions": actions})
         digest = payload_hash(case_id=case_id, actions=actions)
@@ -899,7 +840,7 @@ class FakeBridge:
             total_cost_eur=option.recovery_cost_eur,
             spending_cap_eur=Decimal("75000"),
             committed_eur=state.committed_eur,
-            required_roles=_PLAN_1_ROLES,
+            required_roles=roles,
             evidence_ids=["DOC-CON-S004-v1", "structured/inventory.csv"],
             payload_hash=digest,
             preview="\n".join(json.dumps(a.model_dump(mode="json")) for a in actions),
