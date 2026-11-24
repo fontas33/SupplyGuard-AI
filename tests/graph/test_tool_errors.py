@@ -1,5 +1,7 @@
 """S3 step 5: every real driver's "service is down" error is a TOOL_ERROR (-> Retry), checked
-against the installed library with a closed port, and a bug is still NOT one (rule 107)."""
+against the installed library with a closed port, and a bug is still NOT one (rule 107).
+S3b: the procurement writes go through Platform's McpProcurement (McpUnavailable = Retry,
+McpToolError = a wrong call = a bug)."""
 
 from __future__ import annotations
 
@@ -12,8 +14,6 @@ from langgraph.checkpoint.memory import InMemorySaver
 from markers import needs_support_data
 
 from app.adapters.mcp_client import call_tool
-from app.adapters.procurement import PostgresProcurementTools
-from app.adapters.sim_procurement import PostgresSimulatedWriter
 from app.adapters.tools import fake_tools
 from app.config import checkpoint_serializer
 from app.contracts import (
@@ -24,9 +24,11 @@ from app.contracts import (
     Retry,
     UserContext,
 )
-from app.fakes import load_users
+from app.fakes import FakeProcurement, load_users
 from app.graph.bridge import WorkflowBridge
 from app.graph.errors import TOOL_ERRORS, ToolUnavailable
+from app.platform.case_store import PostgresCaseStore
+from app.platform.mcp_clients import McpProcurement, McpToolError, McpUnavailable
 from graph.helpers import ATLAS_12, extract
 
 USERS = load_users()
@@ -53,7 +55,7 @@ def test_postgres_down_is_a_tool_error() -> None:
     import psycopg
 
     with pytest.raises(psycopg.OperationalError) as info:
-        PostgresSimulatedWriter(connect=dead_postgres).setup()
+        PostgresCaseStore(connect=dead_postgres).setup()
     assert isinstance(info.value, TOOL_ERRORS)
     assert not isinstance(info.value, OSError)  # why OSError alone was not enough
 
@@ -83,14 +85,68 @@ def test_mcp_server_down_is_a_tool_error() -> None:
     assert info.value.__cause__ is not None  # the ExceptionGroup of the client is kept
 
 
+def test_procurement_mcp_down_is_a_tool_error() -> None:
+    """Platform's client: the server cannot be reached -> McpUnavailable, a RuntimeError (not
+    an OSError), so it is in TOOL_ERRORS by name."""
+    actions = _plan()
+    with pytest.raises(McpUnavailable) as info:
+        McpProcurement(f"http://127.0.0.1:{closed_port()}/mcp", timeout=5).execute(
+            actions[0], approval_id="h" * 64, idempotency_key="k", approved_by=["u-pm-01"]
+        )
+    assert isinstance(info.value, TOOL_ERRORS) and not isinstance(info.value, OSError)
+
+
+def test_a_wrong_mcp_call_is_a_bug_not_a_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """isError from the server (a call the server cannot accept) = McpToolError; execute turns
+    it into ValueError. Neither is a TOOL_ERROR: Retry would repeat the same wrong call."""
+    from app.platform.mcp_clients import McpCaller
+
+    def server_says_no(self: McpCaller, tool: str, arguments: Any) -> Any:
+        raise McpToolError("write without approved_by")
+
+    monkeypatch.setattr(McpCaller, "call", server_says_no)
+    client = McpProcurement("http://unused/mcp")
+    with pytest.raises(ValueError, match="approved_by") as info:
+        client.execute(_plan()[0], approval_id="h" * 64, idempotency_key="k", approved_by=["x"])
+    assert not isinstance(info.value, TOOL_ERRORS)
+    with pytest.raises(McpToolError) as read_info:
+        client.get_inventory("MC-17")
+    assert not isinstance(read_info.value, TOOL_ERRORS)
+
+
 @pytest.mark.db
 def test_a_bug_in_sql_is_not_a_tool_error() -> None:
     import psycopg
 
-    tools = PostgresProcurementTools(writer=PostgresSimulatedWriter())
-    with pytest.raises(psycopg.errors.UndefinedTable) as info:
-        tools._rows("SELECT * FROM sg_no_such_table")  # noqa: SLF001 (a broken query = bug)
+    from app.config import get_pg_connection
+
+    with pytest.raises(psycopg.errors.UndefinedTable) as info, get_pg_connection() as conn:
+        conn.execute("SELECT * FROM sg_no_such_table")  # a broken query = a bug
     assert not isinstance(info.value, TOOL_ERRORS)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ValueError,
+    reason="Platform (#16): Postgres down BEHIND the procurement MCP comes back as ToolError "
+    "-> McpToolError -> ValueError (a bug, case failed), not as a Retry. Goes green when the "
+    "server reports it as 'unavailable' (message for Antonia).",
+)
+def test_postgres_down_behind_the_procurement_mcp_is_a_retry() -> None:
+    from adapters.mcp_processes import procurement_server
+
+    dead = f"postgresql://x:y@127.0.0.1:{closed_port()}/db?connect_timeout=2"
+    with procurement_server(DATABASE_URL=dead) as url:
+        with pytest.raises(TOOL_ERRORS):
+            McpProcurement(url, timeout=15).execute(
+                _plan()[0], approval_id="h" * 64, idempotency_key="k", approved_by=["u-pm-01"]
+            )
+
+
+def _plan() -> list[ProcurementAction]:
+    from app.fakes import mc17_plan_1
+
+    return mc17_plan_1()[0]
 
 
 def test_a_bug_in_the_mcp_call_is_not_a_tool_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,11 +163,9 @@ def test_a_bug_in_the_mcp_call_is_not_a_tool_error(monkeypatch: pytest.MonkeyPat
 # --- in the graph: the service closes during execute -> Retry, the approval kept ------------
 
 
-class McpWriter:
-    """What a procurement MCP adapter will do: one tools/call per action (server is down)."""
-
-    def __init__(self, url: str) -> None:
-        self.url = url
+class DeadMcpWrites(FakeProcurement):
+    """Reads from the fake (the case gets to the card); writes to a procurement MCP that has
+    just gone down: Platform's real client, against a closed port."""
 
     def execute(
         self,
@@ -121,8 +175,13 @@ class McpWriter:
         idempotency_key: str,
         approved_by: list[str],
     ) -> ActionResult:
-        call_tool(self.url, action.op, {"idempotency_key": idempotency_key}, timeout=5)
-        raise AssertionError("the server is down: never reached")
+        dead = McpProcurement(f"http://127.0.0.1:{closed_port()}/mcp", timeout=5)
+        return dead.execute(
+            action,
+            approval_id=approval_id,
+            idempotency_key=idempotency_key,
+            approved_by=approved_by,
+        )
 
 
 def approve(bridge: WorkflowBridge, case_id: str, card: Approval, user: UserContext) -> Any:
@@ -138,16 +197,9 @@ def approve(bridge: WorkflowBridge, case_id: str, card: Approval, user: UserCont
 
 
 @needs_support_data
-@pytest.mark.parametrize(
-    ("writer", "error_name"),
-    [
-        (lambda: PostgresSimulatedWriter(connect=dead_postgres), "OperationalError"),
-        (lambda: McpWriter(f"http://127.0.0.1:{closed_port()}/mcp"), "ToolUnavailable"),
-    ],
-    ids=["postgres", "mcp"],
-)
-def test_service_closed_during_execute_is_a_retry(writer: Any, error_name: str) -> None:
-    tools = replace(fake_tools(), procurement=PostgresProcurementTools(writer=writer()))
+def test_procurement_mcp_closed_during_execute_is_a_retry() -> None:
+    error_name = "McpUnavailable"
+    tools = replace(fake_tools(), procurement=DeadMcpWrites())
     bridge = WorkflowBridge.real(
         tools=tools,
         model=extract(**{**ATLAS_12, "supplier_text": "Atlas Components"}),
@@ -187,16 +239,12 @@ def test_store_down_too_does_not_hide_the_retry() -> None:
     fresh = fake_tools()
     store = DownStore(fresh.store)
 
-    class StoreDiesWithWriter(PostgresSimulatedWriter):
+    class StoreDiesWithWriter(FakeProcurement):
         def execute(self, action: ProcurementAction, **kwargs: Any) -> ActionResult:
             store.down = True
             raise psycopg.OperationalError("database is down")
 
-    tools = replace(
-        fresh,
-        procurement=PostgresProcurementTools(writer=StoreDiesWithWriter()),
-        store=store,
-    )
+    tools = replace(fresh, procurement=StoreDiesWithWriter(), store=store)
     bridge = WorkflowBridge.real(
         tools=tools,
         model=extract(**{**ATLAS_12, "supplier_text": "Atlas Components"}),

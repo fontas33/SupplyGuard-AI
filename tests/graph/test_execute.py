@@ -94,28 +94,35 @@ def test_double_retry_never_runs_a_step_twice() -> None:
     assert final["committed_eur"] == final["approval"].total_cost_eur  # added once
 
 
-def test_a_refused_step_is_a_retry_too() -> None:
+def test_a_refused_step_ends_failed_not_retry() -> None:
+    """S3b choice A: success=False (the procurement MCP refused: no approval, the cap, the
+    stock) is not a tool error. The case ends failed with the server's reason, no Retry card,
+    and nothing after the refused step runs."""
     rig = Rig()
     real = rig.procurement.execute
-    refused = [True]
 
-    def once_refused(action: ProcurementAction, **kw: Any) -> ActionResult:
-        if refused and kw["idempotency_key"].endswith(":1"):
-            refused.pop()
+    def refuse_step_1(action: ProcurementAction, **kw: Any) -> ActionResult:
+        if kw["idempotency_key"].endswith(":1"):
             return ActionResult(
                 op=action.op,
                 idempotency_key=kw["idempotency_key"],
                 success=False,
-                message="supplier portal refused",
+                message="waiting for approval by finance_controller",
             )
         return real(action, **kw)
 
-    rig.procurement.execute = once_refused  # type: ignore[method-assign]
+    rig.procurement.execute = refuse_step_1  # type: ignore[method-assign]
     _, out = approved(rig, "E-NO")
-    pause = retry_pause(out)
-    assert pause is not None and "supplier portal refused" in pause["error"]
+    assert retry_pause(out) is None  # no Retry card
+    assert rig.app.get_state(cfg("E-NO")).next == ()  # the graph is at END
+    assert out["ending"] == "failed" and out["execution_error"] is None
+    assert "step 2" in out["ending_reason"] and "finance_controller" in out["ending_reason"]
+    assert "Not a Retry" in out["ending_reason"]
+    assert [r.success for r in out["results"]] == [True, False]  # step 3+ never called
+    assert len(rig.procurement.calls) == 1  # step 1 only: step 2 refused, 3+ never called
+    assert rig.store.cases["E-NO"].status == "failed"
     assert [e.event for e in rig.store.audit if e.event == "action_failed"] == ["action_failed"]
-    assert retry(rig, "E-NO")["ending"] == "executed"
+    assert "committed_eur" not in out or out["committed_eur"] == Decimal("0")
 
 
 @pytest.mark.parametrize("bug", [TypeError("bad arg"), KeyError("qty")])

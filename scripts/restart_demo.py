@@ -1,9 +1,13 @@
 """
 Restart demo (EV-0086..0091): kill the app at a step, restart, resume the case. Owner: Workflow.
 
-Each phase is its OWN process; the only thing they share is PostgreSQL (checkpoints, the case
-store, the simulated procurement keys). Adapted from the warm-up (helpdesk-lite), but it goes
-through the WorkflowBridge, exactly like the UI.
+Each phase is its OWN process; they share only PostgreSQL (checkpoints, Platform's case store)
+and Platform's procurement MCP server, which executes every step once (mcp_executions).
+Adapted from the warm-up (helpdesk-lite), but it goes through the WorkflowBridge, like the UI.
+
+BEFORE EACH RUN: the MCP really moves the stock (HUB 800 -> 0 after plan 1), so a second run
+would be REFUSED by its plan check. Reset the procurement data first:
+    uv run python scripts/seed.py --only tables --reset
 
     uv run python scripts/restart_demo.py --start --kill-at approval_pending
         -> golden incident (EV-0001) up to the approval card, prints the case_id, DIES (kill -9)
@@ -16,15 +20,18 @@ through the WorkflowBridge, exactly like the UI.
 
 Kill points (--kill-at): approval_pending (default), after_graph_query (inside the analysis,
 right after the Neo4j query), before_execute (both approved, before the first write),
-inside_execute (after the first write, before the checkpoint).
+inside_execute (after the MCP stored the first write, before the checkpoint).
 
 --start uses the real tools and the LLM (extract) once: a small cost. --resume calls NO LLM: a
-stand-in model fails loudly if it is ever asked. Needs: docker compose up -d postgres neo4j,
-seeded data (scripts/seed.py). The external-info MCP server is optional: without it the card
-says the risk is UNKNOWN. The .env is read only by app.config.
+stand-in model fails loudly if it is ever asked. Needs: docker compose up -d postgres neo4j
+mcp-procurement, seeded data (scripts/seed.py). The external-info MCP server is optional:
+without it the card says the risk is UNKNOWN. The .env is read only by app.config.
 
 --offline (rehearsal without Azure/Neo4j): fake reads and a fake model, but the SAME Postgres
-for checkpoints, case store and executed keys, and a real kill -9. The tools line says so.
+and the SAME procurement MCP for the writes, and a real kill -9. The tools line says so.
+
+Proof (--resume prints it): SELECT idempotency_key, op FROM mcp_executions WHERE
+idempotency_key LIKE '<case_id>:%' -> one row per step, never two.
 """
 
 from __future__ import annotations
@@ -44,7 +51,6 @@ sys.path.insert(0, str(ROOT))
 
 from langchain_core.language_models import BaseChatModel  # noqa: E402
 
-from app.adapters.procurement import PostgresProcurementTools, ProcurementWriter  # noqa: E402
 from app.adapters.tools import ToolBundle, real_tools  # noqa: E402
 from app.config import get_pg_connection, make_checkpointer  # noqa: E402
 from app.contracts import (  # noqa: E402
@@ -62,6 +68,7 @@ from app.contracts import (  # noqa: E402
 )
 from app.fakes import FakeExtractModel, load_users  # noqa: E402
 from app.graph.bridge import WorkflowBridge  # noqa: E402
+from app.platform.mcp_clients import McpProcurement  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -105,11 +112,13 @@ class _KillAfterGraphQuery:
         self.die()
 
 
-class _KillInExecute:
-    """ProcurementWriter that dies before the first write, or right after it."""
+class _KillInExecute(McpProcurement):
+    """Platform's client (same URL, same reads) that dies before the first write, or right
+    after the MCP stored it."""
 
-    def __init__(self, inner: ProcurementWriter, after: bool, die: Callable[[], NoReturn]) -> None:
-        self.inner, self.after, self.die = inner, after, die
+    def __init__(self, inner: McpProcurement, after: bool, die: Callable[[], NoReturn]) -> None:
+        super().__init__(inner.mcp.url, timeout=inner.mcp.timeout)
+        self.after, self.die = after, die
 
     def execute(
         self,
@@ -121,7 +130,7 @@ class _KillInExecute:
     ) -> ActionResult:
         if not self.after:
             self.die()
-        self.inner.execute(
+        super().execute(
             action,
             approval_id=approval_id,
             idempotency_key=idempotency_key,
@@ -140,19 +149,19 @@ class NoLlmOnResume(FakeExtractModel):
         )
 
 
-def _writer(tools: ToolBundle) -> ProcurementWriter:
+def _mcp(tools: ToolBundle) -> McpProcurement:
     procurement = tools.procurement
-    if not isinstance(procurement, PostgresProcurementTools):
-        raise TypeError("the demo needs PostgresProcurementTools (real_tools())")
-    return procurement.writer
+    if not isinstance(procurement, McpProcurement):
+        raise TypeError("the demo needs Platform's McpProcurement (real_tools())")
+    return procurement
 
 
 def with_kill(tools: ToolBundle, kill_at: str, die: Callable[[], NoReturn]) -> ToolBundle:
     if kill_at == "after_graph_query":
         return replace(tools, graph=_KillAfterGraphQuery(tools.graph, die))
     if kill_at in ("before_execute", "inside_execute"):
-        killer = _KillInExecute(_writer(tools), after=kill_at == "inside_execute", die=die)
-        return replace(tools, procurement=PostgresProcurementTools(writer=killer))
+        killer = _KillInExecute(_mcp(tools), after=kill_at == "inside_execute", die=die)
+        return replace(tools, procurement=killer)
     return tools
 
 
@@ -219,10 +228,10 @@ def start(
 
 
 def proof(case_id: str) -> list[str]:
-    """What the 'procurement system' executed for this case: one row per step, never two."""
+    """What the procurement MCP executed for this case: one row per step, never two."""
     with get_pg_connection() as conn:
         rows = conn.execute(
-            "SELECT idempotency_key, op FROM sg_sim_procurement_actions"
+            "SELECT idempotency_key, op FROM mcp_executions"
             " WHERE idempotency_key LIKE %s ORDER BY idempotency_key",
             (f"{case_id}:%",),
         ).fetchall()
@@ -276,7 +285,10 @@ def _resume(case_id: str, tools: ToolBundle, saver: Any) -> Any:
 
 
 def cleanup(prefix: str = PREFIX) -> None:
-    """Delete only the demo's rows: checkpoints, case store and executed keys of 'demo-...'."""
+    """Delete only the demo's rows: checkpoints and Platform's case store of 'demo-...'.
+
+    The MCP's own log (mcp_executions) stays: it is the procurement system's history, and the
+    stock it moved is reset with scripts/seed.py --only tables --reset, not here."""
     with get_pg_connection() as conn:
         threads = [
             r[0]
@@ -285,10 +297,6 @@ def cleanup(prefix: str = PREFIX) -> None:
                 (f"{prefix}%",),
             ).fetchall()
         ]
-        conn.execute(
-            "DELETE FROM sg_sim_procurement_actions WHERE idempotency_key LIKE %s",
-            (f"{prefix}%",),
-        )
         for table in PLATFORM_TABLES:  # only the demo's rows of Platform's case store
             conn.execute(f"DELETE FROM {table} WHERE case_id LIKE %s", (f"{prefix}%",))
     saver = make_checkpointer()
@@ -301,16 +309,16 @@ def cleanup(prefix: str = PREFIX) -> None:
 
 
 def offline_tools() -> ToolBundle:
-    """Rehearsal tools: fake reads, Postgres for everything that must survive the restart."""
-    from app.adapters.sim_procurement import PostgresSimulatedWriter
+    """Rehearsal tools: fake reads except procurement; the REAL procurement MCP and case store
+    (they must survive the restart)."""
     from app.adapters.tools import ALL_PARTS, fake_tools
     from app.platform.case_store import PostgresCaseStore
 
     return replace(
         fake_tools(),
-        procurement=PostgresProcurementTools(writer=PostgresSimulatedWriter()),
+        procurement=McpProcurement(),
         store=PostgresCaseStore(),
-        simulated=ALL_PARTS - {"store"},  # the case store is the real Postgres one here
+        simulated=ALL_PARTS - {"procurement.reads", "procurement.execute", "store"},
     )
 
 

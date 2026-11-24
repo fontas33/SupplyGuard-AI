@@ -3,12 +3,12 @@
 Both return the same ToolBundle, so swapping fake -> real is one line where the graph is built,
 and the graph never knows which one it got. What has no real implementation yet stays fake and
 SAYS so: a warning in the log and the part in `simulated`, which the bridge shows to the user
-("procurement.execute: simulated"). Never a silent fake in the demo.
+("graph: simulated"). Never a silent fake in the demo.
 
-Real today: procurement reads (Postgres), inventory (Postgres), graph and upstream regions
-(Neo4j), retriever (pgvector), risk (external-info MCP, S3 step 2), store (Platform's
-PostgresCaseStore, app/platform, S3b step 1), memory (PgVectorCaseMemory, #12). Still
-simulated: procurement.execute (its executed keys are kept in Postgres all the same).
+Real today (S3b): procurement reads AND execute (Platform's McpProcurement over the procurement
+MCP, which checks the stored card and the approvals before every write), inventory (Postgres),
+graph and upstream regions (Neo4j), retriever (pgvector), risk (external-info MCP), store
+(Platform's PostgresCaseStore), memory (PgVectorCaseMemory, #12). Nothing is simulated.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, get_args
 
-from app.adapters.procurement import PostgresProcurementTools
 from app.contracts import (
     CaseMemory,
     CaseStore,
@@ -136,21 +135,21 @@ def fake_tools() -> ToolBundle:
 def real_tools() -> ToolBundle:
     """The real implementations the team has delivered; the rest stay fakes, declared.
 
-    Nothing connects here: Postgres opens a connection per call (the simulated writer creates
-    its table on first use), the Neo4j driver and the pgvector store connect on first use.
+    Nothing connects here: Postgres and the MCP clients open a connection per call, the Neo4j
+    driver and the pgvector store connect on first use.
     """
     from app.adapters.risk import McpRiskFeed
-    from app.adapters.sim_procurement import PostgresSimulatedWriter
     from app.adapters.upstream import Neo4jUpstreamRegions
     from app.knowledge.graph_tools import Neo4jGraphTools
     from app.knowledge.inventory_tools import PostgresInventoryTools
     from app.knowledge.memory import PgVectorCaseMemory
     from app.knowledge.retriever import PgVectorRetriever
     from app.platform.case_store import PostgresCaseStore
+    from app.platform.mcp_clients import McpProcurement
 
     return _announce(
         ToolBundle(
-            procurement=PostgresProcurementTools(writer=PostgresSimulatedWriter()),
+            procurement=McpProcurement(),
             inventory=PostgresInventoryTools(),
             graph=Neo4jGraphTools(),
             retriever=PgVectorRetriever(),
@@ -158,7 +157,7 @@ def real_tools() -> ToolBundle:
             regions=Neo4jUpstreamRegions(),
             memory=PgVectorCaseMemory(),
             store=PostgresCaseStore(),
-            simulated=frozenset({"procurement.execute"}),
+            simulated=frozenset(),
         ),
         "real",
     )

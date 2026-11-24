@@ -148,7 +148,7 @@ class WorkflowBridge:
     ) -> None:
         self.graph = graph
         self.store = store
-        # "procurement.execute: simulated": shown by explain(), never a silent fake in the demo
+        # e.g. "graph: simulated" (a fake part): shown by explain(), never a silent fake in the demo
         self.simulated = list(simulated)
 
     @classmethod

@@ -1,4 +1,7 @@
-"""Start the provided external-info service and the Platform MCP server as processes.
+"""Start the provided external-info service and the Platform MCP servers as processes.
+
+procurement_server() inherits PGOPTIONS: started inside own_schema (tests/pg_schema.py), the
+server reads and writes the test's OWN schema, never the app's tables.
 
 Copied from tests/test_mcp_external_info.py (Platform), so these tests talk to the REAL
 server without Docker. Not imported from there: `tests` is shadowed by a package that
@@ -72,5 +75,16 @@ def mcp_server(service_url: str) -> Iterator[str]:
     port = free_port()
     env = {**os.environ, "EXTERNAL_INFO_URL": service_url, "MCP_EXTERNAL_INFO_PORT": str(port)}
     args = [sys.executable, "-m", "app.mcp_servers.external_info"]
+    with _running(args, f"http://127.0.0.1:{port}/health", cwd=ROOT, env=env):
+        yield f"http://127.0.0.1:{port}/mcp"
+
+
+@contextmanager
+def procurement_server(**extra_env: str) -> Iterator[str]:
+    """python -m app.mcp_servers.procurement on a free port. Yields the MCP URL.
+    extra_env overrides the server's environment (e.g. DATABASE_URL of a dead Postgres)."""
+    port = free_port()
+    env = {**os.environ, "MCP_PROCUREMENT_PORT": str(port), "MCP_HOST": "127.0.0.1", **extra_env}
+    args = [sys.executable, "-m", "app.mcp_servers.procurement"]
     with _running(args, f"http://127.0.0.1:{port}/health", cwd=ROOT, env=env):
         yield f"http://127.0.0.1:{port}/mcp"

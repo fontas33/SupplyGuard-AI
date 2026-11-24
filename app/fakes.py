@@ -90,7 +90,7 @@ from app.domain.calc import approval_tier
 from app.domain.options import build_options
 from app.graph.case_data import collect_case_data
 from app.graph.change import PlanChangeError, apply_change
-from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
+from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error, refusal_reason
 from app.graph.plan import CaseReader, check_plan
 from app.graph.policies import load_policies
 from app.graph.scope import case_not_available, visible_impact
@@ -915,9 +915,10 @@ class FakeBridge:
                 self._fail(case_id, card.payload_hash, failed_reason(exc), results)
                 raise internal_error(case_id, exc) from exc
             results.append(result)
-            if not result.success:
-                error = f"step {step} ({action.op}): {result.message}"
-                break
+            if not result.success:  # a refusal: failed, never a Retry (as the graph's execute)
+                reason = refusal_reason(step, action.op, result.message)
+                state.trace.append(TraceStep(node="execute", summary="Refused: no Retry"))
+                return self._finish(case_id, "failed", reason, results)
         state.results = results
         if error is None:
             return self._finish(case_id, "executed", "All actions executed.", results)

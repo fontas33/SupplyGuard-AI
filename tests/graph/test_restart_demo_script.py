@@ -1,7 +1,8 @@
 """scripts/restart_demo.py at every kill point, then --resume twice (no LLM, no kill -9).
 
 In the demo the two phases are two processes; here each phase builds its OWN bridge,
-checkpointer, case store and writer objects, so they share only Postgres (as in the demo).
+checkpointer, case store and McpProcurement objects: they share only Postgres and Platform's
+procurement MCP server (a local process on this module's schema), as in the demo.
 'die' raises instead of os._exit. Runs in its OWN schema (tests/pg_schema.py).
 """
 
@@ -13,16 +14,16 @@ from dataclasses import replace
 from typing import NoReturn
 
 import pytest
+from adapters.mcp_processes import procurement_server
 from markers import needs_support_data
 from pg_schema import own_schema
 
-from app.adapters.procurement import PostgresProcurementTools
-from app.adapters.sim_procurement import PostgresSimulatedWriter
 from app.adapters.tools import ToolBundle, fake_tools
 from app.config import get_pg_connection, make_checkpointer
 from app.contracts import Done
 from app.fakes import mc17_case
 from app.platform.case_store import PostgresCaseStore
+from app.platform.mcp_clients import McpProcurement
 from graph.helpers import ATLAS_12, extract
 from graph.test_rerun_investigate import Killed
 from scripts import restart_demo as demo
@@ -34,30 +35,34 @@ def die() -> NoReturn:
     raise Killed("kill -9 (test)")
 
 
+MCP_URL: list[str] = []  # set by the module fixture
+
+
 def process_tools() -> ToolBundle:
-    """The tools of one process: fakes for reads, Postgres for what must survive."""
-    return replace(
-        fake_tools(),
-        procurement=PostgresProcurementTools(writer=PostgresSimulatedWriter()),
-        store=PostgresCaseStore(),
-    )
+    """The tools of one process: fake reads, the real procurement MCP and case store."""
+    return replace(fake_tools(), procurement=McpProcurement(MCP_URL[0]), store=PostgresCaseStore())
 
 
 @pytest.fixture(scope="module", autouse=True)
 def schema() -> Iterator[str]:
-    with own_schema("test_restart_demo_script") as name:
+    with own_schema("test_restart_demo_script") as name, procurement_server() as url:
+        MCP_URL[:] = [url]
         yield name
 
 
 @pytest.fixture
 def case_id() -> str:
+    """A new case on fresh stock: the MCP really moved it in the previous test."""
+    from scripts.load_structured import load_all
+
+    with get_pg_connection() as conn:
+        load_all(conn, reset=True)
     return f"{demo.PREFIX}test-{uuid.uuid4().hex[:8]}"
 
 
 def test_cleanup_deletes_only_the_demo_cases() -> None:
     """--cleanup on Platform's tables: the demo's rows go, another case stays."""
     make_checkpointer().conn.close()  # the checkpoint tables of this schema
-    PostgresSimulatedWriter().setup()
     store = PostgresCaseStore()
     store.setup()
     for cid in (f"{demo.PREFIX}test-cleanup", "S3B-not-a-demo"):

@@ -1,9 +1,11 @@
-"""PostgresProcurementTools against FakeProcurement and the golden MC-17 numbers.
+"""McpProcurement (Platform's client, S3b) against FakeProcurement and the golden MC-17 numbers.
 
-Same idea as tests/test_knowledge_tools.py: every read gives the same rows as the fake, for
-every id in support-data, and the whole MC-17 case (collect_case_data + build_options) gives
-the same Impact and options with the real tools as with the fakes. Needs Docker
-(docker compose up -d postgres neo4j): skipped with a hint otherwise.
+Every read gives the same rows as the fake; the whole MC-17 case (collect_case_data +
+build_options) gives the same Impact and options over the MCP as over the fakes. And the two
+write rules the graph relies on: no stored card = refusal, a repeated key = already_executed.
+
+A REAL procurement MCP server process, started inside its own schema (tests/pg_schema.py):
+its reads and writes never touch the app's tables. Needs Postgres (marker db).
 The fixtures are typed as the Protocols, so mypy flags any change of ProcurementTools.
 """
 
@@ -15,9 +17,19 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
+from pg_schema import own_schema
 
-from app.adapters.procurement import PostgresProcurementTools
-from app.contracts import GraphTools, InventoryTools, ProcurementTools
+from adapters.mcp_processes import procurement_server
+from app.contracts import (
+    ApprovalDecision,
+    ApprovalRequest,
+    GraphTools,
+    InventoryTools,
+    ProcurementTools,
+    Role,
+    make_idempotency_key,
+    payload_hash,
+)
 from app.domain.options import build_options
 from app.fakes import (
     SUPPORT_DATA,
@@ -27,9 +39,12 @@ from app.fakes import (
     FakeRiskFeed,
     FakeUpstreamRegions,
     mc17_case,
+    mc17_plan_1,
 )
 from app.graph.case_data import CaseData, collect_case_data
 from app.graph.policies import load_policies
+from app.platform.case_store import PostgresCaseStore
+from app.platform.mcp_clients import McpProcurement
 
 
 def _ids(path: str, column: str) -> list[str]:
@@ -37,10 +52,13 @@ def _ids(path: str, column: str) -> list[str]:
         return sorted({r[column] for r in csv.DictReader(f)})
 
 
+# Every id costs one MCP session: all components, suppliers and products, every 25th PO (2,000
+# POs, ~80 here) plus the golden ones, and ids that do not exist.
 COMPONENTS = [*_ids("structured/components.csv", "component_id"), "MC-170", ""]
 SUPPLIERS = [*_ids("structured/suppliers.csv", "supplier_id"), "S999"]
 PRODUCTS = [*_ids("structured/products.csv", "product_id"), "P999"]
-POS = [*_ids("structured/purchase_orders.csv", "po_id"), "PO-NONE"]
+_ALL_POS = _ids("structured/purchase_orders.csv", "po_id")
+POS = sorted({*_ALL_POS[::25], "PO-2026-9001", "PO-2026-9002", "PO-NONE"})
 
 
 @pytest.fixture(scope="module")
@@ -49,14 +67,15 @@ def fake() -> FakeProcurement:
 
 
 @pytest.fixture(scope="module")
-def real() -> Iterator[ProcurementTools]:
-    from app.config import get_pg_connection
-    from scripts.load_structured import load_all
+def mcp_url() -> Iterator[str]:
+    with own_schema("test_procurement_parity"), procurement_server() as url:
+        yield url
 
-    with get_pg_connection() as conn:
-        load_all(conn)
-    tools: ProcurementTools = PostgresProcurementTools(writer=FakeProcurement())
-    yield tools
+
+@pytest.fixture(scope="module")
+def real(mcp_url: str) -> ProcurementTools:
+    tools: ProcurementTools = McpProcurement(mcp_url)
+    return tools
 
 
 @pytest.mark.db
@@ -140,7 +159,7 @@ def test_mc17_case_is_the_same_on_real_tools(real: ProcurementTools) -> None:
     from app.knowledge.inventory_tools import PostgresInventoryTools
     from scripts.seed import step_graph
 
-    step_graph(False)
+    step_graph(False)  # Neo4j is not schema-scoped: the seed is idempotent
     on_real = _mc17(real, PostgresInventoryTools(), Neo4jGraphTools())
     on_fakes = _mc17(FakeProcurement(), FakeInventory(), FakeGraph())
 
@@ -150,3 +169,72 @@ def test_mc17_case_is_the_same_on_real_tools(real: ProcurementTools) -> None:
     plan_1 = next(o for o in build_options(on_real.inputs) if o.option_id == "plan_1")
     assert plan_1.recovery_cost_eur == Decimal("30378.00")
     assert plan_1.uncovered_units == 850
+
+
+# --- the two write rules the graph relies on -------------------------------------------------
+
+
+def _approved_card(case_id: str) -> ApprovalRequest:
+    """Plan 1 stored as the graph stores it (save_card) and approved by PM then FC."""
+    actions = mc17_plan_1()[0]
+    card = ApprovalRequest.model_validate(
+        {
+            "case_id": case_id,
+            "option_id": "plan_1",
+            "actions": [a.model_dump(mode="json") for a in actions],
+            "total_cost_eur": "30378",
+            "spending_cap_eur": "75000",
+            "required_roles": ["procurement_manager", "finance_controller"],
+            "payload_hash": payload_hash(case_id=case_id, actions=actions),
+            "preview": "plan 1",
+        }
+    )
+    store = PostgresCaseStore()
+    store.create_case(mc17_case(case_id, "u-pm-01"), title="parity")
+    store.save_card(card)
+    for user_id, role in (
+        ("u-pm-01", Role.PROCUREMENT_MANAGER),
+        ("u-fc-01", Role.FINANCE_CONTROLLER),
+    ):
+        store.record_approval(
+            case_id,
+            ApprovalDecision(
+                decision="approve", user_id=user_id, role=role, payload_hash=card.payload_hash
+            ),
+        )
+    return card
+
+
+@pytest.mark.db
+def test_execute_without_a_stored_card_is_refused(real: ProcurementTools) -> None:
+    """The graph's approval alone is not enough: no stored card -> success=False, no write."""
+    actions = mc17_plan_1()[0]
+    digest = payload_hash(case_id="PAR-NOCARD", actions=actions)
+    result = real.execute(
+        actions[0],
+        approval_id=digest,
+        idempotency_key=make_idempotency_key("PAR-NOCARD", digest, 0),
+        approved_by=["u-pm-01", "u-fc-01"],
+    )
+    assert not result.success and not result.already_executed
+    assert "not an approved card" in result.message
+
+
+@pytest.mark.db
+def test_a_double_retry_is_already_executed(real: ProcurementTools) -> None:
+    """The same key twice (a Retry after a crash) = the first result, nothing runs twice."""
+    card = _approved_card("PAR-TWICE")
+    key = make_idempotency_key("PAR-TWICE", card.payload_hash, 0)
+    approvers = ["u-pm-01", "u-fc-01"]
+    first, again = (
+        real.execute(
+            card.actions[0],
+            approval_id=card.payload_hash,
+            idempotency_key=key,
+            approved_by=approvers,
+        )
+        for _ in range(2)
+    )
+    assert first.success and not first.already_executed
+    assert again.success and again.already_executed
+    assert again.external_id == first.external_id

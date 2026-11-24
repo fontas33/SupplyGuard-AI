@@ -3,9 +3,12 @@ WorkflowBridge (new process = new checkpointer, new tool objects) on the same Po
 
 Expected for every point: resume from the checkpoint, the same approval payload, no action run
 twice. Two checkpointers = two processes (rule 77); one red check with InMemorySaver proves the
-test needs Postgres. Each process has its OWN objects: PostgresCaseStore and the Postgres
-simulated writer, so only the database is shared, as in the demo. No LLM: a fake extract
-model. Everything runs in its OWN schema (tests/pg_schema.py): no row of the app's tables.
+test needs Postgres. Each process has its OWN objects (PostgresCaseStore, McpProcurement),
+so only the database and the procurement MCP server are shared, as in the demo. S3b: the
+writes go through Platform's REAL procurement MCP (a local server process), which checks the
+stored card and the approvals; "executed" is read from ITS table mcp_executions. No LLM: a
+fake extract model. Everything runs in its OWN schema (tests/pg_schema.py): no row of the
+app's tables.
 """
 
 from __future__ import annotations
@@ -16,12 +19,11 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
+from adapters.mcp_processes import procurement_server
 from langgraph.checkpoint.memory import InMemorySaver
 from markers import needs_support_data
 from pg_schema import own_schema
 
-from app.adapters.procurement import PostgresProcurementTools, ProcurementWriter
-from app.adapters.sim_procurement import PostgresSimulatedWriter
 from app.adapters.tools import fake_tools
 from app.config import checkpoint_serializer, get_pg_connection
 from app.contracts import (
@@ -36,9 +38,10 @@ from app.contracts import (
     UserContext,
     make_idempotency_key,
 )
-from app.fakes import FakeGraph, FakeProcurement, load_users
+from app.fakes import FakeGraph, load_users
 from app.graph.bridge import WorkflowBridge
 from app.platform.case_store import PostgresCaseStore
+from app.platform.mcp_clients import McpProcurement
 from graph.helpers import ATLAS_12, extract
 from graph.test_rerun_investigate import DiesAfterGraphQuery, Killed
 from scripts.restart_demo import approvals_recorded
@@ -50,14 +53,14 @@ PM, FC = USERS["u-pm-01"], USERS["u-fc-01"]
 TEXT = "Atlas says MC-17 is 12 days late"
 
 
-@dataclass
-class KillingWriter:
-    """Delegates to the real writer; the app dies before (or after) call number `at`."""
+class KillingProcurement(McpProcurement):
+    """Platform's real client; the app dies before (or after) write call number `at`."""
 
-    inner: ProcurementWriter
-    at: int
-    after: bool = False  # True: the step is stored, then the app dies (inside execute)
-    calls: list[str] = field(default_factory=list)
+    def __init__(self, url: str, *, at: int, after: bool = False) -> None:
+        super().__init__(url)
+        self.at = at
+        self.after = after  # True: the MCP stored the step, then the app dies (inside execute)
+        self.calls: list[str] = []
 
     def execute(
         self,
@@ -70,7 +73,7 @@ class KillingWriter:
         self.calls.append(idempotency_key)
         if len(self.calls) - 1 == self.at and not self.after:
             raise Killed("kill -9 before the write")
-        result = self.inner.execute(
+        result = super().execute(
             action,
             approval_id=approval_id,
             idempotency_key=idempotency_key,
@@ -86,6 +89,7 @@ class World:
     """What survives a restart: Postgres only (checkpoints, executed keys, case store)."""
 
     case_id: str
+    mcp_url: str
     savers: list[Any] = field(default_factory=list)
 
     @property
@@ -93,7 +97,7 @@ class World:
         return PostgresCaseStore()  # a fresh object reads what any process wrote
 
     def process(
-        self, writer: ProcurementWriter | None = None, graph: FakeGraph | None = None
+        self, procurement: McpProcurement | None = None, graph: FakeGraph | None = None
     ) -> WorkflowBridge:
         """A new 'process': new checkpointer, new tool objects, only Postgres is shared."""
         from app.config import make_checkpointer
@@ -103,9 +107,10 @@ class World:
         fresh = fake_tools()
         tools = replace(
             fresh,
-            procurement=PostgresProcurementTools(writer=writer or PostgresSimulatedWriter()),
+            procurement=procurement or McpProcurement(self.mcp_url),
             graph=graph or fresh.graph,
             store=PostgresCaseStore(),
+            simulated=fresh.simulated - {"procurement.reads", "procurement.execute", "store"},
         )
         return WorkflowBridge.real(
             tools=tools,
@@ -116,7 +121,7 @@ class World:
     def executed_keys(self) -> list[str]:
         with get_pg_connection() as conn:
             rows = conn.execute(
-                "SELECT idempotency_key FROM sg_sim_procurement_actions"
+                "SELECT idempotency_key FROM mcp_executions"
                 " WHERE idempotency_key LIKE %s ORDER BY idempotency_key",
                 (f"{self.case_id}:%",),
             ).fetchall()
@@ -130,10 +135,21 @@ def schema() -> Iterator[str]:
         yield name
 
 
+@pytest.fixture(scope="module")
+def mcp_url(schema: str) -> Iterator[str]:
+    """Platform's procurement MCP server, on this module's schema (PGOPTIONS)."""
+    with procurement_server() as url:
+        yield url
+
+
 @pytest.fixture
-def world() -> Iterator[World]:
-    w = World(case_id=f"S3-RST-{uuid.uuid4().hex[:8]}")
-    PostgresSimulatedWriter().setup()
+def world(mcp_url: str) -> Iterator[World]:
+    """Fresh stock for every test: the MCP really moves it (HUB 800 -> 0 after plan 1)."""
+    from scripts.load_structured import load_all
+
+    with get_pg_connection() as conn:
+        load_all(conn, reset=True)
+    w = World(case_id=f"S3-RST-{uuid.uuid4().hex[:8]}", mcp_url=mcp_url)
     yield w
     for saver in w.savers:
         saver.conn.close()
@@ -205,7 +221,7 @@ def test_after_graph_query_resumes_without_asking_or_double_audit(world: World) 
     pending = after.get_pending(PM, world.case_id)  # finishes the cut run once
     assert isinstance(pending, Approval) and not isinstance(pending, Question)
 
-    clean = World(case_id=world.case_id + "-clean")
+    clean = World(case_id=world.case_id + "-clean", mcp_url=world.mcp_url)
     clean_card = to_card(clean.process(), clean.case_id)
     clean_events = [e.event for e in clean.store.list_audit(clean.case_id)]
     for saver in clean.savers:
@@ -224,15 +240,14 @@ def test_after_graph_query_resumes_without_asking_or_double_audit(world: World) 
 def test_killed_in_execute_is_a_retry_and_nothing_runs_twice(
     world: World, after_write: bool
 ) -> None:
-    killer = KillingWriter(PostgresSimulatedWriter(), at=1, after=after_write)
-    before = world.process(writer=killer)
+    killer = KillingProcurement(world.mcp_url, at=1, after=after_write)
+    before = world.process(procurement=killer)
     after_pm = to_approved(world, before)
     with pytest.raises(Killed):
         decide(before, world.case_id, after_pm, FC)
     stored_before = world.executed_keys()
 
-    rules = FakeProcurement()
-    after = world.process(writer=PostgresSimulatedWriter(rules=rules))  # restart
+    after = world.process()  # restart
     pending = after.get_pending(PM, world.case_id)
     assert isinstance(pending, Retry) and pending.error is None
     assert pending.card.payload_hash == after_pm.card.payload_hash  # same approval payload
@@ -246,11 +261,14 @@ def test_killed_in_execute_is_a_retry_and_nothing_runs_twice(
     keys = [make_idempotency_key(world.case_id, pending.card.payload_hash, i) for i in range(n)]
     assert [r.idempotency_key for r in done.results] == keys  # the SAME keys as before
     assert [r.idempotency_key for r in done.results if r.already_executed] == stored_before
-    assert rules.calls == [k for k in keys if k not in stored_before]  # only the rest ran
+    fresh = [r.idempotency_key for r in done.results if not r.already_executed]
+    assert fresh == [k for k in keys if k not in stored_before]  # only the rest ran
 
 
 def test_explain_names_what_is_simulated(world: World) -> None:
+    """Fake reads in this test are declared; the procurement (Platform's MCP) is not one."""
     bridge = world.process()
     to_card(bridge, world.case_id)
     text = bridge.explain(PM, world.case_id).text
-    assert "Not a real system yet:" in text and "procurement.execute: simulated" in text
+    assert "Not a real system yet:" in text and "graph: simulated" in text
+    assert "procurement" not in text.split("Not a real system yet:")[1]

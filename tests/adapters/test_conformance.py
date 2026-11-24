@@ -7,7 +7,6 @@ it. No service is contacted: each class is built with a stand-in connection that
 
 from typing import Any
 
-from app.adapters.procurement import PostgresProcurementTools
 from app.contracts import (
     CaseMemory,
     CaseStore,
@@ -17,11 +16,11 @@ from app.contracts import (
     ProcurementTools,
     RiskFeed,
 )
-from app.fakes import FakeProcurement
 from app.knowledge.graph_tools import Neo4jGraphTools
 from app.knowledge.inventory_tools import PostgresInventoryTools
 from app.knowledge.memory import PgVectorCaseMemory
 from app.knowledge.retriever import PgVectorRetriever
+from app.platform.mcp_clients import McpProcurement
 
 
 def _never_connect() -> Any:
@@ -59,8 +58,8 @@ def test_pgvector_retriever_is_document_retriever() -> None:
     assert accept_retriever(retriever) is retriever
 
 
-def test_postgres_procurement_tools_is_procurement_tools() -> None:
-    tools = PostgresProcurementTools(writer=FakeProcurement(), connect=_never_connect)
+def test_mcp_procurement_is_procurement_tools() -> None:
+    tools = McpProcurement("http://unused/mcp")  # nothing connects until a call
     assert accept_procurement(tools) is tools
 
 

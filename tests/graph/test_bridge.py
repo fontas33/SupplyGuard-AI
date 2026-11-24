@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from langchain_core.runnables import RunnableConfig
@@ -17,12 +18,14 @@ from markers import needs_support_data
 from pydantic import ValidationError
 
 from app.contracts import (
+    ActionResult,
     Approval,
     ApprovalDecision,
     BridgeError,
     Done,
     Impact,
     PlanChange,
+    ProcurementAction,
     Question,
     Retry,
     UserContext,
@@ -30,6 +33,7 @@ from app.contracts import (
 )
 from app.fakes import FakeBridge, FakeCaseStore, FakeProcurement, load_users
 from app.graph.bridge import WorkflowBridge
+from app.graph.errors import refusal_reason
 from app.graph.scope import PENALTY_HIDDEN
 from graph.helpers import ATLAS_12, Rig, extract
 
@@ -373,3 +377,28 @@ def test_every_card_shown_is_stored_for_the_procurement_mcp(make: Make) -> None:
     after_pm = s.bridge.decide(PM, "B-SAVE", decision(changed, PM))
     assert isinstance(after_pm, Approval) and after_pm.card.approvals_so_far == ["u-pm-01"]
     assert list(s.store.cards) == hashes  # same hash for the FC: nothing new
+
+
+@BRIDGES
+def test_a_refusal_is_done_failed_in_both_bridges(make: Make) -> None:
+    """S3b choice A: the procurement system refuses a step -> Done(failed) with ONE text
+    (refusal_reason) in both bridges, never a Retry card."""
+    s = make([])
+    real = s.procurement.execute
+
+    def refuse(action: ProcurementAction, **kw: Any) -> ActionResult:
+        if kw["idempotency_key"].endswith(":0"):
+            return ActionResult(
+                op=action.op, idempotency_key=kw["idempotency_key"], success=False, message="no"
+            )
+        return real(action, **kw)
+
+    s.procurement.execute = refuse  # type: ignore[method-assign]
+    card = to_card(s, "B-REF")
+    after_pm = s.bridge.decide(PM, "B-REF", decision(card, PM))
+    assert isinstance(after_pm, Approval)
+    done = s.bridge.decide(FC, "B-REF", decision(after_pm, FC))
+    assert isinstance(done, Done) and done.status == "failed"
+    assert done.message == refusal_reason(0, card.card.actions[0].op, "no")
+    assert s.bridge.get_pending(PM, "B-REF") is None  # nothing to retry
+    assert s.store.cases["B-REF"].status == "failed"

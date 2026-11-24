@@ -2,10 +2,12 @@
 
 execute has no interrupt: it runs every approved action with
 make_idempotency_key(case_id, approved_hash, step). A TOOL error (TOOL_ERRORS: the service is
-down) or a refused step stops there; the approval is kept and the graph pauses in wait_retry.
-retry() resumes it and execute runs again with the SAME keys: the steps that already ran come
-back already_executed=True, nothing runs twice. A bug (TypeError, KeyError) is not a tool
-error: it goes up unchanged (a retry would only repeat it).
+down) stops there; the approval is kept and the graph pauses in wait_retry. retry() resumes it
+and execute runs again with the SAME keys: the steps that already ran come back
+already_executed=True, nothing runs twice. A REFUSED step (success=False: the procurement MCP
+checks the stored card, the approvals, the cap, the stock) ends the case as failed with the
+server's reason: the same request would be refused again, so no Retry (S3b choice A). A bug
+(TypeError, KeyError) is not a tool error: it goes up unchanged (a retry would only repeat it).
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from app.contracts import (
     UserContext,
     make_idempotency_key,
 )
-from app.graph.errors import TOOL_ERRORS
+from app.graph.errors import TOOL_ERRORS, refusal_reason
 from app.graph.plan import action_line
 from app.graph.routes import approval_complete
 
@@ -99,9 +101,20 @@ class ExecuteNode:
                         at=datetime.now(UTC),
                     )
                 )
-            if not result.success:
-                error = f"step {step + 1} ({action.op}): {result.message}"
-                break
+            if not result.success:  # a refusal: failed, never a Retry (S3b choice A)
+                reason = refusal_reason(step, action.op, result.message)
+                logger.warning(
+                    "execute: %s step %s refused by the procurement system", case_id, step
+                )
+                self.store.set_status(case_id, "failed")
+                refused = TraceStep(node="execute", summary="Refused: no Retry", reason=reason)
+                return {
+                    "results": results,
+                    "execution_error": None,
+                    "ending": "failed",
+                    "ending_reason": reason,
+                    "trace": [*steps, refused],
+                }
         if error is not None:
             self._best_effort(case_id, self._mark_waiting, case_id)
             return {"results": results, "execution_error": error, "trace": steps}
