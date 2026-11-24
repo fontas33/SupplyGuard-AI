@@ -215,6 +215,34 @@ def test_change_qty_4000_is_checked_again(make: Make) -> None:
     assert changed.card.approvals_so_far == []
 
 
+@BRIDGES
+@pytest.mark.parametrize(("fee", "blocked"), [("10", True), ("6", False)])
+def test_change_of_expedite_fee_is_checked_against_the_contract(
+    make: Make, fee: str, blocked: bool
+) -> None:
+    """PRO-02 (Thomas' review): 10% per the e-mail blocks, 6% per the contract passes."""
+    s = make([])
+    card = to_card(s, "B-FEE")
+    change = ApprovalDecision(
+        decision="change",
+        user_id=PM.user_id,
+        role=PM.role,
+        payload_hash=card.card.payload_hash,
+        change=PlanChange(action_index=2, fee_pct=Decimal(fee)),  # 2 = expedite PO-2026-9002
+    )
+    changed = s.bridge.decide(PM, "B-FEE", change)
+    assert isinstance(changed, Approval)
+    conflicts = [w for w in changed.card.warnings if w.check == "expedite_fee_conflict"]
+    if blocked:
+        assert changed.card.total_cost_eur == Decimal("30966.00")  # 30,378 - 882 + 1,470
+        assert [w.severity for w in conflicts] == ["block"]
+        assert "DOC-CON-S004-v1" in conflicts[0].evidence_ids
+        assert changed.card.error is not None and "PRO-02" in changed.card.error
+    else:
+        assert conflicts == [] and changed.card.error is None
+        assert changed.card.total_cost_eur == Decimal("30378.00")
+
+
 def test_change_gives_the_same_card_in_both_bridges() -> None:
     fake, real = fake_bridge([]), real_bridge([])
     cards = []

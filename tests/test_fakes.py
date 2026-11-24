@@ -463,7 +463,8 @@ def test_bridge_change_of_conditions_fits_only_its_action(users: dict[str, UserC
     assert refused.card.payload_hash == card.card.payload_hash  # nothing changed
     right = PlanChange(action_index=expedite, fee_pct=Decimal("10"))
     changed = bridge.decide(pm, "CASE-C", approve(card, pm, "change", change=right))
-    assert isinstance(changed, Approval) and changed.card.error is None
+    assert isinstance(changed, Approval)  # the field fits: the change is applied ...
+    assert changed.card.error is not None and "PRO-02" in changed.card.error  # ... and blocked
     new = changed.card.actions[expedite]
     assert isinstance(new, ExpeditePO) and new.fee_pct == Decimal("10.00")
     assert changed.card.payload_hash != card.card.payload_hash

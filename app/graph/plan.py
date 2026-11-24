@@ -54,11 +54,11 @@ from app.domain.calc import (
     recovery_cost,
     uncovered_units,
 )
-from app.domain.checks import is_blocked, option_findings
+from app.domain.checks import check_expedite_fee, is_blocked, option_findings
 from app.domain.options import build_options, expedite_fee
 from app.graph.case_data import CaseData, collect_case_data
 from app.graph.intake import require_user
-from app.graph.policies import Policies, load_role_directory
+from app.graph.policies import Policies, contract_in_force, load_role_directory
 
 logger = logging.getLogger(__name__)
 
@@ -322,11 +322,11 @@ def evaluate_plan(
     """
     inputs = data.inputs
     ctx = inputs.ctx
+    pos = {p.po_id: p for p in inputs.open_pos}
     if list(actions) == list(base.actions):
         option = base
         extra: list[ChallengeFinding] = []
     else:
-        pos = {p.po_id: p for p in inputs.open_pos}
         breakdown: dict[str, Decimal] = {}
         arrivals: list[Arrival] = []
         extra = []
@@ -367,6 +367,13 @@ def evaluate_plan(
                 ),
             }
         )
+    for action in actions:  # PRO-02 on EVERY expedite, changed or not (the contract wins)
+        po = pos.get(action.po_id) if isinstance(action, ExpeditePO) else None
+        if isinstance(action, ExpeditePO) and po is not None and po.expedite_allowed:
+            contract = contract_in_force(po.supplier_id, ctx.scenario_date)
+            fee = check_expedite_fee(action, po, contract)
+            if fee is not None:
+                extra.append(fee)
     findings = [*extra, *option_findings(option, inputs.offers, ctx)]
     findings.sort(key=lambda f: f.severity != "block")
     return option.model_copy(update={"feasible": not is_blocked(findings)}), findings
