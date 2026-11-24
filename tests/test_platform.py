@@ -36,10 +36,16 @@ def test_env_example_contains_no_secrets() -> None:
 
 
 def test_compose_has_every_service_and_the_app_waits_for_them() -> None:
-    assert {"postgres", "neo4j", "chroma", "external-info", "mcp-external-info", "app"} <= set(
-        SERVICES
-    )
-    for service in ("postgres", "neo4j", "external-info", "mcp-external-info"):
+    assert {
+        "postgres",
+        "neo4j",
+        "chroma",
+        "external-info",
+        "mcp-external-info",
+        "mcp-procurement",
+        "app",
+    } <= set(SERVICES)
+    for service in ("postgres", "neo4j", "external-info", "mcp-external-info", "mcp-procurement"):
         assert "healthcheck" in SERVICES[service], f"{service} needs a healthcheck"
         assert SERVICES["app"]["depends_on"][service]["condition"] == "service_healthy"
     assert "chroma" in SERVICES["app"]["depends_on"]
@@ -57,6 +63,20 @@ def test_mcp_external_info_wraps_the_provided_service() -> None:
     # Inside Docker the app reaches the MCP server by its service name, never localhost.
     assert SERVICES["app"]["environment"]["MCP_EXTERNAL_INFO_URL"] == (
         "http://mcp-external-info:8100/mcp"
+    )
+
+
+def test_mcp_procurement_runs_on_the_app_database() -> None:
+    """Own container, same image and DATABASE_URL as the app, waits for PostgreSQL."""
+    mcp = SERVICES["mcp-procurement"]
+    assert mcp["image"] == SERVICES["app"]["image"]
+    assert mcp["command"] == ["python", "-m", "app.mcp_servers.procurement"]
+    assert mcp["environment"]["DATABASE_URL"] == SERVICES["app"]["environment"]["DATABASE_URL"]
+    assert mcp["environment"]["MCP_HOST"] == "0.0.0.0"
+    assert mcp["depends_on"]["postgres"]["condition"] == "service_healthy"
+    assert "/health" in " ".join(mcp["healthcheck"]["test"])
+    assert SERVICES["app"]["environment"]["MCP_PROCUREMENT_URL"] == (
+        "http://mcp-procurement:8101/mcp"
     )
 
 
