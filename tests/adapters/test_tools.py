@@ -79,3 +79,27 @@ def test_execute_goes_to_the_writer_with_the_same_idempotency() -> None:
     assert first.success and not first.already_executed
     assert again.already_executed and again.external_id == first.external_id
     assert writer.calls == [key, key]
+
+
+def test_real_bridge_takes_any_bundle_and_shows_what_is_simulated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No database, no LLM: the bundle, model and checkpointer are passed in."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    import app.config
+    from app.fakes import fake_extract_model
+    from app.graph.bridge import WorkflowBridge
+
+    def no_llm(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("real() must not build a model when one is passed")
+
+    monkeypatch.setattr(app.config, "get_chat_model", no_llm)
+    bundle = fake_tools()
+    bridge = WorkflowBridge.real(
+        tools=bundle,
+        model=fake_extract_model(kind="out_of_scope"),
+        checkpointer=InMemorySaver(),
+    )
+    assert bridge.store is bundle.store
+    assert bridge.simulated == bundle.simulated_notice()

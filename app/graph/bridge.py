@@ -20,8 +20,8 @@ names the source, never quotes it, and no CSV row text ever reaches an answer (R
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -52,6 +52,12 @@ from app.contracts import (
 from app.graph.routes import approval_complete
 from app.graph.scope import PENALTY_HIDDEN, can_see_penalty, visible_impact, visible_report
 from app.graph.state import WorkflowState
+
+if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
+    from langgraph.types import Checkpointer
+
+    from app.adapters.tools import ToolBundle
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +109,7 @@ def explanation_text(
     waiting_for: WaitingFor | None,
     findings: int,
     penalty_hidden: bool,
+    simulated: Sequence[str] = (),
 ) -> str:
     """The numbered chat text, built by code from the trace only (an LLM could invent steps)."""
     lines = ["What I did in this case:"]
@@ -111,6 +118,8 @@ def explanation_text(
         lines.append(f"Security: {findings} finding(s) reported and ignored (not followed).")
     if penalty_hidden:
         lines.append(PENALTY_HIDDEN)
+    if simulated:
+        lines.append(f"Not a real system yet: {'; '.join(simulated)}.")
     lines.append(f"Now waiting for: {waiting_for}." if waiting_for else f"Status: {status}.")
     return "\n".join(lines)
 
@@ -118,9 +127,45 @@ def explanation_text(
 class WorkflowBridge:
     """Start, answer, decide, retry and read cases. Sync: the UI wraps it with cl.make_async."""
 
-    def __init__(self, graph: CompiledStateGraph[WorkflowState], store: CaseStore) -> None:
+    def __init__(
+        self,
+        graph: CompiledStateGraph[WorkflowState],
+        store: CaseStore,
+        simulated: Sequence[str] = (),
+    ) -> None:
         self.graph = graph
         self.store = store
+        # "procurement.execute: simulated": shown by explain(), never a silent fake in the demo
+        self.simulated = list(simulated)
+
+    @classmethod
+    def real(
+        cls,
+        *,
+        tools: ToolBundle | None = None,
+        model: BaseChatModel | None = None,
+        checkpointer: Checkpointer | None = None,
+    ) -> WorkflowBridge:
+        """The app's bridge: real_tools(), the Postgres checkpointer, get_chat_model().
+
+        One per process. A restart = a new WorkflowBridge on the same Postgres: it reads the
+        paused cases from the checkpoints. Tests pass a fake model (never a real LLM) and their
+        own checkpointer; nothing here is called at import time.
+        """
+        from app.adapters.tools import real_tools
+
+        if tools is None:
+            tools = real_tools()
+        if model is None:
+            from app.config import get_chat_model
+
+            model = get_chat_model()
+        if checkpointer is None:
+            from app.config import get_checkpointer
+
+            checkpointer = get_checkpointer()
+        graph = tools.compile(model=model, checkpointer=checkpointer)
+        return cls(graph, tools.store, simulated=tools.simulated_notice())
 
     # --- calls that move the graph ----------------------------------------------------------
 
@@ -195,8 +240,19 @@ class WorkflowBridge:
     # --- read only --------------------------------------------------------------------------
 
     def get_pending(self, user: UserContext, case_id: str) -> Waiting | None:
-        """What the case waits for (the SAME question, card or retry as before), or None."""
+        """What the case waits for (the SAME question, card or retry as before), or None.
+
+        After a restart: a run that was cut BEFORE any approval (e.g. inside investigate,
+        after the graph query) is finished here once, from its checkpoint, so the user gets
+        the card without being asked again. Safe: before approval nothing is written outside
+        the case store, and investigate does not create the case twice (S3 choice A).
+        A run cut at execute is NOT continued here: that is a Retry (the user decides).
+        """
         snapshot = self._visible(user, case_id)
+        if snapshot.next and not snapshot.interrupts and "execute" not in snapshot.next:
+            logger.warning("bridge: case %s was cut at %s; continuing it", case_id, snapshot.next)
+            self.graph.invoke(None, _config(case_id))
+            snapshot = self.graph.get_state(_config(case_id))
         return self._pending(user, case_id, snapshot)
 
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
@@ -222,7 +278,7 @@ class WorkflowBridge:
             status=status,
             waiting_for=waiting_for,
             steps=steps,
-            text=explanation_text(steps, status, waiting_for, findings, hidden),
+            text=explanation_text(steps, status, waiting_for, findings, hidden, self.simulated),
         )
 
     # --- helpers ----------------------------------------------------------------------------

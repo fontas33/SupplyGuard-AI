@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import TYPE_CHECKING, Literal, get_args
 
 from app.adapters.procurement import PostgresProcurementTools
 from app.contracts import (
@@ -38,6 +38,13 @@ from app.fakes import (
     FakeUpstreamRegions,
 )
 from app.graph.case_data import UpstreamRegions
+
+if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
+    from langgraph.graph.state import CompiledStateGraph
+    from langgraph.types import Checkpointer
+
+    from app.graph.state import WorkflowState
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +83,26 @@ class ToolBundle:
                 f"unknown simulated parts {sorted(unknown)}; "
                 f"hint: use the names of ToolPart {sorted(ALL_PARTS)}"
             )
+
+    def compile(
+        self, *, model: BaseChatModel, checkpointer: Checkpointer
+    ) -> CompiledStateGraph[WorkflowState]:
+        """THE one place a bundle becomes a graph (UI, restart demo, tests): fake -> real is
+        which bundle you pass here, nothing else changes."""
+        from app.graph.workflow import build_graph
+
+        return build_graph(
+            procurement=self.procurement,
+            inventory=self.inventory,
+            graph=self.graph,
+            retriever=self.retriever,
+            risk=self.risk,
+            regions=self.regions,
+            memory=self.memory,
+            store=self.store,
+            model=model,
+            checkpointer=checkpointer,
+        )
 
     def simulated_notice(self) -> list[str]:
         """One line per simulated part, sorted: what the bridge shows ('risk: simulated')."""
