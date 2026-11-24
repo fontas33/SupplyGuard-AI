@@ -388,8 +388,11 @@ def test_bridge_mc17_happy_path(users: dict[str, UserContext]) -> None:
     assert card.card.total_cost_eur == Decimal("30378.00")
     assert card.card.payload_hash == payload_hash(card.card.actions)
 
-    refused = bridge.decide(analyst, "CASE-1", approve(card, analyst))
+    coordinator = users["u-ic-01"]  # sees every case, but is not the approver PM
+    refused = bridge.decide(coordinator, "CASE-1", approve(card, coordinator))
     assert isinstance(refused, Approval) and refused.card.error is not None
+    with pytest.raises(BridgeError, match="not visible"):  # the analyst cannot even see it
+        bridge.decide(analyst, "CASE-1", approve(card, analyst))
 
     after_pm = bridge.decide(pm, "CASE-1", approve(card, pm))
     assert isinstance(after_pm, Approval)
@@ -432,6 +435,24 @@ def test_bridge_list_cases_hides_other_users_cases(users: dict[str, UserContext]
     assert [c.case_id for c in bridge.list_cases(users["u-pm-01"])] == ["CASE-3"]
     with pytest.raises(BridgeError, match="viewer"):
         bridge.start(users["u-ro-01"], "CASE-4", "Atlas")
+
+
+def test_bridge_checks_access_before_anything_else(users: dict[str, UserContext]) -> None:
+    bridge = FakeBridge()
+    pm, analyst, viewer, fc = (users[u] for u in ("u-pm-01", "u-an-01", "u-ro-01", "u-fc-01"))
+    card = bridge.start(pm, "CASE-5", "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    with pytest.raises(BridgeError, match="not visible") as error:
+        bridge.explain(analyst, "CASE-5")
+    assert error.value.hint is not None
+    with pytest.raises(BridgeError, match="not visible"):
+        bridge.get_pending(viewer, "CASE-5")
+    with pytest.raises(BridgeError, match="not visible"):
+        bridge.answer(viewer, "CASE-5", {"supplier_id": "S001"})
+    pending = bridge.get_pending(fc, "CASE-5")  # FC is a case-wide role
+    assert isinstance(pending, Approval)
+    assert pending.card.payload_hash == card.card.payload_hash
+    assert bridge.explain(fc, "CASE-5").case_id == "CASE-5"
 
 
 # --- FakeExtractModel (for S2) ---------------------------------------------------------------

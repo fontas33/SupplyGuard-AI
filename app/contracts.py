@@ -947,7 +947,11 @@ class Explanation(BaseModel):
 
 
 class WorkflowBridgeProtocol(Protocol):
-    """What app/ui/ calls. Every method takes the logged-in user (role and scopes from login)."""
+    """What app/ui/ calls. Every method takes the logged-in user (role and scopes from login).
+
+    Every method with a case_id checks can_see_case FIRST; a user who may not see the case gets
+    BridgeError with a hint, before anything is read or changed.
+    """
 
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
         """New case with a new case_id (the UI creates it). A case_id in use = BridgeError."""
