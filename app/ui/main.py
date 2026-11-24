@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import chainlit as cl
 
+from app.ui.auth import get_authenticated_user_context
+
 WELCOME = (
-    "Welcome to **SupplyGuard AI**.\n\n"
     "Describe a supply disruption, for example: *Supplier Atlas Components has announced a "
     "12-day delay for component MC-17.*\n\n"
     "_The investigation workflow is not connected yet: this is the platform placeholder._"
@@ -21,9 +22,11 @@ WELCOME = (
 
 @cl.on_chat_start
 async def start() -> None:
-    await cl.Message(content=WELCOME).send()
+    user = get_authenticated_user_context()
+    await cl.Message(content=f"Welcome, {user.name}!\n\n{WELCOME}").send()
 
 
 @cl.on_message
 async def on_message(message: cl.Message) -> None:
+    get_authenticated_user_context()
     await cl.Message(content="Received. The workflow will answer here once it is connected.").send()

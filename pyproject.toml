@@ -25,6 +25,7 @@ dependencies = [
     "langchain-mcp-adapters>=0.1",
     # Interface
     "chainlit>=2.0",
+    "argon2-cffi>=23.1",
     # Quality
     "langsmith>=0.3",
     # Shared

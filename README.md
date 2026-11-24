@@ -24,6 +24,21 @@ cp .env.example .env        # Windows PowerShell: copy .env.example .env
 ```
 Στο `.env` συμπλήρωσε τα κλειδιά **Azure OpenAI** και **LangSmith** (σε ιδιωτικό μήνυμα στο
 Discord, **ποτέ** στο repo). Τα υπόλοιπα έχουν ήδη σωστές τοπικές τιμές.
+Δημιούργησε και βάλε στο `CHAINLIT_AUTH_SECRET` ένα τυχαίο μυστικό:
+`uv run chainlit create-secret` (ή `python -c "import secrets; print(secrets.token_hex(32))"`).
+Στη φόρμα login βάλε το όνομα από τη στήλη `name` του `support-data/config/users.csv`. Δεν
+χρειάζεται email: το `user_id` συνδέει το όνομα με τα δικαιώματα, και το PostgreSQL κρατά μόνο
+Argon2id hashes των κωδικών. Τα ονόματα πρέπει να είναι μοναδικά.
+
+Για κάθε χρήστη, ο διαχειριστής ορίζει αρχικό κωδικό χωρίς να δημιουργεί λογαριασμό:
+
+```bash
+uv run python -m app.ui.auth_admin set-password u-pm-01
+```
+
+Η εντολή ζητά τον κωδικό δύο φορές χωρίς να τον εμφανίζει. Επανάλαβέ την για κάθε `user_id`
+που θα μπορεί να συνδεθεί. Με όλα τα services σε Docker, χρησιμοποίησε:
+`docker compose exec app python -m app.ui.auth_admin set-password u-pm-01`.
 
 ### Τρόπος 1: όλα σε Docker (όπως στο demo)
 ```bash
@@ -36,7 +51,7 @@ docker compose up -d postgres neo4j chroma external-info mcp-external-info mcp-p
 docker compose ps                             # περίμενε μέχρι να γράφουν (healthy)
 uv sync
 uv run python scripts/check_services.py       # όλα OK; (περιμένει το Neo4j έως 60")
-uv run chainlit run app/ui/main.py -w         # το UI με auto-reload
+uv run python -m chainlit run app/ui/main.py -w  # το UI με auto-reload
 ```
 
 | Τι | Πού |
