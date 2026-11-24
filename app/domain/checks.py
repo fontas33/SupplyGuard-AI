@@ -9,7 +9,7 @@ after every 'Request change' (approval binds to the payload: revalidate).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
@@ -42,7 +42,8 @@ class ChallengeContext:
     shortfall_units: int  # baseline uncovered units, 5,350
     upstream: Mapping[str, str | None]  # supplier_id -> upstream id (GraphTools.upstream_of)
     spending_cap_eur: Decimal
-    usable: Mapping[str, int] = field(default_factory=dict)  # location -> usable units
+    # location -> usable units. Required: a location missing here blocks a transfer (fail-closed).
+    usable: Mapping[str, int]
     alerts: Sequence[RiskAlert] = ()  # RiskFeed alerts of the upstream's region
 
 
@@ -245,8 +246,23 @@ def _purchase_findings(
 
 
 def _transfer_findings(action: StockTransfer, ctx: ChallengeContext) -> list[ChallengeFinding]:
+    """Fail-closed: no stock data for the source location = block, never a silent pass."""
+    evidence = [row_ref(INVENTORY, f"{action.component_id}:{action.from_location}")]
     available = ctx.usable.get(action.from_location)
-    if available is None or available >= action.qty:
+    if available is None:
+        return [
+            ChallengeFinding(
+                severity="block",
+                check="usable_stock",
+                message=(
+                    f"transfer {action.qty:,} from {action.from_location}: no stock data for "
+                    f"{action.from_location}, so the transfer cannot be checked. Pick a location "
+                    "with inventory data."
+                ),
+                evidence_ids=evidence,
+            )
+        ]
+    if available >= action.qty:
         return []
     return [
         ChallengeFinding(
@@ -255,7 +271,7 @@ def _transfer_findings(action: StockTransfer, ctx: ChallengeContext) -> list[Cha
             message=(
                 f"transfer {action.qty:,} from {action.from_location}: usable is {available:,}."
             ),
-            evidence_ids=[row_ref(INVENTORY, f"{action.component_id}:{action.from_location}")],
+            evidence_ids=evidence,
         )
     ]
 

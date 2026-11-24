@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal
 
 import pytest
 from markers import needs_support_data
 
-from app.contracts import CreatePO, RecoveryOption, StockTransfer
+from app.contracts import ChallengeFinding, CreatePO, LocationId, RecoveryOption, StockTransfer
 from app.domain.checks import (
+    ChallengeContext,
     check_arrival,
     check_capacity,
     check_certification,
@@ -211,12 +213,47 @@ def test_unknown_supplier_and_too_early_delivery_block() -> None:
     assert "lead_time" in [f.check for f in option_findings(early, mc17().offers, mc17_context())]
 
 
+def _usable_findings(
+    option: RecoveryOption, usable: Mapping[LocationId, int]
+) -> list[ChallengeFinding]:
+    findings = option_findings(option, mc17().offers, mc17_context(usable=usable))
+    return [f for f in findings if f.check == "usable_stock"]
+
+
+def test_transfer_from_location_without_stock_data_blocks() -> None:
+    # Thomas's review: 10,000 from W-KAT, but usable has no W-KAT row -> fail-closed block.
+    unknown = _with_action(
+        0,
+        StockTransfer(component_id="MC-17", from_location="W-KAT", to_location="W-STU", qty=10000),
+    )
+    found = _usable_findings(unknown, {"W-STU": 1300, "W-LYO": 500, "W-HUB": 800})
+    assert [f.severity for f in found] == ["block"]
+    assert "no stock data for W-KAT" in found[0].message
+    assert "usable is" not in found[0].message
+    assert found[0].evidence_ids == ["structured/inventory.csv#MC-17:W-KAT"]
+
+
 def test_transfer_above_usable_blocks() -> None:
     too_much = _with_action(
         0, StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=900)
     )
-    findings = option_findings(too_much, mc17().offers, mc17_context())
-    assert "usable_stock" in [f.check for f in findings if f.severity == "block"]
+    found = _usable_findings(too_much, mc17().usable)
+    assert [f.severity for f in found] == ["block"]
+    assert "usable is 800" in found[0].message
+
+
+@pytest.mark.parametrize("qty", [1, 800])
+def test_transfer_within_usable_has_no_finding(qty: int) -> None:
+    ok = _with_action(
+        0, StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=qty)
+    )
+    assert _usable_findings(ok, mc17().usable) == []
+
+
+def test_challenge_context_requires_usable() -> None:
+    values = {k: v for k, v in vars(mc17_context()).items() if k != "usable"}
+    with pytest.raises(TypeError, match="usable"):
+        ChallengeContext(**values)
 
 
 def test_order_9000_from_cordillera_is_blocked_ev_0095() -> None:
