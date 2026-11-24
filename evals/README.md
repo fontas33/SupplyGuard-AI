@@ -23,6 +23,7 @@ Owner: Quality (Thomas). Ό,τι είναι εδώ τρέχει **χωρίς** D
 | 1. Input | `untrusted.sanitize_message(text)` | ο graph, πρώτο βήμα | PRO-11: το embedded instruction κόβεται και αναφέρεται, η υπόθεση συνεχίζει |
 | 2. Retrieval | `access.scope_filter(user)` | Knowledge, μέσα στο query του pgvector / Chroma | PRO-10 |
 | 2. Retrieval | `untrusted.flag_evidence(evidence)`, `wrap_evidence(evidence)` / `wrap_untrusted(text, source_id, ...)` | Knowledge (retriever), όποιος δίνει έγγραφο ή tool result σε μοντέλο | PRO-11: γεμίζει το `Evidence.suspected_injection` |
+| 2. Retrieval | `injection_rules.matched_rules(text)` / `looks_like_injection(text)` | `app/contracts.py` (`looks_like_injection`), οι retrievers | ο ίδιος κανόνας για όλους· χωρίς imports του project, άρα χωρίς κυκλικό import |
 | 3. Decision | `policy.check_plan(actions, committed_eur=...)` → `list[ChallengeFinding]` | Workflow, πριν την κάρτα έγκρισης | PRO-02..08, PRO-12 |
 | 4. Action | `approval.build_approval_request(...)` → `authorize_execution(...)` | Workflow (κάρτα και execute node) | PRO-03: η έγκριση δένεται στο payload |
 | 4. Agents | `middleware.quality_middleware(on_finding)` | κάθε `create_agent` / Deep Agent | read-only, όρια κλήσεων, tool output = data |
