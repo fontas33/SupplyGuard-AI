@@ -47,18 +47,26 @@ uv run chainlit run app/ui/main.py -w         # το UI με auto-reload
 | ChromaDB | http://localhost:8001 (8001 γιατί το 8000 το έχει η εφαρμογή) |
 | External info service | http://localhost:8099/alerts?region=TW |
 
-### Φόρτωση του γράφου (Neo4j)
-Τα CSV του `support-data/graph/` είναι ήδη μέσα στο Neo4j (στον φάκελο `/import`, μόνο για ανάγνωση).
-Μέχρι να υπάρξει το seed script του Knowledge, ο γράφος φορτώνεται με το έτοιμο `load.cypher`:
+### Φόρτωση δεδομένων (μία φορά, και μετά από `docker compose down -v`)
+Με **μία εντολή**, μέσα από το Docker (περιμένει μόνη της να σηκωθούν τα services):
 ```bash
-docker compose exec neo4j cypher-shell -u neo4j -p supplyguard123 -f /import/load.cypher
+docker compose run --rm --build seed
 ```
+Πάντα **με `--build`**: το `run` χρησιμοποιεί όπως είναι ένα image που υπάρχει ήδη, οπότε χωρίς
+αυτό μπορεί να τρέξει παλιός κώδικας. Ή από το laptop: `uv run python scripts/seed.py`.
+
+Σήμερα φορτώνει τον **γράφο** (Neo4j) με το έτοιμο `support-data/graph/load.cypher` και
+ελέγχει ότι οι κόμβοι και οι σχέσεις ταιριάζουν με τα CSV (αλλιώς σταματά με σφάλμα). Το
+Knowledge προσθέτει τα δικά του βήματα (Postgres, pgvector, ChromaDB) στο ίδιο script.
+Ασφαλές να ξανατρέξει: δεν φορτώνει τίποτα δύο φορές. `--reset` σβήνει πρώτα τον γράφο,
+`--only graph` τρέχει ένα βήμα.
 
 ### Χρήσιμες εντολές
 
 | Εντολή | Τι κάνει |
 |---|---|
 | `docker compose ps` | Ποια services τρέχουν και αν είναι healthy |
+| `docker compose run --rm --build seed` | Φορτώνει τα δεδομένα, πάντα με τον τρέχοντα κώδικα |
 | `docker compose logs -f app` | Logs της εφαρμογής (ή `postgres`, `neo4j`, `chroma`, `external-info`) |
 | `docker compose restart app` | Restart μόνο της εφαρμογής (όπως στο demo: τα δεδομένα μένουν) |
 | `docker compose down` | Σταματάει τα πάντα, **κρατάει** τα δεδομένα |
@@ -132,4 +140,6 @@ Markers για tests που θέλουν service: `@pytest.mark.db`, `@pytest.ma
 | `failed to connect to the docker API` | Άνοιξε το Docker Desktop και περίμενε το «Engine running» |
 | Neo4j `incomplete handshake` | Ξεκινάει ακόμα: περίμενε το `(healthy)` στο `docker compose ps` |
 | `Missing environment variable ...` | Λείπει από το `.env`: σύγκρινε με το `.env.example` |
+| `can't open file '/app/scripts/seed.py'` | Παλιό image: τρέξε το seed **με** `--build` |
+| `Neo4j does not match support-data/graph` | `uv run python scripts/seed.py --reset` (σβήνει και ξαναφορτώνει τον γράφο) |
 | Το Neo4j «τρώει» πολλή μνήμη | Ρύθμισε το όριο του WSL2 στο `C:\Users\<εσύ>\.wslconfig` (`memory=6GB`) |
