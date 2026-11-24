@@ -1,0 +1,17 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.chainlit/*
+!.chainlit/config.toml
+.files/
+.DS_Store
+desktop.ini
+Thumbs.db
+*.diff
+# Assignment documents (PwC material): shared on Discord, not in the repo
+*.docx
+*.pptx

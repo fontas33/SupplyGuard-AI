@@ -1,0 +1,106 @@
+# SupplyGuard AI — local stack. Owner: Platform.
+#   docker compose up                                -> everything (Chainlit on http://localhost:8000)
+#   docker compose up -d postgres neo4j chroma external-info
+#                                                    -> only the services (run the code with uv)
+#   docker compose down                              -> stop, KEEP the data (volumes)
+#   docker compose down -v                           -> stop AND delete all data (fresh start)
+name: supplyguard-ai
+
+# Shared by the app (and later the seed job): inside Docker, services are reached by name.
+x-app-env: &app-env
+  DATABASE_URL: postgresql://${POSTGRES_USER:-supplyguard}:${POSTGRES_PASSWORD:-supplyguard}@postgres:5432/${POSTGRES_DB:-supplyguard}
+  NEO4J_URI: bolt://neo4j:7687
+  CHROMA_HOST: chroma
+  CHROMA_PORT: "8000"
+  EXTERNAL_INFO_URL: http://external-info:8099
+
+x-wait-for-services: &wait-for-services
+  postgres:
+    condition: service_healthy
+  neo4j:
+    condition: service_healthy
+  chroma:
+    condition: service_started
+  external-info:
+    condition: service_healthy
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17          # PostgreSQL 17 with the pgvector extension
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-supplyguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supplyguard}
+      POSTGRES_DB: ${POSTGRES_DB:-supplyguard}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data      # operational data, checkpoints, approvals, pgvector
+      - ./db/init:/docker-entrypoint-initdb.d:ro    # runs once, on the first start of an empty volume
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  neo4j:
+    image: neo4j:5.26-community
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-supplyguard123}
+      NEO4J_server_memory_heap_max__size: 512m      # keep laptops happy
+      NEO4J_server_memory_pagecache_size: 256m
+      NEO4J_server_directories_import: /import      # LOAD CSV reads file:///... from here
+    ports:
+      - "${NEO4J_HTTP_PORT:-7474}:7474"             # Neo4j Browser: http://localhost:7474
+      - "${NEO4J_BOLT_PORT:-7687}:7687"             # Bolt (Python driver)
+    volumes:
+      - neo4j_data:/data
+      - ./support-data/graph:/import:ro             # the provided CSVs + load.cypher (read only)
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u ${NEO4J_USER:-neo4j} -p ${NEO4J_PASSWORD:-supplyguard123} 'RETURN 1'"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+
+  chroma:
+    # Keep this tag equal to the chromadb version in uv.lock (tests/test_platform.py checks it).
+    image: chromadb/chroma:1.5.9
+    environment:
+      ANONYMIZED_TELEMETRY: "FALSE"
+    ports:
+      - "${CHROMA_PORT:-8001}:8000"                 # host 8001: the app already uses 8000
+    volumes:
+      - chroma_data:/data
+
+  # The provided external information service (support-data/external_service), run as is.
+  # GET http://localhost:8099/alerts?region=TW. To be wrapped as an MCP server (see README).
+  external-info:
+    image: python:3.13-slim
+    working_dir: /service
+    command: ["python", "external_info_service.py", "8099"]
+    ports:
+      - "${EXTERNAL_INFO_PORT:-8099}:8099"
+    volumes:
+      - ./support-data/external_service:/service:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8099/alerts')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # The simulated procurement system (MCP server) comes here, with its contract in
+  # support-data/config/procurement_system_operations.json. Owner: [to agree].
+
+  app:
+    build: .
+    image: supplyguard-ai-app
+    env_file: .env
+    environment: *app-env
+    ports:
+      - "${APP_PORT:-8000}:8000"                    # Chainlit: http://localhost:8000
+    depends_on: *wait-for-services
+
+volumes:
+  postgres_data:
+  neo4j_data:
+  chroma_data:

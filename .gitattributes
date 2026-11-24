@@ -1,0 +1,6 @@
+# Same line endings for Windows and Mac/Linux members (no LF/CRLF noise, no broken shell scripts in Docker)
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+# The provided data package is kept byte for byte as delivered (CRLF): never normalized or changed.
+support-data/** -text

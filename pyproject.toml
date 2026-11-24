@@ -1,0 +1,80 @@
+[project]
+name = "supplyguard-ai"
+version = "0.1.0"
+description = "Agentic supply chain disruption and recovery platform (Capstone, Code.Hub x PwC)"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    # Workflow: incident lifecycle, interrupts, checkpoints
+    "langgraph>=1.0",
+    "langgraph-checkpoint-postgres>=2.0",
+    # LLM, prompts, tools; create_agent (langchain) and Deep Agents (specialist agents)
+    "langchain>=1.0",
+    "langchain-core>=1.0",
+    "langchain-openai>=1.0",
+    "deepagents>=0.2",
+    # Knowledge: PostgreSQL + pgvector, ChromaDB, Neo4j
+    "langchain-postgres>=0.0.15",
+    "psycopg[binary,pool]>=3.2",
+    "pgvector>=0.3",
+    "langchain-chroma>=0.2",
+    "chromadb>=1.0",
+    "neo4j>=5.20",
+    # MCP: simulated procurement system + external information service
+    "mcp>=1.10",
+    "langchain-mcp-adapters>=0.1",
+    # Interface
+    "chainlit>=2.0",
+    # Quality
+    "langsmith>=0.3",
+    # Shared
+    "pydantic>=2.7",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "types-pyyaml>=6.0.12.20261113",
+]
+
+[tool.uv]
+# This is an application, not a library: don't build/install it as a package.
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+# The provided data package (incl. external_info_service.py) is used as delivered, never linted.
+extend-exclude = ["support-data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+# Shared type check: `uv run mypy` (no arguments). Checks the folders in `files`.
+# Every new folder under app/, scripts/ or tests/ is checked from day one.
+python_version = "3.13"
+plugins = ["pydantic.mypy"]  # understands pydantic models (Field defaults)
+files = ["app", "scripts", "tests"]
+follow_imports = "silent"  # report errors only in the files above, not in what they import
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--strict-markers"
+markers = [
+    "db: needs PostgreSQL (docker compose up -d postgres); skipped when it is not running",
+    "neo4j: needs Neo4j (docker compose up -d neo4j); skipped when it is not running",
+    "chroma: needs ChromaDB (docker compose up -d chroma); skipped when it is not running",
+]
+filterwarnings = [
+    # traceloop (installed with Chainlit) still uses the Pydantic v1 class Config: not our code.
+    "ignore::pydantic.warnings.PydanticDeprecatedSince20:traceloop",
+]
