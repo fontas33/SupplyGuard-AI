@@ -141,7 +141,8 @@ def test_residual_is_named_with_d_and_e_on_plan_1_only() -> None:
 def test_plan_2_carries_the_shared_upstream_warning() -> None:
     risks = " ".join(plans()["plan_2"].risks)
     assert "S005 Delta Micro Systems shares upstream U01 with S001" in risks
-    assert "Veltro" in risks  # the high TW alert of the external feed
+    assert "External feed: high alert for TW (wafer supply)." in risks
+    assert "Veltro" not in risks  # third-party alert text is never copied into the plan
     assert "shares upstream" not in " ".join(plans()["plan_1"].risks)
 
 

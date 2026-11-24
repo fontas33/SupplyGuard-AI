@@ -29,6 +29,7 @@ SUPPLIERS = "structured/suppliers.csv"
 INVENTORY = "structured/inventory.csv"
 GRAPH_UPSTREAM = "graph/rel_sources_from.csv"
 POLICIES = "config/policies.json"
+EXTERNAL_INFO = "mcp:external-info"  # evidence prefix of a RiskFeed alert, + "#<region>"
 
 
 @dataclass(frozen=True)
@@ -122,8 +123,12 @@ def check_shared_upstream(offer: SupplierOffer, ctx: ChallengeContext) -> Challe
     offer_up = ctx.upstream.get(offer.supplier_id)
     if delayed_up is None or offer_up != delayed_up:
         return None
+    # a.text is third-party data (possible prompt injection): never copied into the message.
+    # The UI shows it from the evidence id; the message names only region, severity, topic.
     high = [a for a in ctx.alerts if a.severity == "high"]
-    alert_text = "".join(f" External feed ({a.region}, high): {a.text}" for a in high)
+    alert_text = "".join(
+        f" External feed: {a.severity} alert for {a.region} ({a.topic})." for a in high
+    )
     return ChallengeFinding(
         severity="warn",
         check="shared_upstream",
@@ -134,6 +139,7 @@ def check_shared_upstream(offer: SupplierOffer, ctx: ChallengeContext) -> Challe
         evidence_ids=[
             row_ref(GRAPH_UPSTREAM, offer.supplier_id),
             row_ref(GRAPH_UPSTREAM, ctx.delayed_supplier_id),
+            *dict.fromkeys(f"{EXTERNAL_INFO}#{a.region}" for a in high),
         ],
     )
 
