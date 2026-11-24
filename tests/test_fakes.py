@@ -28,6 +28,7 @@ from app.contracts import (
     IncidentCase,
     PlanChange,
     Question,
+    Retry,
     StockTransfer,
     UserContext,
     certification_valid,
@@ -471,6 +472,71 @@ def test_no_change_after_an_executed_step(users: dict[str, UserContext]) -> None
         bridge.decide(fc, "CASE-6", change)
     assert error.value.hint is not None and "Retry" in error.value.hint
     assert bridge.procurement is not None and len(bridge.procurement.created_pos) == 1
+
+
+def _approved_by_pm_and_fc(
+    bridge: FakeBridge, users: dict[str, UserContext], case_id: str
+) -> Approval | Retry | Done:
+    pm, fc = users["u-pm-01"], users["u-fc-01"]
+    card = bridge.start(pm, case_id, "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    after_pm = bridge.decide(pm, case_id, approve(card, pm))
+    assert isinstance(after_pm, Approval)
+    outcome = bridge.decide(fc, case_id, approve(after_pm, fc))
+    assert isinstance(outcome, Approval | Retry | Done)
+    return outcome
+
+
+def test_tool_error_gives_retry_and_retry_runs_each_step_once(
+    users: dict[str, UserContext],
+) -> None:
+    pm, fc = users["u-pm-01"], users["u-fc-01"]
+    procurement = FakeProcurement()
+    procurement.errors = [None, None, ConnectionError("procurement service down")]
+    bridge = FakeBridge(procurement=procurement)
+    first = _approved_by_pm_and_fc(bridge, users, "CASE-R1")
+    assert isinstance(first, Retry)  # not Done(failed): the approval is kept
+    assert first.error is not None and "step 2" in first.error and "ConnectionError" in first.error
+    assert first.approved_by == ["u-pm-01", "u-fc-01"]
+    assert len(procurement.executed) == 2  # the two transfers ran, the expedite did not
+    assert bridge.get_pending(pm, "CASE-R1") == first
+    again = ApprovalDecision(
+        decision="approve", user_id=fc.user_id, role=fc.role, payload_hash=first.card.payload_hash
+    )
+    with pytest.raises(BridgeError, match="waits for execution"):  # approve again? no: retry()
+        bridge.decide(fc, "CASE-R1", again)
+    done = bridge.retry(fc, "CASE-R1")
+    assert isinstance(done, Done) and done.status == "executed"
+    assert [r.already_executed for r in done.results] == [True, True, False, False]
+    assert len(procurement.created_pos) == 1
+    with pytest.raises(BridgeError, match="not waiting for a retry"):
+        bridge.retry(fc, "CASE-R1")
+
+
+def test_two_retries_in_a_row_still_execute_each_step_once(
+    users: dict[str, UserContext],
+) -> None:
+    procurement = FakeProcurement()
+    down = ConnectionError("procurement service down")
+    procurement.errors = [None, None, down, None, None, down]  # fails, retry fails again
+    bridge = FakeBridge(procurement=procurement)
+    first = _approved_by_pm_and_fc(bridge, users, "CASE-R2")
+    assert isinstance(first, Retry)
+    second = bridge.retry(users["u-fc-01"], "CASE-R2")
+    assert isinstance(second, Retry)
+    third = bridge.retry(users["u-pm-01"], "CASE-R2")
+    assert isinstance(third, Done) and third.status == "executed"
+    assert len(procurement.executed) == 4  # 4 steps, each written once
+    assert len(set(procurement.calls)) == 4 and len(procurement.calls) == 10
+    assert len(procurement.created_pos) == 1
+
+
+def test_a_bug_in_execute_is_not_a_retry(users: dict[str, UserContext]) -> None:
+    procurement = FakeProcurement()
+    procurement.errors = [TypeError("bug in the adapter")]
+    bridge = FakeBridge(procurement=procurement)
+    with pytest.raises(TypeError, match="bug"):
+        _approved_by_pm_and_fc(bridge, users, "CASE-R3")
 
 
 def test_bridge_checks_access_before_anything_else(users: dict[str, UserContext]) -> None:

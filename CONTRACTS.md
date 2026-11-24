@@ -73,6 +73,9 @@
 - **Interface:** τύποι γέφυρας· ποιος βλέπει ποια cases (`CASE_WIDE_ROLES`: PM, coordinator, FC,
   FD βλέπουν όλα, οι άλλοι μόνο τα δικά τους)· «Request change» = `ApprovalDecision(decision="change",
   change=PlanChange(...))`.
+  **Νέο:** κουμπί Retry → `retry(user, case_id)` (ίδιο hash, ίδια idempotency keys, καμία νέα
+  έγκριση· τα βήματα που έτρεξαν ήδη γυρίζουν `already_executed=True`). Ένα tool error δίνει
+  `Retry`, όχι `Done(failed)`. Τα fakes εισάγονται από `app.fakes` (όχι `tests.fakes`).
 - **Workflow (S2):** η γέφυρα κρύβει το `Impact.penalty_exposure_eur` από χρήστες χωρίς
   `finance-confidential` (DOC-PRO-10). Το `shortage_window_order_ids` είναι προαιρετικό με default
   `[]` (νέο πεδίο με ασφαλές default): ένα παλιό checkpoint χωρίς το πεδίο φορτώνει κανονικά.

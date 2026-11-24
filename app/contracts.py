@@ -982,7 +982,8 @@ class Approval(BaseModel):
 
 
 class Retry(BaseModel):
-    """Approved, but not (fully) executed: the tool failed or the app died. Retry button."""
+    """Approved, but not (fully) executed: the tool failed or the app died. Retry button ->
+    WorkflowBridgeProtocol.retry() (same hash, same keys, no new approval)."""
 
     kind: Literal["retry"] = "retry"
     case_id: str
@@ -1039,6 +1040,14 @@ class WorkflowBridgeProtocol(Protocol):
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
         """Approve / reject / change. Returns the next Approval when another role must approve.
         'change' after an executed step = BridgeError (only Retry: no new hash, no new keys)."""
+        ...
+
+    def retry(self, user: UserContext, case_id: str) -> Outcome:
+        """The Retry button: run again the approved steps that did not execute.
+
+        Same payload_hash, same idempotency keys, no new approval: steps that already ran come
+        back with already_executed=True and are not repeated. Only when get_pending() returns
+        a Retry; anything else = BridgeError."""
         ...
 
     def get_pending(self, user: UserContext, case_id: str) -> Question | Approval | Retry | None:

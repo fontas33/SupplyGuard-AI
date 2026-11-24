@@ -88,6 +88,7 @@ from app.contracts import (
     match_suppliers,
     payload_hash,
 )
+from app.graph.errors import TOOL_ERRORS
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT_DATA = ROOT / "support-data"
@@ -306,6 +307,9 @@ class FakeProcurement:
     executed: dict[str, ActionResult] = field(default_factory=dict)
     created_pos: list[CreatePO] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)  # every execute call, repeated or not
+    # One entry per execute call, before anything is written: an Exception is raised ("the
+    # service is down"), None lets that call through. Tests only.
+    errors: list[Exception | None] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         def rows(name: str) -> list[dict[str, str]]:
@@ -387,6 +391,9 @@ class FakeProcurement:
         if not idempotency_key.strip():
             raise ValueError("execute without idempotency_key: use make_idempotency_key(...)")
         self.calls.append(idempotency_key)
+        error = self.errors.pop(0) if self.errors else None
+        if error is not None:
+            raise error
         first = self.executed.get(idempotency_key)
         if first is not None:
             return first.model_copy(
@@ -682,11 +689,14 @@ _PLAN_1_ROLES = [Role.PROCUREMENT_MANAGER, Role.FINANCE_CONTROLLER]
 @dataclass
 class _FakeCase:
     user: UserContext
-    status: str  # "question", "approval", "done"
+    status: str  # "question", "approval", "retry", "done"
     trace: list[TraceStep]
     question: Question | None = None
     approval: Approval | None = None
+    retry: Retry | None = None
     done: Done | None = None
+    approved_by: list[str] = field(default_factory=list)
+    results: list[ActionResult] = field(default_factory=list)  # last run, in step order
     committed_eur: Decimal = Decimal("0.00")  # approved/executed so far; no card after execution
 
 
@@ -698,6 +708,8 @@ class FakeBridge:
     start("...Atlas Components / S001...") or answer({"supplier_id": "S001"}) -> Approval (plan 1)
     decide(PM approve) -> Approval for the finance controller (same hash, approvals_so_far)
     decide(FC approve) -> Done(executed) through FakeProcurement (idempotency keys)
+                       -> Retry if a step fails (tool error): retry() runs it again with the
+                          SAME keys, the steps already done come back already_executed=True
     decide(change)     -> Approval with the changed action, NEW hash, approvals reset
     Wrong role / stale hash -> the same card with card.error (never an exception).
     A user who may not see the case (can_see_case) -> BridgeError, checked first.
@@ -760,11 +772,16 @@ class FakeBridge:
 
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
         state = self._visible(user, case_id)
-        executed = [r for r in (state.done.results if state.done else []) if r.success]
+        executed = [r for r in state.results if r.success]
         if decision.decision == "change" and executed:
             raise BridgeError(
                 f"case {case_id}: {len(executed)} step(s) already executed, the plan cannot change",
                 hint="a change = new hash = new idempotency keys = double execution; use Retry",
+            )
+        if state.status == "retry":
+            raise BridgeError(
+                f"case {case_id} is approved and waits for execution, not for a decision",
+                hint="call retry(): same plan, same keys, no new approval",
             )
         if state.status != "approval" or state.approval is None:
             raise BridgeError(f"case {case_id} has no approval card waiting")
@@ -807,23 +824,21 @@ class FakeBridge:
                 }
             )
             return state.approval
-        assert self.procurement is not None
-        results = [
-            self.procurement.execute(
-                action,
-                approval_id=card.payload_hash,
-                idempotency_key=make_idempotency_key(case_id, card.payload_hash, step),
-                approved_by=approvals,
-            )
-            for step, action in enumerate(card.actions)
-        ]
-        ok = all(r.success for r in results)
-        return self._finish(
-            case_id,
-            "executed" if ok else "failed",
-            "All actions executed." if ok else "Some actions failed.",
-            results,
+        state.approved_by = approvals
+        state.approval = state.approval.model_copy(
+            update={"card": card.model_copy(update={"approvals_so_far": approvals, "error": None})}
         )
+        return self._execute(case_id)
+
+    def retry(self, user: UserContext, case_id: str) -> Outcome:
+        state = self._visible(user, case_id)
+        if state.status != "retry":
+            raise BridgeError(
+                f"case {case_id} is not waiting for a retry (status {state.status!r})",
+                hint="retry() only after a Retry; get_pending() says what the case waits for",
+            )
+        state.trace.append(TraceStep(node="execute", summary="Retry", actor=user.user_id))
+        return self._execute(case_id)
 
     def get_pending(self, user: UserContext, case_id: str) -> Question | Approval | Retry | None:
         state = self._visible(user, case_id)
@@ -831,6 +846,8 @@ class FakeBridge:
             return state.question
         if state.status == "approval":
             return state.approval
+        if state.status == "retry":
+            return state.retry
         return None
 
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
@@ -843,6 +860,8 @@ class FakeBridge:
             waiting = "clarification"
         elif state.status == "approval":
             waiting = "approval"
+        elif state.status == "retry":
+            waiting = "execution"
         status = "waiting" if waiting else (state.done.status if state.done else "waiting")
         return Explanation(
             case_id=case_id,
@@ -892,6 +911,40 @@ class FakeBridge:
         state.trace.append(TraceStep(node="approval", summary=f"card {digest[:12]}"))
         self.store.set_status(case_id, "waiting", waiting_for="approval")
         return state.approval
+
+    def _execute(self, case_id: str) -> Retry | Done:
+        """Run every approved step with its idempotency key. A tool error stops at that step
+        and gives a Retry: nothing is lost, nothing runs twice (same keys on retry)."""
+        state = self._case(case_id)
+        assert state.approval is not None and self.procurement is not None
+        card = state.approval.card
+        results: list[ActionResult] = []
+        error: str | None = None
+        for step, action in enumerate(card.actions):
+            try:
+                result = self.procurement.execute(
+                    action,
+                    approval_id=card.payload_hash,
+                    idempotency_key=make_idempotency_key(case_id, card.payload_hash, step),
+                    approved_by=state.approved_by,
+                )
+            except TOOL_ERRORS as exc:  # temporary: Retry. A bug (TypeError...) goes up.
+                error = f"step {step} ({action.op}): {type(exc).__name__}: {exc}"
+                break
+            results.append(result)
+            if not result.success:
+                error = f"step {step} ({action.op}): {result.message}"
+                break
+        state.results = results
+        if error is None:
+            return self._finish(case_id, "executed", "All actions executed.", results)
+        state.status = "retry"
+        state.retry = Retry(
+            case_id=case_id, card=card, approved_by=list(state.approved_by), error=error
+        )
+        state.trace.append(TraceStep(node="execute", summary=f"Not executed: {error}"))
+        self.store.set_status(case_id, "waiting", waiting_for="execution")
+        return state.retry
 
     def _finish(
         self,
