@@ -79,3 +79,10 @@
 - **Workflow (S2):** η γέφυρα κρύβει το `Impact.penalty_exposure_eur` από χρήστες χωρίς
   `finance-confidential` (DOC-PRO-10). Το `shortage_window_order_ids` είναι προαιρετικό με default
   `[]` (νέο πεδίο με ασφαλές default): ένα παλιό checkpoint χωρίς το πεδίο φορτώνει κανονικά.
+  **Αλλαγή (S2 Βήμα 6, απόφαση Workflow):** `Impact.penalty_exposure_eur: Money | None`
+  (υποχρεωτικό, χωρίς default). Γιατί: η γέφυρα πρέπει να το κρύψει από PM, analyst,
+  coordinator και viewer (δεν έχουν `finance-confidential`). Με σκέτο `Money` η μόνη επιλογή θα
+  ήταν το 0, και το 0 λέει ψέματα («δεν υπάρχει ποινή») αντί για «δεν σου επιτρέπεται να το δεις».
+  Ο Calc το γεμίζει πάντα όπως πριν (χωρίς default: αν ξεχαστεί, σκάει νωρίς)· η γέφυρα βάζει
+  `None` (`app/graph/scope.py`, το ίδιο και το FakeBridge). **Interface:** όταν είναι `None`,
+  δείξε «κρυφό λόγω δικαιωμάτων», ποτέ 0.

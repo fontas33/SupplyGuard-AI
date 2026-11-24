@@ -1,0 +1,214 @@
+"""WorkflowBridge = the same answers as FakeBridge (what the Interface built on since S1).
+
+The scenario tests run on BOTH bridges (parametrize); the rest checks what only the real
+graph has: restart inside execute, the explanation text, the scope filter in explain.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from decimal import Decimal
+
+import pytest
+from markers import needs_support_data
+from pydantic import ValidationError
+
+from app.contracts import (
+    Approval,
+    ApprovalDecision,
+    BridgeError,
+    Done,
+    Impact,
+    Question,
+    Retry,
+    UserContext,
+    WorkflowBridgeProtocol,
+)
+from app.fakes import FakeBridge, FakeCaseStore, FakeProcurement, load_users
+from app.graph.bridge import WorkflowBridge
+from app.graph.scope import PENALTY_HIDDEN
+from graph.helpers import ATLAS_12, Rig, extract
+
+pytestmark = needs_support_data
+
+USERS = load_users()
+PM, FC, AN, RO = USERS["u-pm-01"], USERS["u-fc-01"], USERS["u-an-01"], USERS["u-ro-01"]
+TEXT = "Atlas says MC-17 is 12 days late"
+PENALTY = Decimal("424256.43")
+
+
+@dataclass
+class Setup:
+    bridge: WorkflowBridgeProtocol
+    procurement: FakeProcurement
+    store: FakeCaseStore
+    rig: Rig | None = None  # only for the real graph
+
+
+def fake_bridge(errors: list[Exception | None]) -> Setup:
+    procurement = FakeProcurement(errors=errors)
+    bridge = FakeBridge(procurement=procurement)
+    return Setup(bridge, procurement, bridge.store)
+
+
+def real_bridge(errors: list[Exception | None]) -> Setup:
+    rig = Rig()
+    rig.procurement.errors = errors
+    rig.build(extract(**ATLAS_12))
+    return Setup(WorkflowBridge(rig.app, rig.store), rig.procurement, rig.store, rig)
+
+
+BRIDGES = pytest.mark.parametrize("make", [fake_bridge, real_bridge], ids=["fake", "graph"])
+Make = Callable[[list[Exception | None]], Setup]
+
+
+def decision(card: Approval, user: UserContext, kind: str = "approve") -> ApprovalDecision:
+    return ApprovalDecision.model_validate(
+        {
+            "decision": kind,
+            "user_id": user.user_id,
+            "role": user.role.value,
+            "payload_hash": card.card.payload_hash,
+        }
+    )
+
+
+def to_card(s: Setup, case_id: str) -> Approval:
+    question = s.bridge.start(PM, case_id, TEXT)
+    assert isinstance(question, Question)
+    assert "S001" in {c.supplier_id for c in question.clarification.supplier_candidates}
+    card = s.bridge.answer(PM, case_id, {"supplier_id": "S001"})
+    assert isinstance(card, Approval)
+    return card
+
+
+@BRIDGES
+def test_atlas_question_pm_card_fc_card_executed(make: Make) -> None:
+    s = make([])
+    card = to_card(s, "B-1")
+    assert card.card.total_cost_eur == Decimal("30378.00")
+    assert [r.value for r in card.card.required_roles] == [
+        "procurement_manager",
+        "finance_controller",
+    ]
+    assert card.impact.penalty_exposure_eur is None  # PM: no finance-confidential
+    wrong = s.bridge.decide(FC, "B-1", decision(card, FC))  # FC before PM
+    assert isinstance(wrong, Approval) and wrong.card.error is not None
+    assert "procurement_manager" in wrong.card.error
+    after_pm = s.bridge.decide(PM, "B-1", decision(card, PM))
+    assert isinstance(after_pm, Approval) and after_pm.card.approvals_so_far == ["u-pm-01"]
+    assert after_pm.card.payload_hash == card.card.payload_hash  # same hash for both roles
+    seen_by_fc = s.bridge.get_pending(FC, "B-1")
+    assert isinstance(seen_by_fc, Approval)
+    assert seen_by_fc.impact.penalty_exposure_eur == PENALTY  # FC has the scope
+    done = s.bridge.decide(FC, "B-1", decision(after_pm, FC))
+    assert isinstance(done, Done) and done.status == "executed"
+    assert all(r.success for r in done.results) and len(done.results) == len(card.card.actions)
+    assert s.bridge.get_pending(PM, "B-1") is None
+    assert s.bridge.explain(PM, "B-1").status == "executed"
+    with pytest.raises(BridgeError):
+        s.bridge.retry(PM, "B-1")
+    with pytest.raises(BridgeError):
+        s.bridge.decide(PM, "B-1", decision(card, PM))
+
+
+@BRIDGES
+def test_access_rules_come_first(make: Make) -> None:
+    s = make([])
+    with pytest.raises(BridgeError, match="viewer"):
+        s.bridge.start(RO, "B-RO", TEXT)
+    to_card(s, "B-2")
+    with pytest.raises(BridgeError, match="exists"):
+        s.bridge.start(PM, "B-2", TEXT)
+    for call in (
+        lambda: s.bridge.get_pending(AN, "B-2"),
+        lambda: s.bridge.explain(AN, "B-2"),
+        lambda: s.bridge.retry(AN, "B-2"),
+    ):
+        with pytest.raises(BridgeError, match="not visible"):
+            call()
+    assert [c.case_id for c in s.bridge.list_cases(PM)] == ["B-2"]
+    assert s.bridge.list_cases(AN) == []
+
+
+@BRIDGES
+def test_tool_error_is_a_retry_and_change_is_refused(make: Make) -> None:
+    s = make([None, OSError("ERP timeout")])
+    card = to_card(s, "B-3")
+    after_pm = s.bridge.decide(PM, "B-3", decision(card, PM))
+    assert isinstance(after_pm, Approval)
+    retry = s.bridge.decide(FC, "B-3", decision(after_pm, FC))
+    assert isinstance(retry, Retry) and retry.error is not None and "ERP timeout" in retry.error
+    assert retry.approved_by == ["u-pm-01", "u-fc-01"]
+    assert retry.card.payload_hash == card.card.payload_hash
+    with pytest.raises(BridgeError, match="retry"):
+        s.bridge.decide(PM, "B-3", decision(card, PM, "reject"))
+    done = s.bridge.retry(PM, "B-3")
+    assert isinstance(done, Done) and done.status == "executed"
+    assert len(s.procurement.executed) == len(card.card.actions)  # nothing ran twice
+
+
+def test_both_bridges_build_the_same_card() -> None:
+    fake, real = fake_bridge([]), real_bridge([])
+    a, b = to_card(fake, "B-SAME"), to_card(real, "B-SAME")
+    assert a.card.payload_hash == b.card.payload_hash
+    assert a.card.actions == b.card.actions
+    assert a.option.option_id == b.option.option_id
+
+
+def test_empty_answer_is_refused_before_the_graph() -> None:
+    s = real_bridge([])
+    s.bridge.start(PM, "B-EMPTY", TEXT)
+    with pytest.raises(BridgeError, match="empty"):
+        s.bridge.answer(PM, "B-EMPTY", {})
+
+
+def test_app_died_inside_execute_is_a_retry_without_error() -> None:
+    s = real_bridge([RuntimeError("process killed")])  # not a tool error: the run stops
+    card = to_card(s, "B-DIED")
+    after_pm = s.bridge.decide(PM, "B-DIED", decision(card, PM))
+    assert isinstance(after_pm, Approval)
+    with pytest.raises(RuntimeError):
+        s.bridge.decide(FC, "B-DIED", decision(after_pm, FC))
+    assert s.rig is not None
+    pending = s.bridge.get_pending(PM, "B-DIED")
+    assert isinstance(pending, Retry) and pending.error is None
+    done = s.bridge.retry(PM, "B-DIED")
+    assert isinstance(done, Done) and done.status == "executed"
+
+
+def test_explain_shows_counts_never_secrets() -> None:
+    s = real_bridge([])
+    to_card(s, "B-EXP")
+    assert s.rig is not None
+    values = s.rig.app.get_state({"configurable": {"thread_id": "B-EXP"}}).values
+    findings = values["security_findings"]
+    assert findings  # the Helios document
+    for user, hidden in ((PM, True), (FC, False)):
+        text = s.bridge.explain(user, "B-EXP").text
+        assert f"Security: {len(findings)} finding(s)" in text
+        assert all(f.excerpt not in text for f in findings)  # never quoted
+        assert (PENALTY_HIDDEN in text) is hidden
+        assert "424,256" not in text and "424256" not in text
+        assert "Now waiting for: approval." in text
+
+
+def test_out_of_scope_is_done_refused() -> None:
+    rig = Rig()
+    rig.build(extract(kind="out_of_scope"))
+    done = WorkflowBridge(rig.app, rig.store).start(PM, "B-OUT", "write me a poem")
+    assert isinstance(done, Done) and done.status == "refused"
+
+
+def test_penalty_is_required_but_may_be_hidden() -> None:
+    """Contract change S2 step 6: Money | None with NO default (a calc that forgets it fails)."""
+    s = real_bridge([])
+    card = to_card(s, "B-PEN")
+    data = card.impact.model_dump()
+    data.pop("penalty_exposure_eur")
+    with pytest.raises(ValidationError, match="penalty_exposure_eur"):
+        Impact.model_validate(data)
+    assert (
+        Impact.model_validate({**data, "penalty_exposure_eur": None}).penalty_exposure_eur is None
+    )

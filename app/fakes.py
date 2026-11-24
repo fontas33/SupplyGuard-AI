@@ -92,6 +92,7 @@ from app.graph.case_data import collect_case_data
 from app.graph.change import PlanChangeError, apply_change
 from app.graph.errors import TOOL_ERRORS
 from app.graph.policies import load_policies
+from app.graph.scope import visible_impact
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT_DATA = ROOT / "support-data"
@@ -651,6 +652,12 @@ class _FakeCase:
     committed_eur: Decimal = Decimal("0.00")  # approved/executed so far; no card after execution
 
 
+def _shown(user: UserContext, outcome: Approval) -> Approval:
+    """The scope filter of the real bridge (app/graph/scope.py): penalty None without
+    finance-confidential. Same function, so both bridges show the same thing."""
+    return outcome.model_copy(update={"impact": visible_impact(user, outcome.impact)})
+
+
 @dataclass
 class FakeBridge:
     """WorkflowBridgeProtocol without LangGraph, for the Interface (Anthi) from day one.
@@ -700,7 +707,7 @@ class FakeBridge:
             state.status, state.question = "question", question
             self.store.set_status(case_id, "waiting", waiting_for="clarification")
             return question
-        return self._card(case_id)
+        return _shown(user, self._card(case_id))
 
     def answer(self, user: UserContext, case_id: str, answers: Mapping[str, str | None]) -> Outcome:
         state = self._visible(user, case_id)
@@ -710,7 +717,7 @@ class FakeBridge:
         if answers.get("supplier_id") not in allowed:
             raise BridgeError("pick one of the suggested suppliers", hint=f"one of {allowed}")
         state.trace.append(TraceStep(node="clarify", summary=f"supplier {answers['supplier_id']}"))
-        return self._card(case_id)
+        return _shown(user, self._card(case_id))
 
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
         state = self._visible(user, case_id)
@@ -740,7 +747,7 @@ class FakeBridge:
             state.approval = state.approval.model_copy(
                 update={"card": card.model_copy(update={"error": error})}
             )
-            return state.approval
+            return _shown(user, state.approval)
         self.store.record_approval(case_id, decision)
         state.trace.append(TraceStep(node="approve", summary=decision.decision, actor=user.user_id))
         if decision.decision == "reject":
@@ -753,8 +760,8 @@ class FakeBridge:
                 state.approval = state.approval.model_copy(
                     update={"card": card.model_copy(update={"error": str(exc)})}
                 )
-                return state.approval
-            return self._card(case_id, actions=actions)
+                return _shown(user, state.approval)
+            return _shown(user, self._card(case_id, actions=actions))
         approvals = [*card.approvals_so_far, user.user_id]
         if len(approvals) < len(card.required_roles):
             state.approval = state.approval.model_copy(
@@ -762,7 +769,7 @@ class FakeBridge:
                     "card": card.model_copy(update={"approvals_so_far": approvals, "error": None})
                 }
             )
-            return state.approval
+            return _shown(user, state.approval)
         state.approved_by = approvals
         state.approval = state.approval.model_copy(
             update={"card": card.model_copy(update={"approvals_so_far": approvals, "error": None})}
@@ -783,8 +790,8 @@ class FakeBridge:
         state = self._visible(user, case_id)
         if state.status == "question":
             return state.question
-        if state.status == "approval":
-            return state.approval
+        if state.status == "approval" and state.approval is not None:
+            return _shown(user, state.approval)
         if state.status == "retry":
             return state.retry
         return None

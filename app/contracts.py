@@ -501,9 +501,11 @@ class Impact(BaseModel):
     at_risk_order_ids: list[str]
     revenue_at_risk_eur: Money  # exposure, NOT expected loss
     # Counted once, only for orders that miss their date (DOC-PRO-12), separate from revenue and
-    # recovery cost. finance-confidential (DOC-PRO-10): the bridge hides it from users without
-    # that scope.
-    penalty_exposure_eur: Money
+    # recovery cost. finance-confidential (DOC-PRO-10). The calc ALWAYS fills it (required, no
+    # default: a missing value fails early). None = hidden: the bridge sets None for a user
+    # without the finance-confidential scope; the UI then shows "hidden (no permission)",
+    # never 0 (0 would say "no penalty"). Decision S2 step 6 (Workflow), see CONTRACTS.md.
+    penalty_exposure_eur: Money | None
     # At-risk orders due between the first stockout and the delayed arrival: the ones that
     # actually miss their date. Optional with a safe default: breaks no other role.
     shortage_window_order_ids: list[str] = Field(default_factory=list)
