@@ -21,7 +21,7 @@ dependencies = [
     "chromadb>=1.0",
     "neo4j>=5.20",
     # MCP: simulated procurement system + external information service
-    "mcp>=1.10",
+    "mcp>=1.10,<2",
     "langchain-mcp-adapters>=0.1",
     # Interface
     "chainlit>=2.0",

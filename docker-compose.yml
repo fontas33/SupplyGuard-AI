@@ -100,6 +100,7 @@ services:
     command: ["python", "-m", "app.mcp_servers.external_info"]
     environment:
       EXTERNAL_INFO_URL: http://external-info:8099
+      MCP_HOST: "0.0.0.0"                        # inside Docker: reachable by the other containers
     ports:
       - "${MCP_EXTERNAL_INFO_PORT:-8100}:8100"
     depends_on:
