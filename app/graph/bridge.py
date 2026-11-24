@@ -53,7 +53,13 @@ from app.contracts import (
 )
 from app.graph.errors import TOOL_ERRORS
 from app.graph.routes import approval_complete
-from app.graph.scope import PENALTY_HIDDEN, can_see_penalty, visible_impact, visible_report
+from app.graph.scope import (
+    PENALTY_HIDDEN,
+    can_see_penalty,
+    case_not_available,
+    visible_impact,
+    visible_report,
+)
 from app.graph.state import WorkflowState
 
 logger = logging.getLogger(__name__)
@@ -141,10 +147,8 @@ class WorkflowBridge:
             )
         if not text.strip():
             raise BridgeError("The message is empty.", hint="do not call start() for blank input")
-        if self._values(case_id):
-            raise BridgeError(
-                f"case {case_id} exists.", hint="create a new case_id per incident (str(uuid4()))"
-            )
+        if self._values(case_id):  # same text as a hidden case: no hint that the id exists
+            raise case_not_available(user, case_id, "start() on a case_id in use")
         logger.info("bridge.start: case %s by %s", case_id, user.user_id)
         new: WorkflowState = {"messages": [HumanMessage(text)], "user": user}
         self._invoke(case_id, new)
@@ -296,18 +300,15 @@ class WorkflowBridge:
         return values
 
     def _visible(self, user: UserContext, case_id: str) -> StateSnapshot:
-        """Access check FIRST, in code: an unknown case and a hidden case give the same kind
-        of error before anything is read out or changed."""
+        """Access check FIRST, in code, before anything is read out or changed. An unknown
+        case and a hidden case give the SAME error text (case_not_available)."""
         _require_id(case_id)
         snapshot = self.graph.get_state(_config(case_id))
         owner: UserContext | None = snapshot.values.get("user")
         if owner is None:
-            raise BridgeError(f"unknown case {case_id}.", hint="call start() first")
+            raise case_not_available(user, case_id, "unknown case")
         if not can_see_case(user, owner.user_id):
-            raise BridgeError(
-                f"case {case_id} is not visible to {user.user_id} ({user.role.value}).",
-                hint="only its creator or a case-wide role (PM, coordinator, FC, FD) may open it",
-            )
+            raise case_not_available(user, case_id, f"not visible to role {user.role.value}")
         return snapshot
 
     def _pending(self, user: UserContext, case_id: str, snapshot: StateSnapshot) -> Waiting | None:

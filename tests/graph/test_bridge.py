@@ -121,17 +121,55 @@ def test_access_rules_come_first(make: Make) -> None:
     with pytest.raises(BridgeError, match="viewer"):
         s.bridge.start(RO, "B-RO", TEXT)
     to_card(s, "B-2")
-    with pytest.raises(BridgeError, match="exists"):
+    with pytest.raises(BridgeError, match="not available"):
         s.bridge.start(PM, "B-2", TEXT)
     for call in (
         lambda: s.bridge.get_pending(AN, "B-2"),
         lambda: s.bridge.explain(AN, "B-2"),
         lambda: s.bridge.retry(AN, "B-2"),
     ):
-        with pytest.raises(BridgeError, match="not visible"):
+        with pytest.raises(BridgeError, match="not available"):
             call()
     assert [c.case_id for c in s.bridge.list_cases(PM)] == ["B-2"]
     assert s.bridge.list_cases(AN) == []
+
+
+def error_text(call: Callable[[], object]) -> str:
+    with pytest.raises(BridgeError) as raised:
+        call()
+    return str(raised.value)
+
+
+METHODS = ["answer", "decide", "retry", "get_pending", "explain"]
+
+
+@BRIDGES
+@pytest.mark.parametrize("method", METHODS)
+def test_unknown_and_hidden_case_give_the_same_text(make: Make, method: str) -> None:
+    """A user without access cannot tell which case ids exist (Anthi's review, PR #15)."""
+    s = make([])
+    card = to_card(s, "B-HIDDEN")  # created by the PM: the analyst may not see it
+    calls: dict[str, Callable[[str], object]] = {
+        "answer": lambda cid: s.bridge.answer(AN, cid, {"supplier_id": "S001"}),
+        "decide": lambda cid: s.bridge.decide(AN, cid, decision(card, AN)),
+        "retry": lambda cid: s.bridge.retry(AN, cid),
+        "get_pending": lambda cid: s.bridge.get_pending(AN, cid),
+        "explain": lambda cid: s.bridge.explain(AN, cid),
+    }
+    call = calls[method]
+    hidden = error_text(lambda: call("B-HIDDEN"))
+    unknown = error_text(lambda: call("B-NOWHERE"))
+    assert hidden.replace("B-HIDDEN", "<id>") == unknown.replace("B-NOWHERE", "<id>")
+    assert "role" not in hidden and "exist" not in hidden and "visible" not in hidden
+
+
+@BRIDGES
+def test_start_on_a_used_id_says_the_same_as_a_hidden_case(make: Make) -> None:
+    s = make([])
+    to_card(s, "B-USED")
+    used = error_text(lambda: s.bridge.start(AN, "B-USED", TEXT))
+    hidden = error_text(lambda: s.bridge.get_pending(AN, "B-USED"))
+    assert used == hidden == error_text(lambda: s.bridge.explain(AN, "B-USED"))
 
 
 @BRIDGES

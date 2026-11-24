@@ -412,7 +412,7 @@ def test_bridge_mc17_happy_path(users: dict[str, UserContext]) -> None:
     coordinator = users["u-ic-01"]  # sees every case, but is not the approver PM
     refused = bridge.decide(coordinator, "CASE-1", approve(card, coordinator))
     assert isinstance(refused, Approval) and refused.card.error is not None
-    with pytest.raises(BridgeError, match="not visible"):  # the analyst cannot even see it
+    with pytest.raises(BridgeError, match="not available"):  # the analyst cannot even see it
         bridge.decide(analyst, "CASE-1", approve(card, analyst))
 
     after_pm = bridge.decide(pm, "CASE-1", approve(card, pm))
@@ -564,12 +564,12 @@ def test_bridge_checks_access_before_anything_else(users: dict[str, UserContext]
     pm, analyst, viewer, fc = (users[u] for u in ("u-pm-01", "u-an-01", "u-ro-01", "u-fc-01"))
     card = bridge.start(pm, "CASE-5", "Atlas Components delay on MC-17")
     assert isinstance(card, Approval)
-    with pytest.raises(BridgeError, match="not visible") as error:
+    with pytest.raises(BridgeError, match="not available") as error:
         bridge.explain(analyst, "CASE-5")
     assert error.value.hint is not None
-    with pytest.raises(BridgeError, match="not visible"):
+    with pytest.raises(BridgeError, match="not available"):
         bridge.get_pending(viewer, "CASE-5")
-    with pytest.raises(BridgeError, match="not visible"):
+    with pytest.raises(BridgeError, match="not available"):
         bridge.answer(viewer, "CASE-5", {"supplier_id": "S001"})
     pending = bridge.get_pending(fc, "CASE-5")  # FC is a case-wide role
     assert isinstance(pending, Approval)

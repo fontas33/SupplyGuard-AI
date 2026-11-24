@@ -8,9 +8,27 @@ leaves the bridge changes, the checkpoint keeps the real value.
 
 from __future__ import annotations
 
-from app.contracts import Impact, IncidentReport, UserContext, can_see_document
+import logging
+
+from app.contracts import BridgeError, Impact, IncidentReport, UserContext, can_see_document
+
+logger = logging.getLogger(__name__)
 
 PENALTY_HIDDEN = "Penalty exposure: hidden (needs the finance-confidential scope)."
+NOT_AVAILABLE_HINT = (
+    "check the case_id or pick a case from list_cases(); a new incident needs a new case_id "
+    "(str(uuid4()))"
+)
+
+
+def case_not_available(user: UserContext, case_id: str, why: str) -> BridgeError:
+    """ONE error for "no such case", "you may not see it" and "start() on a used id".
+
+    Different texts would let a user without access tell which ids exist. The real reason
+    (why) goes only to the server log, never to the caller.
+    """
+    logger.warning("case %s not available to %s: %s", case_id, user.user_id, why)
+    return BridgeError(f"case {case_id} is not available.", hint=NOT_AVAILABLE_HINT)
 
 
 def can_see_penalty(user: UserContext) -> bool:

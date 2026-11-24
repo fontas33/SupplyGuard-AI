@@ -92,7 +92,7 @@ from app.graph.case_data import collect_case_data
 from app.graph.change import PlanChangeError, apply_change
 from app.graph.errors import TOOL_ERRORS
 from app.graph.policies import load_policies
-from app.graph.scope import visible_impact
+from app.graph.scope import case_not_available, visible_impact
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORT_DATA = ROOT / "support-data"
@@ -685,10 +685,10 @@ class FakeBridge:
         self.inventory = FakeInventory(self.data_dir)
 
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
-        if case_id in self.cases:
-            raise BridgeError(f"case {case_id} exists", hint="create a new case_id per incident")
         if user.role is Role.VIEWER:
             raise BridgeError("a viewer cannot open cases", hint="log in with an operational role")
+        if case_id in self.cases:  # same text as a hidden case: no hint that the id exists
+            raise case_not_available(user, case_id, "start() on a case_id in use")
         case = mc17_case(case_id, user.user_id, self.data_dir)
         self.store.create_case(case, title=text.strip()[:80] or "MC-17 incident")
         state = _FakeCase(user=user, status="", trace=[TraceStep(node="intake", summary=text)])
@@ -819,19 +819,17 @@ class FakeBridge:
 
     # helpers
     def _case(self, case_id: str) -> _FakeCase:
-        state = self.cases.get(case_id)
-        if state is None:
-            raise BridgeError(f"unknown case {case_id}", hint="call start() first")
-        return state
+        """Internal: only after _visible (the case exists and the user may see it)."""
+        return self.cases[case_id]
 
     def _visible(self, user: UserContext, case_id: str) -> _FakeCase:
-        """Access check FIRST, in code, before anything is read or changed (can_see_case)."""
-        state = self._case(case_id)
+        """Access check FIRST, in code, before anything is read or changed (can_see_case).
+        Unknown and hidden give the SAME text, like WorkflowBridge (case_not_available)."""
+        state = self.cases.get(case_id)
+        if state is None:
+            raise case_not_available(user, case_id, "unknown case")
         if not can_see_case(user, state.user.user_id):
-            raise BridgeError(
-                f"case {case_id} is not visible to {user.user_id} ({user.role.value})",
-                hint="only its creator or a case-wide role (PM, coordinator, FC, FD) may open it",
-            )
+            raise case_not_available(user, case_id, f"not visible to role {user.role.value}")
         return state
 
     def _card(self, case_id: str, actions: list[ProcurementAction] | None = None) -> Approval:
