@@ -43,6 +43,7 @@ from app.contracts import (
     ApprovalDecision,
     ApprovalRequest,
     AuditEvent,
+    BomLine,
     BridgeError,
     CaseStatus,
     CaseSummary,
@@ -183,6 +184,20 @@ class FakeGraph:
 
     def upstream_of(self, supplier_ids: list[str]) -> dict[str, str | None]:
         return {s: self.sources_from.get(s) for s in supplier_ids}
+
+    def bom_lines(self, component_id: str) -> list[BomLine]:
+        return sorted(
+            (
+                BomLine(
+                    product_id=r[":END_ID(Product)"],
+                    component_id=r[":START_ID(Component)"],
+                    qty_per_unit=int(r["qtyPerUnit:int"]),
+                )
+                for r in self.used_in
+                if r[":START_ID(Component)"] == component_id  # exact: MC-17 is not MC-170
+            ),
+            key=lambda line: line.product_id,
+        )
 
 
 # --- DocumentRetriever ------------------------------------------------------------------------

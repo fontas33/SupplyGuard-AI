@@ -127,6 +127,31 @@ def test_resolve_atlas_gives_two_candidates() -> None:
     assert [c.supplier_id for c in inventory.resolve_supplier("Atlas Components")] == ["S001"]
 
 
+def test_bom_lines_mc17_carry_the_qty_per_unit() -> None:
+    lines = FakeGraph().bom_lines("MC-17")
+    assert [(b.product_id, b.qty_per_unit) for b in lines] == [
+        ("P012", 1),
+        ("P023", 1),
+        ("P031", 1),
+        ("P047", 1),
+        ("P058", 3),  # 3 x MC-17 per unit: without it demand is 350/day, not 450
+        ("P066", 3),
+    ]
+    assert {b.component_id for b in lines} == {"MC-17"}  # exact, not MC-170..179
+
+
+def test_bom_lines_match_the_erp_bom_csv() -> None:
+    from_csv = sorted(
+        (r["product_id"], r["component_id"], int(r["qty_per_unit"]))
+        for r in read_csv(SUPPORT_DATA, "structured/bill_of_materials.csv")
+        if r["component_id"] == "MC-17"
+    )
+    from_graph = [
+        (b.product_id, b.component_id, b.qty_per_unit) for b in FakeGraph().bom_lines("MC-17")
+    ]
+    assert from_graph == from_csv
+
+
 def test_products_using_mc17(golden: dict[str, Any]) -> None:
     graph = FakeGraph()
     assert graph.products_using("MC-17") == golden["affected_products"]

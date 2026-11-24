@@ -261,6 +261,15 @@ class CustomerOrderRow(CsvRow):
     late_penalty_pct_per_week_capped5: Percent
 
 
+class BomLine(CsvRow):
+    """structured/bill_of_materials.csv (= graph USED_IN with qtyPerUnit). Component units per
+    product unit: P058 and P066 use 3 x MC-17, so demand = planned units x qty_per_unit."""
+
+    product_id: str
+    component_id: str
+    qty_per_unit: int = Field(gt=0)
+
+
 class ProductionScheduleRow(CsvRow):
     """structured/production_schedule.csv."""
 
@@ -440,7 +449,13 @@ class Impact(BaseModel):
     affected_products: list[str]
     at_risk_order_ids: list[str]
     revenue_at_risk_eur: Money  # exposure, NOT expected loss
-    penalty_exposure_eur: Money  # counted once, separate from revenue and from recovery cost
+    # Counted once, only for orders that miss their date (DOC-PRO-12), separate from revenue and
+    # recovery cost. finance-confidential (DOC-PRO-10): the bridge hides it from users without
+    # that scope.
+    penalty_exposure_eur: Money
+    # At-risk orders due between the first stockout and the delayed arrival: the ones that
+    # actually miss their date. Optional with a safe default (rule 41).
+    shortage_window_order_ids: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -751,6 +766,11 @@ class GraphTools(Protocol):
 
     def upstream_of(self, supplier_ids: list[str]) -> dict[str, str | None]:
         """supplier_id -> upstream manufacturer id (None when the graph has no link)."""
+        ...
+
+    def bom_lines(self, component_id: str) -> list[BomLine]:
+        """BOM lines that use the component (USED_IN with qtyPerUnit), sorted by product_id.
+        Exact component id: MC-17 is not MC-170. The calc needs qty_per_unit for demand."""
         ...
 
 

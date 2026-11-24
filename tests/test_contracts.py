@@ -17,6 +17,7 @@ from app.contracts import (
     Approval,
     ApprovalDecision,
     ApprovalRequest,
+    BomLine,
     CreatePO,
     ExpeditePO,
     Impact,
@@ -327,3 +328,28 @@ def test_approval_outcome_round_trip() -> None:
     )
     restored = OUTCOME.validate_json(json.dumps(approval.model_dump(mode="json")))
     assert restored == approval
+
+
+def test_bom_line_qty_per_unit_must_be_positive() -> None:
+    assert BomLine(product_id="P058", component_id="MC-17", qty_per_unit=3).qty_per_unit == 3
+    with pytest.raises(ValidationError):
+        BomLine(product_id="P058", component_id="MC-17", qty_per_unit=0)
+
+
+def test_impact_without_the_new_window_field_still_loads() -> None:
+    # Rule 41: an Impact stored before shortage_window_order_ids existed (old checkpoint).
+    old = {
+        "on_hand": 5200,
+        "reserved": 1400,
+        "quarantined": 600,
+        "usable": 3200,
+        "daily_demand": 450,
+        "days_of_cover": {"W-STU": 8.7},
+        "first_stockout_day": 7,
+        "uncovered_units": 5350,
+        "affected_products": ["P012"],
+        "at_risk_order_ids": [],
+        "revenue_at_risk_eur": "0",
+        "penalty_exposure_eur": "0",
+    }
+    assert Impact.model_validate(old).shortage_window_order_ids == []
