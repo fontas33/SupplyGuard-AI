@@ -7,7 +7,11 @@ adapter, a tool like the MCP Inspector) finds the tool with its description and 
 (tools/list) and calls it (tools/call) without knowing the URL or the HTTP details.
 
     docker compose up -d mcp-external-info                # http://localhost:8100/mcp
-    uv run python -m app.mcp_servers.external_info        # same, from the laptop
+    uv run python -m app.mcp_servers.external_info        # same, from the laptop (127.0.0.1 only)
+
+Every alert is validated against the shared contract (app.contracts.RiskAlert) before it leaves
+this server: the feed is a third party and its text reaches an LLM. A changed feed (a new
+severity, a missing field) fails here, loudly, and unknown fields are dropped.
 
     GET /health -> {"status": "ok"}  (for the Docker healthcheck; not part of MCP)
 """
@@ -23,19 +27,22 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from app import config
+from app.contracts import RiskAlert
 
+# 127.0.0.1 by default: started from the laptop, the server (no auth) is reachable only from
+# that laptop. docker-compose.yml sets MCP_HOST=0.0.0.0, so the other containers reach it by name.
+HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_EXTERNAL_INFO_PORT", "8100"))
 TIMEOUT_SECONDS = 5.0  # a third-party feed may hang: fail fast with a clear error instead
 
 mcp = FastMCP(
     "external-info",
-    # 0.0.0.0: listen on every interface, so the other containers can reach it by name
-    # (mcp-external-info:8100). With 127.0.0.1 only the container itself could.
-    host="0.0.0.0",
+    host=HOST,
     port=PORT,
     # stateless: every request stands alone, no session kept in memory. A restart of this
     # server does not break the clients, and there is nothing to lose.
@@ -45,8 +52,9 @@ mcp = FastMCP(
 )
 
 
-def fetch_alerts(region: str | None = None, base_url: str | None = None) -> list[dict[str, Any]]:
-    """GET /alerts of the external service. Region is matched case-insensitively ('tw' = 'TW').
+def fetch_alerts(region: str | None = None, base_url: str | None = None) -> list[RiskAlert]:
+    """GET /alerts of the external service, each alert validated as the contract's RiskAlert.
+    Region is matched case-insensitively ('tw' = 'TW').
 
     Raises ToolError with a hint when the service is down or answers something unexpected:
     the agent then reports 'risk feed unavailable' instead of 'no risk'.
@@ -67,11 +75,28 @@ def fetch_alerts(region: str | None = None, base_url: str | None = None) -> list
         raise ToolError(
             f"external information service answered {type(alerts).__name__}, not a list"
         )
-    return alerts
+    return [_validated(alert, index) for index, alert in enumerate(alerts)]
+
+
+def _validated(alert: Any, index: int) -> RiskAlert:
+    """One alert as RiskAlert. The error names the field, never the feed's text: third-party
+    text does not travel inside our error messages."""
+    try:
+        return RiskAlert.model_validate(alert)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc']) or 'alert'}: {error['msg']}"
+            for error in exc.errors(include_input=False)
+        )
+        raise ToolError(
+            f"external information service: alert {index} does not match RiskAlert ({problems}). "
+            "The feed changed: agree the new shape in app/contracts.py. "
+            "Until then the risk is UNKNOWN, not low."
+        ) from exc
 
 
 @mcp.tool()
-def get_risk_alerts(region: str | None = None) -> list[dict[str, Any]]:
+def get_risk_alerts(region: str | None = None) -> list[RiskAlert]:
     """Current supply-chain risk alerts from the external risk feed (third party).
 
     Use it before recommending a supplier: an alert in the region of a supplier or of its

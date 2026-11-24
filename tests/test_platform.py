@@ -51,6 +51,7 @@ def test_mcp_external_info_wraps_the_provided_service() -> None:
     assert mcp["image"] == SERVICES["app"]["image"]
     assert mcp["command"] == ["python", "-m", "app.mcp_servers.external_info"]
     assert mcp["environment"]["EXTERNAL_INFO_URL"] == "http://external-info:8099"
+    assert mcp["environment"]["MCP_HOST"] == "0.0.0.0"  # the code default is 127.0.0.1
     assert mcp["depends_on"]["external-info"]["condition"] == "service_healthy"
     assert "/health" in " ".join(mcp["healthcheck"]["test"])
     # Inside Docker the app reaches the MCP server by its service name, never localhost.
