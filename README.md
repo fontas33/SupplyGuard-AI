@@ -32,7 +32,7 @@ docker compose up --build
 
 ### Τρόπος 2: services σε Docker, κώδικας στο laptop (για ανάπτυξη)
 ```bash
-docker compose up -d postgres neo4j chroma external-info
+docker compose up -d postgres neo4j chroma external-info mcp-external-info
 docker compose ps                             # περίμενε μέχρι να γράφουν (healthy)
 uv sync
 uv run python scripts/check_services.py       # όλα OK; (περιμένει το Neo4j έως 60")
@@ -45,7 +45,8 @@ uv run chainlit run app/ui/main.py -w         # το UI με auto-reload
 | Neo4j Browser | http://localhost:7474 (χρήστης `neo4j`, κωδικός από το `.env`) |
 | PostgreSQL | `localhost:5432` (χρήστης / κωδικός / βάση: `supplyguard`) |
 | ChromaDB | http://localhost:8001 (8001 γιατί το 8000 το έχει η εφαρμογή) |
-| External info service | http://localhost:8099/alerts?region=TW |
+| External info service | http://localhost:8099/alerts?region=TW (η υπηρεσία όπως παραδόθηκε) |
+| MCP external-info | http://localhost:8100/mcp (MCP, όχι για browser) · έλεγχος: http://localhost:8100/health |
 
 ### Φόρτωση δεδομένων (μία φορά, και μετά από `docker compose down -v`)
 Με **μία εντολή**, μέσα από το Docker (περιμένει μόνη της να σηκωθούν τα services):
@@ -105,14 +106,37 @@ docker compose run --rm --build seed
 Όλοι παίρνουν συνδέσεις **από το `app/config.py`**, όχι διαβάζοντας μόνοι τους μεταβλητές:
 ```python
 from app.config import (
-    get_chat_model, get_embeddings, get_pg_connection, sqlalchemy_url,
-    get_neo4j_driver, get_chroma_client, get_checkpointer, EXTERNAL_INFO_URL,
+    get_chat_model,
+    get_embeddings,
+    get_pg_connection,
+    sqlalchemy_url,
+    get_neo4j_driver,
+    get_chroma_client,
+    get_checkpointer,
+    MCP_EXTERNAL_INFO_URL,
 )
 ```
 - **Μία** μεταβλητή περιβάλλοντος χρειάζεσαι; Πρόσθεσέ τη στο `.env.example` **και** στο
   `ENV_VARS` του `app/contracts.py` (το ελέγχει test).
 - Το μοντέλο αλλάζει από το `.env` (`AZURE_OPENAI_CHAT_DEPLOYMENT`), χωρίς αλλαγή κώδικα.
 - `get_checkpointer()`: LangGraph checkpoints στην Postgres, ώστε η υπόθεση να επιβιώνει σε restart.
+
+### Εξωτερική υπηρεσία μέσω MCP (`mcp-external-info`)
+Η παρεχόμενη υπηρεσία κινδύνων τρέχει **όπως παραδόθηκε** (`external-info`, απλό HTTP). Από πάνω
+της τρέχει ο δικός μας MCP server (`app/mcp_servers/external_info.py`) με ένα tool:
+`get_risk_alerts(region)`, π.χ. `region="TW"` → το alert για τη Veltro (high). Οι agents τον
+χρησιμοποιούν μέσω `langchain-mcp-adapters`:
+```python
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from app.config import MCP_EXTERNAL_INFO_URL
+
+client = MultiServerMCPClient(
+    {"external_info": {"url": MCP_EXTERNAL_INFO_URL, "transport": "streamable_http"}}
+)
+tools = await client.get_tools()  # async: τα MCP tools θέλουν await tool.ainvoke(...)
+```
+Αν η υπηρεσία είναι κάτω, το tool επιστρέφει **σφάλμα** («UNKNOWN, not low»), ποτέ κενή λίστα:
+«δεν ξέρουμε» δεν σημαίνει «δεν υπάρχει κίνδυνος».
 
 ---
 
@@ -123,7 +147,8 @@ uv run pytest -q                               # tests (όσα θέλουν βά
 uv run ruff check .                            # lint
 uv run mypy                                    # έλεγχος τύπων (όλο το app/, scripts/, tests/)
 ```
-Markers για tests που θέλουν service: `@pytest.mark.db`, `@pytest.mark.neo4j`, `@pytest.mark.chroma`.
+Τα tests του MCP (`tests/test_mcp_external_info.py`) ξεκινούν μόνα τους την υπηρεσία και τον
+server, δεν θέλουν Docker. Markers για tests που θέλουν service: `@pytest.mark.db`, `@pytest.mark.neo4j`, `@pytest.mark.chroma`.
 Χωρίς το service κάνουν **skip** με οδηγία, δεν αποτυγχάνουν.
 
 ---
