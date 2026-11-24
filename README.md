@@ -77,6 +77,7 @@ docker compose run --rm --build seed
 |---|---|
 | `docker compose ps` | Ποια services τρέχουν και αν είναι healthy |
 | `docker compose run --rm --build seed` | Φορτώνει τα δεδομένα, πάντα με τον τρέχοντα κώδικα |
+| `uv run python scripts/data_quality_report.py` | Αναφορά ποιότητας δεδομένων (μόνο ανάγνωση· `--details` για κάθε εγγραφή) |
 | `docker compose logs -f app` | Logs της εφαρμογής (ή `postgres`, `neo4j`, `chroma`, `external-info`) |
 | `docker compose restart app` | Restart μόνο της εφαρμογής (όπως στο demo: τα δεδομένα μένουν) |
 | `docker compose down` | Σταματάει τα πάντα, **κρατάει** τα δεδομένα |
