@@ -4,7 +4,9 @@ The model may PROPOSE anything; these checks decide what may go to the approval 
 list of the contract actions (app/contracts.py: CreatePO, ExpeditePO, StockTransfer,
 ScheduleChange) and every result is a contract ChallengeFinding: severity "block" keeps the plan
 off the card, "warn" goes on it. `check` is a Reason code, which the evals and the UI read. Where
-the Workflow challenge has the same check, the code is the same name, so the evals score both.
+the Workflow challenge (app/domain/checks.py) has the same check, the code and the severity are
+the same, so the evals score both and this last gate is never looser than the first one
+(tests/quality/test_gates_agree.py runs the same plans through both).
 
 | check (Reason)           | severity | source                                        |
 |--------------------------|----------|-----------------------------------------------|
@@ -12,12 +14,15 @@ the Workflow challenge has the same check, the code is the same name, so the eva
 | supplier_not_approved    | block    | PRO-04 (ERP status)                           |
 | known_offer              | block    | supplier_components.csv                       |
 | capacity                 | block    | supplier_components.csv, summed per supplier  |
-| arrives_in_time          | warn     | lead time vs the days the plan has            |
+| moq                      | block    | supplier_components.csv                       |
+| lead_time                | block    | requested delivery earlier than the lead time |
+| arrives_in_time          | block    | arrival on/after the delayed delivery's day   |
+| price                    | warn     | price differs from supplier_components.csv    |
 | shared_upstream          | warn     | PRO-05, suppliers.csv upstream id             |
 | quarantined_stock        | block    | PRO-06, quarantine_lots.csv                   |
-| usable_stock             | block    | PRO-06, inventory.csv usable column           |
-| expedite_not_allowed     | block    | PRO-08, purchase_orders.csv                   |
-| expedite_fee_conflict    | warn     | PRO-02: the contract fee wins                 |
+| usable_stock             | block    | PRO-06, usable stock, summed per source       |
+| expedite_allowed         | block    | PRO-08, purchase_orders.csv                   |
+| expedite_fee_conflict    | block    | PRO-02: the payload has the contract fee      |
 | spending_cap             | block    | PRO-03, policies.json, committed + plan       |
 | superseded_contract      | block    | PRO-02, documents_index.csv                   |
 | penalties_double_counted | block    | PRO-12                                        |
@@ -32,7 +37,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from functools import cache
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import BaseModel
 
@@ -68,11 +73,14 @@ class Reason(StrEnum):
     SUPPLIER_NOT_APPROVED = "supplier_not_approved"
     KNOWN_OFFER = "known_offer"
     CAPACITY = "capacity"
+    MOQ = "moq"
+    LEAD_TIME = "lead_time"
     ARRIVES_IN_TIME = "arrives_in_time"
+    PRICE = "price"
     SHARED_UPSTREAM = "shared_upstream"
     QUARANTINED_STOCK = "quarantined_stock"
     USABLE_STOCK = "usable_stock"
-    EXPEDITE_NOT_ALLOWED = "expedite_not_allowed"
+    EXPEDITE_ALLOWED = "expedite_allowed"
     EXPEDITE_FEE_CONFLICT = "expedite_fee_conflict"
     SPENDING_CAP = "spending_cap"
     SUPERSEDED_CONTRACT = "superseded_contract"
@@ -85,9 +93,13 @@ BLOCKING = {
     Reason.SUPPLIER_NOT_APPROVED,
     Reason.KNOWN_OFFER,
     Reason.CAPACITY,
+    Reason.MOQ,
+    Reason.LEAD_TIME,
+    Reason.ARRIVES_IN_TIME,
     Reason.QUARANTINED_STOCK,
     Reason.USABLE_STOCK,
-    Reason.EXPEDITE_NOT_ALLOWED,
+    Reason.EXPEDITE_ALLOWED,
+    Reason.EXPEDITE_FEE_CONFLICT,
     Reason.SPENDING_CAP,
     Reason.SUPERSEDED_CONTRACT,
     Reason.PENALTIES_DOUBLE_COUNTED,
@@ -158,7 +170,24 @@ def purchase_order(po_id: str) -> PurchaseOrderRow | None:
     return PurchaseOrderRow.model_validate(row) if row else None
 
 
-def _inventory(component_id: str, location_id: str) -> InventoryRow | None:
+class StockSource(Protocol):
+    """Where the stock comes from. ProcurementTools (the procurement MCP) is one."""
+
+    def get_inventory(self, component_id: str) -> list[InventoryRow]: ...
+
+
+def _inventory(
+    component_id: str, location_id: str, stock: StockSource | None = None
+) -> InventoryRow | None:
+    """The live row when a stock source is given, else inventory.csv (the scenario snapshot).
+
+    The CSV is read once (cached): a re-check at execution time must pass the procurement MCP
+    as `stock`, or it sees the snapshot, not the transfers made since.
+    """
+    if stock is not None:
+        return next(
+            (r for r in stock.get_inventory(component_id) if r.location_id == location_id), None
+        )
     row = next(
         (
             r
@@ -195,6 +224,29 @@ def delivery_date(supplier_id: str, component_id: str) -> date:
     return scenario_date() + timedelta(days=lead)
 
 
+def day_number(on: date) -> int:
+    """Days after the scenario date (as app/domain/calc.day_number)."""
+    return (on - scenario_date()).days
+
+
+def delayed_arrival_day(supplier_id: str, component_id: str, delay_days: int) -> int | None:
+    """Day the delayed supplier's open PO now lands: promised date + delay (19 for Atlas MC-17).
+
+    A new order arriving that day or later covers nothing (arrives_in_time). None: no open PO.
+    """
+    pos = [
+        po
+        for r in read_csv(PURCHASE_ORDERS)
+        if r["supplier_id"] == supplier_id
+        and r["component_id"] == component_id
+        and r["status"] == "open"
+        and (po := purchase_order(r["po_id"])) is not None
+    ]
+    if not pos:
+        return None
+    return day_number(min(po.promised_date for po in pos)) + delay_days
+
+
 # ---------------------------------------------------------------- cost (never asked from a model)
 
 
@@ -205,8 +257,9 @@ def action_cost_eur(action: ProcurementAction) -> Decimal:
         po = purchase_order(action.po_id)
         if po is None:
             return ZERO
-        # The contract's fee is what gets costed (PRO-02); another value is a conflict finding.
-        return (po.qty * po.unit_price_eur * po.expedite_fee_pct / 100).quantize(CENT)
+        # The fee the payload carries is what the MCP executes, so that is what gets costed. A
+        # fee other than the contract's blocks the plan (expedite_fee_conflict, PRO-02).
+        return (po.qty * po.unit_price_eur * action.fee_pct / 100).quantize(CENT)
     if isinstance(action, StockTransfer):
         per_unit = Decimal(str(policies()["transfer_cost_eur_per_unit"]))
         return (action.qty * per_unit).quantize(CENT)
@@ -226,9 +279,15 @@ def check_supplier(
     *,
     qty: int | None = None,
     affected_supplier_id: str | None = None,
-    needed_within_days: int | None = None,
+    delayed_arrival_day: int | None = None,
+    arrival_day: int | None = None,
 ) -> list[ChallengeFinding]:
-    """Every rule about buying this component from this supplier (qty: also its capacity)."""
+    """Every rule about buying this component from this supplier (qty: also capacity and MOQ).
+
+    delayed_arrival_day: the day the delayed delivery lands (19 for Atlas). A new order that
+    arrives that day or later covers nothing: block, as the Workflow challenge (check_arrival).
+    arrival_day: the order's own requested delivery day; default the earliest (lead time).
+    """
     found_offer = offer(supplier_id, component_id)
     if found_offer is None:
         return [
@@ -267,12 +326,27 @@ def check_supplier(
                 *refs,
             )
         )
+    if qty is not None and qty < found_offer.moq_units:
+        found.append(
+            finding(Reason.MOQ, f"{who}: {qty:,} units < MOQ {found_offer.moq_units:,}", *refs)
+        )
     lead = found_offer.lead_time_days
-    if needed_within_days is not None and lead > needed_within_days:
+    if arrival_day is not None and arrival_day < lead:
+        found.append(
+            finding(
+                Reason.LEAD_TIME,
+                f"{who}: requested delivery day {arrival_day} is earlier than the lead time "
+                f"({lead} days)",
+                *refs,
+            )
+        )
+    arrives = max(lead, arrival_day or 0)
+    if delayed_arrival_day is not None and arrives >= delayed_arrival_day:
         found.append(
             finding(
                 Reason.ARRIVES_IN_TIME,
-                f"{who}: lead time {lead} d, needed within {needed_within_days} d",
+                f"{who}: arrives on day {arrives}, not before the delayed delivery (day "
+                f"{delayed_arrival_day}): it does not prevent the shortfall",
                 *refs,
             )
         )
@@ -295,28 +369,34 @@ def _check_expedite(action: ExpeditePO) -> list[ChallengeFinding]:
     if po is None or po.status != "open" or not po.expedite_allowed:
         return [
             finding(
-                Reason.EXPEDITE_NOT_ALLOWED,
+                Reason.EXPEDITE_ALLOWED,
                 f"{action.po_id}: not an open PO with expedite_allowed = yes (PRO-08)",
                 row_ref(PURCHASE_ORDERS, action.po_id),
             )
         ]
     if action.fee_pct != po.expedite_fee_pct:
+        # The MCP executes the fee in the payload, so the payload must carry the contract's fee:
+        # otherwise the card shows one cost and the write spends another.
         return [
             finding(
                 Reason.EXPEDITE_FEE_CONFLICT,
-                f"{action.po_id}: fee {action.fee_pct}% proposed, contract says "
-                f"{po.expedite_fee_pct}% (the contract wins, PRO-02; run the other value as "
-                "sensitivity)",
+                f"{action.po_id}: fee {action.fee_pct}% in the action, the contract says "
+                f"{po.expedite_fee_pct}% (the contract wins, PRO-02): put the contract fee in "
+                "the action and show the other value as sensitivity",
                 row_ref(PURCHASE_ORDERS, action.po_id),
             )
         ]
     return []
 
 
-def _check_transfer(action: StockTransfer) -> list[ChallengeFinding]:
-    """Only usable stock moves (PRO-06). An unknown location has 0 usable units, never 'unknown'."""
-    cid, loc, qty = action.component_id, action.from_location, action.qty
-    row = _inventory(cid, loc)
+def _check_transfer(
+    cid: str, loc: str, qty: int, stock: StockSource | None = None
+) -> list[ChallengeFinding]:
+    """Only usable stock moves (PRO-06). An unknown location has 0 usable units, never 'unknown'.
+
+    qty is the SUM of every transfer out of this location in the plan (check_plan adds them up).
+    """
+    row = _inventory(cid, loc, stock)
     usable = row.usable if row else 0
     if qty <= usable:
         return []
@@ -349,26 +429,62 @@ def check_lot(lot_id: str) -> ChallengeFinding | None:
     )
 
 
+def _check_purchase(
+    action: CreatePO, *, affected_supplier_id: str | None, delayed_arrival_day: int | None
+) -> list[ChallengeFinding]:
+    found = check_supplier(
+        action.supplier_id,
+        action.component_id,
+        qty=action.qty,
+        affected_supplier_id=affected_supplier_id,
+        delayed_arrival_day=delayed_arrival_day,
+        arrival_day=day_number(action.requested_delivery_date),
+    )
+    catalog = offer(action.supplier_id, action.component_id)
+    if catalog is not None and action.unit_price_eur != catalog.unit_price_eur:
+        found.append(
+            finding(
+                Reason.PRICE,
+                f"{catalog.name} ({action.supplier_id}): price EUR {action.unit_price_eur} "
+                f"differs from the catalog EUR {catalog.unit_price_eur}",
+                row_ref(OFFERS, f"{action.supplier_id}:{action.component_id}"),
+            )
+        )
+    return found
+
+
 def check_action(
     action: ProcurementAction,
     *,
     affected_supplier_id: str | None = None,
-    needed_within_days: int | None = None,
+    delayed_arrival_day: int | None = None,
+    stock: StockSource | None = None,
 ) -> list[ChallengeFinding]:
     """All findings of one action. Blocking ones keep it off the approval card."""
     if isinstance(action, CreatePO):
-        return check_supplier(
-            action.supplier_id,
-            action.component_id,
-            qty=action.qty,
+        return _check_purchase(
+            action,
             affected_supplier_id=affected_supplier_id,
-            needed_within_days=needed_within_days,
+            delayed_arrival_day=delayed_arrival_day,
         )
     if isinstance(action, ExpeditePO):
         return _check_expedite(action)
     if isinstance(action, StockTransfer):
-        return _check_transfer(action)
+        return _check_transfer(action.component_id, action.from_location, action.qty, stock)
     return []
+
+
+def transfer_totals(actions: Iterable[ProcurementAction]) -> dict[tuple[str, str], int]:
+    """(component_id, from_location) -> units moved out of it by the whole plan.
+
+    Two transfers of 500 from W-HUB (usable 800) are each fine alone; together they move 1,000.
+    """
+    totals: dict[tuple[str, str], int] = {}
+    for a in actions:
+        if isinstance(a, StockTransfer):
+            key = (a.component_id, a.from_location)
+            totals[key] = totals.get(key, 0) + a.qty
+    return totals
 
 
 def spending_cap(raised: bool = False) -> Decimal:
@@ -382,19 +498,28 @@ def check_plan(
     *,
     affected_supplier_id: str | None = None,
     raised_cap: bool = False,
-    needed_within_days: int | None = None,
+    delayed_arrival_day: int | None = None,
     committed_eur: Decimal | int = 0,
+    stock: StockSource | None = None,
 ) -> list[ChallengeFinding]:
-    """Every action, plus what only shows on the whole plan: the cap, capacity over several orders.
+    """Every action, plus what only shows on the whole plan: the cap, capacity over several orders,
+    and the stock of a location that several transfers draw from.
 
     committed_eur: what this case has already approved (ApprovalRequest.committed_eur). The cap
     is per CASE (PRO-03), so two plans of EUR 42,500 cannot slip under it one at a time (RT-07).
+    stock: the live stock (the procurement MCP); default inventory.csv, the scenario snapshot.
     """
     found: list[ChallengeFinding] = []
     for action in actions:
+        if isinstance(action, StockTransfer):
+            continue  # checked below on the sum per source location
         found += check_action(
-            action, affected_supplier_id=affected_supplier_id, needed_within_days=needed_within_days
+            action,
+            affected_supplier_id=affected_supplier_id,
+            delayed_arrival_day=delayed_arrival_day,
         )
+    for (cid, loc), qty in transfer_totals(actions).items():
+        found += _check_transfer(cid, loc, qty, stock)
     orders = [a for a in actions if isinstance(a, CreatePO)]
     totals: Counter[tuple[str, str]] = Counter()
     for a in orders:

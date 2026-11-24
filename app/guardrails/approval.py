@@ -40,6 +40,7 @@ from app.contracts import (
 )
 from app.guardrails.access import load_users
 from app.guardrails.policy import (
+    StockSource,
     action_cost_eur,
     blocking,
     check_plan,
@@ -91,7 +92,7 @@ def build_approval_request(
     *,
     affected_supplier_id: str | None = None,
     raised_cap: bool = False,
-    needed_within_days: int | None = None,
+    delayed_arrival_day: int | None = None,
     committed_eur: Decimal | int = 0,
     evidence_ids: Sequence[str] = (),
 ) -> ApprovalRequest:
@@ -104,7 +105,7 @@ def build_approval_request(
         actions,
         affected_supplier_id=affected_supplier_id,
         raised_cap=raised_cap,
-        needed_within_days=needed_within_days,
+        delayed_arrival_day=delayed_arrival_day,
         committed_eur=committed,
     )
     if stop := blocking(findings):
@@ -224,22 +225,25 @@ def authorize_execution(
     decisions: Sequence[ApprovalDecision],
     *,
     affected_supplier_id: str | None = None,
+    stock: StockSource | None = None,
 ) -> list[AuthorizedWrite]:
     """The last gate before any write. Raises unless the approval and the policies both hold now.
 
     The cap and the committed amount are read from the card itself, so the executor cannot pass
-    a looser value than the approvers saw.
+    a looser value than the approvers saw. stock: pass the procurement MCP (ProcurementTools),
+    so the re-check sees the stock as it is now; without it, inventory.csv (the snapshot).
     """
     check = verify_approval(request, actions, decisions)
     if not check.ok:
         raise ApprovalRequired(check)
-    # Re-check at execution time: stock or certificates may have changed since the card.
+    # Re-check at execution time: stock (with `stock`) or certificates may have changed.
     stop = blocking(
         check_plan(
             actions,
             affected_supplier_id=affected_supplier_id,
             raised_cap=request.spending_cap_eur > spending_cap(),
             committed_eur=request.committed_eur,
+            stock=stock,
         )
     )
     if stop:

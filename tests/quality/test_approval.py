@@ -155,3 +155,20 @@ def test_authorized_writes_run_on_the_procurement_tools_once() -> None:
         ]
     assert all(r.success and r.already_executed for r in results)
     assert len(procurement.executed) == 4 and len(procurement.created_pos) == 1
+
+
+def test_the_execute_time_recheck_reads_the_live_stock() -> None:
+    """Review #10: with the procurement MCP as `stock`, the re-check sees stock moved since the
+    card (here W-HUB emptied by another case); the CSV snapshot alone would not."""
+    req = request()
+    procurement = FakeProcurement()
+    procurement.inventory = [
+        r.model_copy(update={"usable": 0})
+        if (r.component_id, r.location_id) == ("MC-17", "W-HUB")
+        else r
+        for r in procurement.inventory
+    ]
+    with pytest.raises(NotApprovable) as stopped:
+        authorize_execution(req, PLAN_1, both(req), affected_supplier_id="S001", stock=procurement)
+    assert {f.check for f in stopped.value.findings} == {"usable_stock"}
+    assert authorize_execution(req, PLAN_1, both(req), affected_supplier_id="S001")
