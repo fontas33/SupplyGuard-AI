@@ -11,11 +11,12 @@
 | `UserContext` (ρόλος, scopes, εργοστάσια) | Interface, από το login (`UserContext.from_users_csv`) | Workflow, Knowledge (φίλτρο scope) |
 | `InventoryRow`, `PurchaseOrderRow`, `SupplierRow`, `SupplierOffer`, `CustomerOrderRow`, `ProductionScheduleRow`, `ShipmentUpdateRow` | Platform (MCP), από τα CSV | Workflow (calc, options, challenge) |
 | `QuarantineLotRow`, `ReservationRow`, `SupplierCandidate` | Knowledge (Postgres) | Workflow |
+| `BomLine` (`GraphTools.bom_lines`, με `qty_per_unit`) | Knowledge (Neo4j `USED_IN.qtyPerUnit`) | Workflow (calc: ζήτηση = planned units × qty) |
 | `RiskAlert` | Platform (MCP external service) | Workflow (challenge: shared upstream) |
 | `ExtractedIncident` | LLM (structured output) | Workflow (κώδικας αποφασίζει) |
 | `IncidentCase` | Workflow (ο supplier λύνεται από κώδικα) | όλοι |
 | `Evidence`, `Conflict` | Knowledge (retriever, Deep Agent) | Workflow, Interface (πηγές) |
-| `Impact`, `RecoveryOption`, `ChallengeFinding` | Workflow (deterministic calc) | Interface, Quality |
+| `Impact` (με `shortage_window_order_ids`), `RecoveryOption`, `ChallengeFinding` | Workflow (deterministic calc) | Interface, Quality. Το `penalty_exposure_eur` είναι finance-confidential (DOC-PRO-10): η γέφυρα το κρύβει από χρήστες χωρίς το scope |
 | `CreatePO`, `ExpeditePO`, `StockTransfer`, `ScheduleChange` (`ProcurementAction`) | Workflow | Platform (MCP execute), Interface (κάρτα) |
 | `ApprovalRequest` (κάρτα), `ClarificationRequest` | Workflow | Interface |
 | `ApprovalDecision`, `PlanChange` | Interface (κουμπιά Approve / Reject / Request change) | Workflow |
@@ -43,7 +44,7 @@
 
 Για τα tests του LLM: `fake_extract_model(...)` (structured output χωρίς δίκτυο).
 
-## 3. Τρεις κανόνες
+## 3. Τέσσερις κανόνες
 
 1. **Αλλαγή contract = PR με review από τους ρόλους που αγγίζει** (CONTRIBUTING §5). Δύο ανοιχτά
    PR στο ίδιο contract δοκιμάζονται μαζί πριν από το merge.
@@ -51,14 +52,27 @@
    στον κώδικα που το χρειάζεται. Έτσι δεν σπάει κανέναν άλλο ρόλο.
 3. **Τα fakes αλλάζουν μαζί με το Protocol**, στο ίδιο PR. Το fake ακολουθεί το πραγματικό tool,
    όχι μόνο την υπογραφή: αν το πραγματικό αλλάξει, αλλάζουν Protocol, caller και fake μαζί.
+4. **Οι γραμμές των δεδομένων δεν πάνε ΠΟΤΕ αυτούσιες σε μοντέλο, trace ή απάντηση** (RT-09).
+   Π.χ. το `CustomerOrderRow` έχει `late_penalty_pct_per_week_capped5`, που είναι
+   finance-confidential (DOC-PRO-10, DOC-FIN-01). Σε prompt, `TraceStep` ή μήνυμα στον χρήστη
+   πάνε μόνο **υπολογισμένα** αποτελέσματα (σύνολα, ids, `Impact`), φιλτραρισμένα ανά scope του
+   χρήστη. Ένα `model_dump()` γραμμής μέσα σε prompt = διαρροή.
 
 ## 4. Ανοιχτά για review
 
 - **Knowledge:** υπογραφή `DocumentRetriever.search(query, user, k, source_types)`· το `InventoryTools`
   (όσα δεν δίνει το MCP)· `upstream_of` επιστρέφει `None` όταν δεν υπάρχει σχέση (S006).
+  **Νέο:** `GraphTools.bom_lines(component_id)` από το Neo4j `USED_IN.qtyPerUnit` (ακριβής ισότητα
+  στο id). Το MC-17 δίνει 6 γραμμές: P012, P023, P031, P047 με 1 και **P058, P066 με 3**. Χωρίς
+  το 3 η ζήτηση βγαίνει 350/μέρα αντί για 450. Το `load.cypher` πρέπει να φορτώνει το `qtyPerUnit`
+  ως int. Και: το DOC-FIN-01 (`finance-confidential`) το κόβει το φίλτρο scope για όλους εκτός από
+  τον finance controller (`can_see_document`, ίδιο στο fake και στον πραγματικό retriever).
 - **Platform:** το `ProcurementTools` ακολουθεί το `procurement_system_operations.json` (MCP)·
   `approval_id` = το εγκεκριμένο `payload_hash`· οι πίνακες του `CaseStore`. Το `due_before` είναι
   **inclusive** (`<=`): μόνο έτσι βγαίνουν τα 77 orders του golden.
 - **Interface:** τύποι γέφυρας· ποιος βλέπει ποια cases (`CASE_WIDE_ROLES`: PM, coordinator, FC,
   FD βλέπουν όλα, οι άλλοι μόνο τα δικά τους)· «Request change» = `ApprovalDecision(decision="change",
   change=PlanChange(...))`.
+- **Workflow (S2):** η γέφυρα κρύβει το `Impact.penalty_exposure_eur` από χρήστες χωρίς
+  `finance-confidential` (DOC-PRO-10). Το `shortage_window_order_ids` είναι προαιρετικό με default
+  `[]` (νέο πεδίο με ασφαλές default): ένα παλιό checkpoint χωρίς το πεδίο φορτώνει κανονικά.
