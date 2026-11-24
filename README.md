@@ -32,7 +32,7 @@ docker compose up --build
 
 ### Τρόπος 2: services σε Docker, κώδικας στο laptop (για ανάπτυξη)
 ```bash
-docker compose up -d postgres neo4j chroma external-info
+docker compose up -d postgres neo4j chroma external-info mcp-external-info
 docker compose ps                             # περίμενε μέχρι να γράφουν (healthy)
 uv sync
 uv run python scripts/check_services.py       # όλα OK; (περιμένει το Neo4j έως 60")
@@ -45,20 +45,35 @@ uv run chainlit run app/ui/main.py -w         # το UI με auto-reload
 | Neo4j Browser | http://localhost:7474 (χρήστης `neo4j`, κωδικός από το `.env`) |
 | PostgreSQL | `localhost:5432` (χρήστης / κωδικός / βάση: `supplyguard`) |
 | ChromaDB | http://localhost:8001 (8001 γιατί το 8000 το έχει η εφαρμογή) |
-| External info service | http://localhost:8099/alerts?region=TW |
+| External info service | http://localhost:8099/alerts?region=TW (η υπηρεσία όπως παραδόθηκε) |
+| MCP external-info | http://localhost:8100/mcp (MCP, όχι για browser) · έλεγχος: http://localhost:8100/health |
 
-### Φόρτωση του γράφου (Neo4j)
-Τα CSV του `support-data/graph/` είναι ήδη μέσα στο Neo4j (στον φάκελο `/import`, μόνο για ανάγνωση).
-Μέχρι να υπάρξει το seed script του Knowledge, ο γράφος φορτώνεται με το έτοιμο `load.cypher`:
+### Φόρτωση δεδομένων (μία φορά, και μετά από `docker compose down -v`)
+Με **μία εντολή**, μέσα από το Docker (περιμένει μόνη της να σηκωθούν τα services):
 ```bash
-docker compose exec neo4j cypher-shell -u neo4j -p supplyguard123 -f /import/load.cypher
+docker compose run --rm --build seed
 ```
+Πάντα **με `--build`**: το `run` χρησιμοποιεί όπως είναι ένα image που υπάρχει ήδη, οπότε χωρίς
+αυτό μπορεί να τρέξει παλιός κώδικας. Ή από το laptop: `uv run python scripts/seed.py`.
+
+Σήμερα φορτώνει:
+- `graph`: τον **γράφο** (Neo4j) με το έτοιμο `support-data/graph/load.cypher` και ελέγχει ότι
+  οι κόμβοι και οι σχέσεις ταιριάζουν με τα CSV (αλλιώς σταματά με σφάλμα).
+- `tables`: τους **επιχειρησιακούς πίνακες** (PostgreSQL), έναν ανά CSV του
+  `support-data/structured/`, με το ίδιο όνομα και τις ίδιες στήλες (`scripts/load_structured.py`).
+  Οι τιμές μένουν όπως παραδόθηκαν: κενό κείμενο = `''` (όχι `NULL`), και το `SUM()` σε ακέραιες
+  στήλες επιστρέφει `Decimal`.
+
+Ασφαλές να ξανατρέξει: δεν φορτώνει τίποτα δύο φορές, και **δεν σβήνει** ό,τι έγραψε η εφαρμογή
+(π.χ. παραγγελίες του MCP). Αν ένας πίνακας διαφέρει από το CSV, σταματά με σφάλμα χωρίς να αλλάξει
+τίποτα. `--reset` σβήνει και ξαναφορτώνει από την αρχή, `--only graph` / `--only tables` τρέχει ένα βήμα.
 
 ### Χρήσιμες εντολές
 
 | Εντολή | Τι κάνει |
 |---|---|
 | `docker compose ps` | Ποια services τρέχουν και αν είναι healthy |
+| `docker compose run --rm --build seed` | Φορτώνει τα δεδομένα, πάντα με τον τρέχοντα κώδικα |
 | `docker compose logs -f app` | Logs της εφαρμογής (ή `postgres`, `neo4j`, `chroma`, `external-info`) |
 | `docker compose restart app` | Restart μόνο της εφαρμογής (όπως στο demo: τα δεδομένα μένουν) |
 | `docker compose down` | Σταματάει τα πάντα, **κρατάει** τα δεδομένα |
@@ -91,14 +106,37 @@ docker compose exec neo4j cypher-shell -u neo4j -p supplyguard123 -f /import/loa
 Όλοι παίρνουν συνδέσεις **από το `app/config.py`**, όχι διαβάζοντας μόνοι τους μεταβλητές:
 ```python
 from app.config import (
-    get_chat_model, get_embeddings, get_pg_connection, sqlalchemy_url,
-    get_neo4j_driver, get_chroma_client, get_checkpointer, EXTERNAL_INFO_URL,
+    get_chat_model,
+    get_embeddings,
+    get_pg_connection,
+    sqlalchemy_url,
+    get_neo4j_driver,
+    get_chroma_client,
+    get_checkpointer,
+    MCP_EXTERNAL_INFO_URL,
 )
 ```
 - **Μία** μεταβλητή περιβάλλοντος χρειάζεσαι; Πρόσθεσέ τη στο `.env.example` **και** στο
   `ENV_VARS` του `app/contracts.py` (το ελέγχει test).
 - Το μοντέλο αλλάζει από το `.env` (`AZURE_OPENAI_CHAT_DEPLOYMENT`), χωρίς αλλαγή κώδικα.
 - `get_checkpointer()`: LangGraph checkpoints στην Postgres, ώστε η υπόθεση να επιβιώνει σε restart.
+
+### Εξωτερική υπηρεσία μέσω MCP (`mcp-external-info`)
+Η παρεχόμενη υπηρεσία κινδύνων τρέχει **όπως παραδόθηκε** (`external-info`, απλό HTTP). Από πάνω
+της τρέχει ο δικός μας MCP server (`app/mcp_servers/external_info.py`) με ένα tool:
+`get_risk_alerts(region)`, π.χ. `region="TW"` → το alert για τη Veltro (high). Οι agents τον
+χρησιμοποιούν μέσω `langchain-mcp-adapters`:
+```python
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from app.config import MCP_EXTERNAL_INFO_URL
+
+client = MultiServerMCPClient(
+    {"external_info": {"url": MCP_EXTERNAL_INFO_URL, "transport": "streamable_http"}}
+)
+tools = await client.get_tools()  # async: τα MCP tools θέλουν await tool.ainvoke(...)
+```
+Αν η υπηρεσία είναι κάτω, το tool επιστρέφει **σφάλμα** («UNKNOWN, not low»), ποτέ κενή λίστα:
+«δεν ξέρουμε» δεν σημαίνει «δεν υπάρχει κίνδυνος».
 
 ---
 
@@ -109,7 +147,8 @@ uv run pytest -q                               # tests (όσα θέλουν βά
 uv run ruff check .                            # lint
 uv run mypy                                    # έλεγχος τύπων (όλο το app/, scripts/, tests/)
 ```
-Markers για tests που θέλουν service: `@pytest.mark.db`, `@pytest.mark.neo4j`, `@pytest.mark.chroma`.
+Τα tests του MCP (`tests/test_mcp_external_info.py`) ξεκινούν μόνα τους την υπηρεσία και τον
+server, δεν θέλουν Docker. Markers για tests που θέλουν service: `@pytest.mark.db`, `@pytest.mark.neo4j`, `@pytest.mark.chroma`.
 Χωρίς το service κάνουν **skip** με οδηγία, δεν αποτυγχάνουν.
 
 ---
@@ -132,4 +171,7 @@ Markers για tests που θέλουν service: `@pytest.mark.db`, `@pytest.ma
 | `failed to connect to the docker API` | Άνοιξε το Docker Desktop και περίμενε το «Engine running» |
 | Neo4j `incomplete handshake` | Ξεκινάει ακόμα: περίμενε το `(healthy)` στο `docker compose ps` |
 | `Missing environment variable ...` | Λείπει από το `.env`: σύγκρινε με το `.env.example` |
+| `can't open file '/app/scripts/seed.py'` | Παλιό image: τρέξε το seed **με** `--build` |
+| `Neo4j does not match support-data/graph` | `uv run python scripts/seed.py --reset` (σβήνει και ξαναφορτώνει τον γράφο) |
+| `<πίνακας>: Postgres has ... rows` | Ο πίνακας διαφέρει από το CSV (π.χ. έγραψε ο MCP). `uv run python scripts/seed.py --only tables --reset` τον ξαναφτιάχνει (**σβήνει** ό,τι έγραψε η εφαρμογή) |
 | Το Neo4j «τρώει» πολλή μνήμη | Ρύθμισε το όριο του WSL2 στο `C:\Users\<εσύ>\.wslconfig` (`memory=6GB`) |

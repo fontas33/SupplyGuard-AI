@@ -36,11 +36,27 @@ def test_env_example_contains_no_secrets() -> None:
 
 
 def test_compose_has_every_service_and_the_app_waits_for_them() -> None:
-    assert {"postgres", "neo4j", "chroma", "external-info", "app"} <= set(SERVICES)
-    for service in ("postgres", "neo4j", "external-info"):
+    assert {"postgres", "neo4j", "chroma", "external-info", "mcp-external-info", "app"} <= set(
+        SERVICES
+    )
+    for service in ("postgres", "neo4j", "external-info", "mcp-external-info"):
         assert "healthcheck" in SERVICES[service], f"{service} needs a healthcheck"
         assert SERVICES["app"]["depends_on"][service]["condition"] == "service_healthy"
     assert "chroma" in SERVICES["app"]["depends_on"]
+
+
+def test_mcp_external_info_wraps_the_provided_service() -> None:
+    """Own container, same image as the app, waits for the service it wraps."""
+    mcp = SERVICES["mcp-external-info"]
+    assert mcp["image"] == SERVICES["app"]["image"]
+    assert mcp["command"] == ["python", "-m", "app.mcp_servers.external_info"]
+    assert mcp["environment"]["EXTERNAL_INFO_URL"] == "http://external-info:8099"
+    assert mcp["depends_on"]["external-info"]["condition"] == "service_healthy"
+    assert "/health" in " ".join(mcp["healthcheck"]["test"])
+    # Inside Docker the app reaches the MCP server by its service name, never localhost.
+    assert SERVICES["app"]["environment"]["MCP_EXTERNAL_INFO_URL"] == (
+        "http://mcp-external-info:8100/mcp"
+    )
 
 
 def test_compose_keeps_data_in_volumes() -> None:
@@ -98,3 +114,12 @@ def test_neo4j_answers() -> None:
 @pytest.mark.chroma
 def test_chroma_answers() -> None:
     config.get_chroma_client().heartbeat()
+
+
+def test_seed_job_runs_on_demand_with_the_app_settings() -> None:
+    """`docker compose run --rm --build seed`: one command for the data, never started by `up`."""
+    seed = SERVICES["seed"]
+    assert seed["command"] == ["python", "scripts/seed.py"]
+    assert seed["profiles"] == ["tools"], "seed must not start with `docker compose up`"
+    assert seed["environment"] == SERVICES["app"]["environment"]
+    assert seed["depends_on"] == SERVICES["app"]["depends_on"]

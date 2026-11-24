@@ -53,6 +53,8 @@ ENV_VARS = {
     "CHROMA_HOST": "localhost",
     "CHROMA_PORT": "8001",
     "EXTERNAL_INFO_URL": "http://localhost:8099",
+    "MCP_EXTERNAL_INFO_PORT": "8100",
+    "MCP_EXTERNAL_INFO_URL": "http://localhost:8100/mcp",
     "LANGSMITH_TRACING": "true",
     "LANGSMITH_ENDPOINT": "https://eu.api.smith.langchain.com",
     "LANGSMITH_API_KEY": "secret",
