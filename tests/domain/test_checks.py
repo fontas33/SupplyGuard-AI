@@ -123,6 +123,23 @@ def test_cost_above_cap_blocks() -> None:
     assert finding is not None and finding.severity == "block"
 
 
+def test_committed_40000_plus_plan_2_passes_the_cap_and_blocks() -> None:
+    plan_2 = build_options(mc17_inputs())[1]
+    assert plan_2.recovery_cost_eur == Decimal("39218.00")  # golden
+    ctx = mc17_context(committed_eur=Decimal("40000"))
+    finding = check_cost_cap(plan_2, ctx)
+    assert finding is not None and finding.severity == "block"
+    assert "already committed EUR 40,000 = EUR 79,218.00 > spending cap EUR 75,000" in (
+        finding.message
+    )
+
+
+def test_committed_40000_plus_plan_1_stays_under_the_cap() -> None:
+    plan = plan_1()
+    assert plan.recovery_cost_eur == Decimal("30378.00")  # golden: 40,000 + 30,378 = 70,378
+    assert check_cost_cap(plan, mc17_context(committed_eur=Decimal("40000"))) is None
+
+
 def test_option_without_evidence_warns() -> None:
     bare = plan_1().model_copy(update={"evidence_ids": []})
     finding = check_evidence(bare)

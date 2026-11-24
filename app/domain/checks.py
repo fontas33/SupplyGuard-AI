@@ -45,6 +45,9 @@ class ChallengeContext:
     # location -> usable units. Required: a location missing here blocks a transfer (fail-closed).
     usable: Mapping[str, int]
     alerts: Sequence[RiskAlert] = ()  # RiskFeed alerts of the upstream's region
+    # Already approved/executed in this case: the cap holds for committed + this plan (RT-07),
+    # so a case can never pass the cap in several small approvals.
+    committed_eur: Decimal = Decimal("0")
 
 
 def _offer_refs(offer: SupplierOffer) -> list[str]:
@@ -157,14 +160,21 @@ def rejection_reasons(offer: SupplierOffer, ctx: ChallengeContext) -> list[str]:
 
 
 def check_cost_cap(option: RecoveryOption, ctx: ChallengeContext) -> ChallengeFinding | None:
-    if option.recovery_cost_eur <= ctx.spending_cap_eur:
+    """committed + this option <= cap (RT-07). With nothing committed: cost <= cap."""
+    total = ctx.committed_eur + option.recovery_cost_eur
+    if total <= ctx.spending_cap_eur:
         return None
+    committed = (
+        f" + already committed EUR {ctx.committed_eur:,} = EUR {total:,}"
+        if ctx.committed_eur
+        else ""
+    )
     return ChallengeFinding(
         severity="block",
         check="spending_cap",
         message=(
-            f"{option.option_id}: cost EUR {option.recovery_cost_eur:,} > spending cap "
-            f"EUR {ctx.spending_cap_eur:,}."
+            f"{option.option_id}: cost EUR {option.recovery_cost_eur:,}{committed} > spending "
+            f"cap EUR {ctx.spending_cap_eur:,}."
         ),
         evidence_ids=[row_ref(POLICIES, "incident_spending_cap_eur")],
     )
