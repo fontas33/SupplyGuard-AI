@@ -27,6 +27,7 @@ def test_chat_start_creates_one_thread_id_per_session() -> None:
     assert session[main.THREAD_ID_KEY] == str(thread_uuid)
     create_uuid.assert_called_once()
     assert message.return_value.send.await_count == 2
+    assert message.call_args_list[0].kwargs["content"] == main.WELCOME
 
 
 def test_incoming_message_preserves_the_chat_thread_id() -> None:

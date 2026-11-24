@@ -19,9 +19,12 @@ THREAD_ID_KEY = "supplyguard_thread_id"
 
 WELCOME = (
     "Welcome to **SupplyGuard AI**.\n\n"
-    "Describe a supply disruption, for example: *Supplier Atlas Components has announced a "
-    "12-day delay for component MC-17.*\n\n"
-    "_The investigation workflow is not connected yet: this is the platform placeholder._"
+    "I help procurement and operations teams understand supply disruptions, identify at-risk "
+    "customer commitments, and compare evidence-backed recovery options.\n\n"
+    "Describe what happened. If you know them, include the supplier, component, expected delay, "
+    "and spending limit.\n\n"
+    "People approve every action; no purchase order is created without approval.\n\n"
+    "_The investigation workflow is not connected yet, so I can't investigate cases in this build._"
 )
 
 
