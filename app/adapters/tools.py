@@ -138,14 +138,13 @@ def real_tools() -> ToolBundle:
     Nothing connects here: Postgres and the MCP clients open a connection per call, the Neo4j
     driver and the pgvector store connect on first use.
     """
-    from app.adapters.risk import McpRiskFeed
     from app.adapters.upstream import Neo4jUpstreamRegions
     from app.knowledge.graph_tools import Neo4jGraphTools
     from app.knowledge.inventory_tools import PostgresInventoryTools
     from app.knowledge.memory import PgVectorCaseMemory
     from app.knowledge.retriever import PgVectorRetriever
     from app.platform.case_store import PostgresCaseStore
-    from app.platform.mcp_clients import McpProcurement
+    from app.platform.mcp_clients import McpProcurement, McpRiskFeed
 
     return _announce(
         ToolBundle(

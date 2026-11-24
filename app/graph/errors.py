@@ -6,45 +6,36 @@ KeyError, ValueError) is NOT here: a retry would only repeat it, so it goes up u
 
 Each driver's "service is down" error, checked one by one against the installed library
 (S3 step 5, tests/graph/test_tool_errors.py), never "surely OSError" (rule 107):
-- OSError: ConnectionError, TimeoutError, and ToolUnavailable below (an MCP tool is down).
+- OSError: ConnectionError, TimeoutError.
 - psycopg.OperationalError: Postgres refuses the connection (psycopg_pool.PoolTimeout is one).
   NOT psycopg.Error: that includes ProgrammingError (bad SQL, a missing table) = a bug.
 - neo4j ServiceUnavailable: Neo4j is down (a DriverError, not an OSError).
-- httpx.HTTPError, McpError: what an MCP client raises; the installed client wraps them in an
-  ExceptionGroup, so MCP adapters call app.adapters.mcp_client.call_tool, which unwraps it
-  into ToolUnavailable.
 - McpUnavailable (app/platform/mcp_clients.py, Platform's client, S3b): the MCP server could
   not be reached or did not answer in time. A RuntimeError, NOT an OSError: listed by name.
   McpToolError (the server answered isError: a wrong call) is NOT here: that is a bug, and
   McpProcurement.execute already turns it into ValueError.
 A REFUSAL (ActionResult success=False) is not an exception at all: see refusal_reason.
+S3b: ONE MCP client, Platform's (it wraps the mcp/httpx errors itself): our own client and its
+ToolUnavailable are gone, and so are httpx.HTTPError and McpError here.
+
+RISK_FEED_ERRORS: the risk feed is a READ, so its failure is not a Retry but "risk UNKNOWN"
+(never "no risk"): the server is down, it answered an error (the third-party service behind
+it is down), or an alert does not validate as RiskAlert. Anything else is a bug.
 """
 
 from __future__ import annotations
 
-import httpx
 import psycopg
-from mcp.shared.exceptions import McpError
 from neo4j.exceptions import ServiceUnavailable
+from pydantic import ValidationError
 
 from app.contracts import BridgeError
-from app.platform.mcp_clients import McpUnavailable
-
-
-class ToolUnavailable(ConnectionError):
-    """A tool's service did not answer (e.g. an MCP server is down). An OSError: a Retry."""
-
-    def __init__(self, message: str, *, hint: str | None = None) -> None:
-        super().__init__(message if hint is None else f"{message} Hint: {hint}")
-        self.hint = hint
-
+from app.platform.mcp_clients import McpToolError, McpUnavailable
 
 TOOL_ERRORS: tuple[type[Exception], ...] = (
     OSError,
     psycopg.OperationalError,
     ServiceUnavailable,
-    httpx.HTTPError,
-    McpError,
     McpUnavailable,
 )
 
@@ -53,12 +44,21 @@ class RiskFeedUnavailable(RuntimeError):
     """The external risk feed did not answer (or answered something invalid).
 
     Not a Retry: the case goes on and shows the risk as UNKNOWN, never as 'no risk'. A RiskFeed
-    adapter raises this for its own transport errors only; a bug in it goes up unchanged.
+    may raise this for its own transport errors; Platform's McpRiskFeed raises the MCP errors
+    listed in RISK_FEED_ERRORS instead. A bug goes up unchanged.
     """
 
     def __init__(self, message: str, *, hint: str | None = None) -> None:
         super().__init__(message if hint is None else f"{message} Hint: {hint}")
         self.hint = hint
+
+
+RISK_FEED_ERRORS: tuple[type[Exception], ...] = (
+    RiskFeedUnavailable,
+    McpUnavailable,
+    McpToolError,
+    ValidationError,
+)
 
 
 def failed_reason(exc: BaseException) -> str:

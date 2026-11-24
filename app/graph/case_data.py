@@ -45,7 +45,7 @@ from app.domain.calc import (
 )
 from app.domain.checks import EXTERNAL_INFO, ChallengeContext
 from app.domain.options import OptionInputs, TopCustomerCover, protect_top_customers
-from app.graph.errors import RiskFeedUnavailable
+from app.graph.errors import RISK_FEED_ERRORS
 from app.graph.policies import Policies
 
 logger = logging.getLogger(__name__)
@@ -84,8 +84,8 @@ def read_alerts(risk: RiskFeed, region: str | None) -> tuple[tuple[RiskAlert, ..
         return (), "External risk: the delayed supplier's upstream has no known country"
     try:
         alerts = tuple(risk.alerts(region=region))
-    except RiskFeedUnavailable as exc:
-        logger.warning("risk feed unavailable for %s: %s", region, exc)
+    except RISK_FEED_ERRORS as exc:  # the type only in the log: an MCP error may quote the feed
+        logger.warning("risk feed unavailable for %s: %s", region, type(exc).__name__)
         return None, f"External risk for {region}: UNKNOWN (feed unavailable), not 'no risk'"
     worst = ", ".join(f"{a.severity} {a.topic}" for a in alerts) or "no alert"
     return alerts, f"External risk for {region}: {worst}"

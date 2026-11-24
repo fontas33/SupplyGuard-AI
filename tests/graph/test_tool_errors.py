@@ -13,7 +13,6 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from markers import needs_support_data
 
-from app.adapters.mcp_client import call_tool
 from app.adapters.tools import fake_tools
 from app.config import checkpoint_serializer
 from app.contracts import (
@@ -26,7 +25,7 @@ from app.contracts import (
 )
 from app.fakes import FakeProcurement, load_users
 from app.graph.bridge import WorkflowBridge
-from app.graph.errors import TOOL_ERRORS, ToolUnavailable
+from app.graph.errors import TOOL_ERRORS
 from app.platform.case_store import PostgresCaseStore
 from app.platform.mcp_clients import McpProcurement, McpToolError, McpUnavailable
 from graph.helpers import ATLAS_12, extract
@@ -76,13 +75,6 @@ def test_neo4j_down_is_a_tool_error() -> None:
         Neo4jGraphTools(driver=driver).products_using("MC-17")
     assert isinstance(info.value, TOOL_ERRORS) and not isinstance(info.value, OSError)
     driver.close()
-
-
-def test_mcp_server_down_is_a_tool_error() -> None:
-    with pytest.raises(ToolUnavailable) as info:
-        call_tool(f"http://127.0.0.1:{closed_port()}/mcp", "any_tool", {}, timeout=5)
-    assert isinstance(info.value, TOOL_ERRORS)
-    assert info.value.__cause__ is not None  # the ExceptionGroup of the client is kept
 
 
 def test_procurement_mcp_down_is_a_tool_error() -> None:
@@ -149,15 +141,21 @@ def _plan() -> list[ProcurementAction]:
     return mc17_plan_1()[0]
 
 
-def test_a_bug_in_the_mcp_call_is_not_a_tool_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.adapters import mcp_client
+@pytest.mark.xfail(
+    strict=True,
+    raises=McpUnavailable,
+    reason="Platform (#16): McpCaller._run catches BaseException, so a bug inside the client "
+    "becomes McpUnavailable (a Retry). Goes green when it catches only transport errors.",
+)
+def test_a_bug_in_the_mcp_client_is_not_a_tool_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.platform.mcp_clients import McpCaller
 
-    async def broken(url: str, tool: str, arguments: dict[str, Any]) -> Any:
+    async def broken(self: McpCaller, tool: str | None, arguments: Any) -> Any:
         raise KeyError("structuredContent")
 
-    monkeypatch.setattr(mcp_client, "_call", broken)
+    monkeypatch.setattr(McpCaller, "_session", broken)
     with pytest.raises(KeyError):
-        call_tool("http://unused/mcp", "t", {}, timeout=5)
+        McpProcurement("http://unused/mcp").get_inventory("MC-17")
 
 
 # --- in the graph: the service closes during execute -> Retry, the approval kept ------------

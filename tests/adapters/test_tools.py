@@ -5,12 +5,11 @@ from typing import Any
 
 import pytest
 
-from app.adapters.risk import McpRiskFeed
 from app.adapters.tools import ALL_PARTS, ToolBundle, fake_tools, real_tools
 from app.adapters.upstream import Neo4jUpstreamRegions
 from app.knowledge.memory import PgVectorCaseMemory
 from app.platform.case_store import PostgresCaseStore
-from app.platform.mcp_clients import McpProcurement
+from app.platform.mcp_clients import McpProcurement, McpRiskFeed
 
 
 def _never_connect() -> Any:
