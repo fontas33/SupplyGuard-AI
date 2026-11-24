@@ -697,6 +697,7 @@ class _FakeCase:
     question: Question | None = None
     approval: Approval | None = None
     done: Done | None = None
+    committed_eur: Decimal = Decimal("0.00")  # approved/executed so far; no card after execution
 
 
 @dataclass
@@ -883,13 +884,14 @@ class FakeBridge:
         plan, option, impact = mc17_plan_1(self.data_dir)
         actions = actions if actions is not None else plan
         option = option.model_copy(update={"actions": actions})
-        digest = payload_hash(actions)
+        digest = payload_hash(case_id=case_id, actions=actions)
         card = ApprovalRequest(
             case_id=case_id,
             option_id=option.option_id,
             actions=actions,
             total_cost_eur=option.recovery_cost_eur,
             spending_cap_eur=Decimal("75000"),
+            committed_eur=state.committed_eur,
             required_roles=_PLAN_1_ROLES,
             evidence_ids=["DOC-CON-S004-v1", "structured/inventory.csv"],
             payload_hash=digest,

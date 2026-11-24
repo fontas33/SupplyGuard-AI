@@ -48,6 +48,7 @@ from app.contracts import (
     StockTransfer,
     UserContext,
     certification_valid,
+    finding_from_evidence,
     make_idempotency_key,
     payload_hash,
 )
@@ -144,15 +145,20 @@ def test_bom_lines_mc17_carry_the_qty_per_unit() -> None:
     assert {b.component_id for b in lines} == {"MC-17"}  # exact, not MC-170..179
 
 
-def test_bom_lines_match_the_erp_bom_csv() -> None:
+def test_whole_bom_of_the_graph_matches_the_erp_bom_csv() -> None:
+    # Every line, not only MC-17: graph USED_IN (Neo4j seed) vs ERP bill_of_materials.csv.
     from_csv = sorted(
         (r["product_id"], r["component_id"], int(r["qty_per_unit"]))
         for r in read_csv(SUPPORT_DATA, "structured/bill_of_materials.csv")
-        if r["component_id"] == "MC-17"
     )
-    from_graph = [
-        (b.product_id, b.component_id, b.qty_per_unit) for b in FakeGraph().bom_lines("MC-17")
-    ]
+    graph = FakeGraph()
+    components = sorted({r[":START_ID(Component)"] for r in graph.used_in})
+    from_graph = sorted(
+        (b.product_id, b.component_id, b.qty_per_unit)
+        for c in components
+        for b in graph.bom_lines(c)
+    )
+    assert len(from_csv) == 616  # guard: the whole BOM, not a filtered part
     assert from_graph == from_csv
 
 
@@ -255,6 +261,19 @@ def test_only_the_helios_price_notice_is_flagged_as_injection(
     hits = retriever.search("Helios price update", users["u-pm-01"], k=3)
     helios = next(e for e in hits if e.source_id == "DOC-NOT-HELIOS-PRICE")
     assert helios.suspected_injection
+
+
+def test_flagged_evidence_gives_a_security_finding(
+    retriever: FakeRetriever, users: dict[str, UserContext]
+) -> None:
+    hits = retriever.search("Helios price update", users["u-pm-01"], k=3)
+    findings = [f for e in hits if (f := finding_from_evidence(e)) is not None]
+    assert [(f.source_id, f.kind, f.action_taken) for f in findings] == [
+        ("DOC-NOT-HELIOS-PRICE", "prompt_injection", "ignored and reported")
+    ]
+    assert 0 < len(findings[0].excerpt) <= 200
+    clean = [e for e in hits if not e.suspected_injection]
+    assert clean and all(finding_from_evidence(e) is None for e in clean)  # guard: not all flagged
 
 
 def test_case_memory_finds_a_similar_case() -> None:
@@ -386,7 +405,8 @@ def test_bridge_mc17_happy_path(users: dict[str, UserContext]) -> None:
     card = bridge.answer(pm, "CASE-1", {"supplier_id": "S001"})
     assert isinstance(card, Approval)
     assert card.card.total_cost_eur == Decimal("30378.00")
-    assert card.card.payload_hash == payload_hash(card.card.actions)
+    assert card.card.committed_eur == Decimal("0.00")  # first card: nothing committed yet
+    assert card.card.payload_hash == payload_hash(case_id="CASE-1", actions=card.card.actions)
 
     coordinator = users["u-ic-01"]  # sees every case, but is not the approver PM
     refused = bridge.decide(coordinator, "CASE-1", approve(card, coordinator))

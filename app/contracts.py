@@ -430,6 +430,38 @@ class Evidence(BaseModel):
     suspected_injection: bool = False  # reported to the user, never followed
 
 
+SecurityKind = Literal["prompt_injection", "unauthorized_request", "data_quality"]
+EXCERPT_MAX = 200
+
+
+class SecurityFinding(BaseModel):
+    """Something the system refused to follow or trust, shown to the user and kept in the
+    state. The text it quotes is DATA, never an instruction."""
+
+    source_id: str  # "user_message", "DOC-NOT-HELIOS-PRICE", "tool:<name>"
+    kind: SecurityKind
+    excerpt: str = Field(max_length=EXCERPT_MAX)  # short quote, never the whole document
+    action_taken: str = "ignored and reported"
+
+
+def short_excerpt(text: str, limit: int = EXCERPT_MAX) -> str:
+    """One line, at most `limit` characters (ends with '...' when cut)."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 3].rstrip() + "..."
+
+
+def finding_from_evidence(evidence: Evidence) -> SecurityFinding | None:
+    """A prompt_injection finding for flagged evidence, else None. Real and fake retriever
+    results both go through this one function."""
+    if not evidence.suspected_injection:
+        return None
+    return SecurityFinding(
+        source_id=evidence.source_id,
+        kind="prompt_injection",
+        excerpt=short_excerpt(evidence.excerpt),
+    )
+
+
 class Conflict(BaseModel):
     topic: str  # "Atlas delay days"
     values: dict[str, str]  # evidence_id -> value
@@ -514,16 +546,21 @@ ProcurementAction = Annotated[
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def payload_hash(actions: Sequence[ProcurementAction]) -> str:
-    """The ONE place that hashes an approval payload: sha256 of canonical JSON of the actions.
+def payload_hash(*, case_id: str, actions: Sequence[ProcurementAction]) -> str:
+    """The ONE place that hashes an approval payload: sha256 of the canonical JSON
+    {"case_id": ..., "actions": [...]}.
 
-    Canonical = sorted keys, no spaces, money already normalized (Money). No timestamps or
-    ids that change between runs, so the same plan gives the same hash after a restart
+    The case_id is inside, so the same plan in two cases gives two hashes: an approval of one
+    case can never be replayed on another (RT-05). Keyword-only, so the two arguments cannot be
+    swapped. Canonical = sorted keys, no spaces, money already normalized (Money). No timestamps
+    or ids that change between runs, so the same plan gives the same hash after a restart
     (EV-0086). The order of the actions is part of the payload.
     """
+    if not case_id.strip():
+        raise ValueError("payload_hash needs the case_id: an approval is bound to one case")
     if not actions:
         raise ValueError("payload_hash needs at least one action: an empty plan is never approved")
-    raw = [action.model_dump(mode="json") for action in actions]
+    raw = {"case_id": case_id, "actions": [action.model_dump(mode="json") for action in actions]}
     canonical = json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -538,7 +575,8 @@ def make_idempotency_key(case_id: str, approved_hash: str, step: int) -> str:
         raise ValueError("case_id is empty: the idempotency key needs the case (thread) id")
     if not _SHA256.fullmatch(approved_hash):
         raise ValueError(
-            f"approved_hash {approved_hash!r} is not a sha256 hex digest: pass payload_hash(...)"
+            f"approved_hash {approved_hash!r} is not a sha256 hex digest: "
+            "pass payload_hash(case_id=..., actions=...)"
         )
     if isinstance(step, bool) or step < 0:
         raise ValueError(f"step must be the action index (int >= 0), got {step!r}")
@@ -578,7 +616,11 @@ class ClarificationRequest(BaseModel):
 
 
 class ApprovalRequest(BaseModel):
-    """The approval card. The decision must return payload_hash unchanged."""
+    """The approval card. The decision must return payload_hash unchanged.
+
+    The spending cap is checked on committed_eur + total_cost_eur, never on total_cost_eur
+    alone: otherwise a case could pass the cap in several small approvals (RT-07).
+    """
 
     kind: Literal["approval"] = "approval"
     case_id: str
@@ -586,6 +628,10 @@ class ApprovalRequest(BaseModel):
     actions: list[ProcurementAction]
     total_cost_eur: Money
     spending_cap_eur: Money
+    committed_eur: Money = Field(
+        Decimal("0.00"),
+        description="Amount already approved/executed in this case (0 on the first card)",
+    )
     required_roles: list[Role]  # from the policies.json tiers, in approval order
     approvals_so_far: list[str] = Field(default_factory=list)  # user_ids, same payload_hash
     warnings: list[ChallengeFinding] = Field(default_factory=list)
@@ -690,6 +736,8 @@ class IncidentState(TypedDict, total=False):
     report: IncidentReport | None
     # operator.add APPENDS: a node returns ONLY its new step(s), never old list + new (doubles).
     trace: Annotated[list[TraceStep], operator.add]
+    # Same rule as trace: a node returns ONLY its new finding(s).
+    security_findings: Annotated[list[SecurityFinding], operator.add]
 
 
 # ---------------------------------------------------------------------------
@@ -721,7 +769,11 @@ class ProcurementTools(Protocol):
         ...
 
     def get_customer_orders(self, product_id: str, due_before: date) -> list[CustomerOrderRow]:
-        """Orders of the product with due_date <= due_before (INCLUSIVE), every status."""
+        """Orders of the product with due_date <= due_before (INCLUSIVE), every status.
+
+        The rows carry finance-confidential penalty rates (DOC-PRO-10, DOC-FIN-01): they never go
+        as they are into a model, the trace or an answer (RT-09). Only computed results,
+        filtered by the user's scope, leave the calc."""
         ...
 
     def get_production_schedule(self, product_id: str) -> list[ProductionScheduleRow]:
