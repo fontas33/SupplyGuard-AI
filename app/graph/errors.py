@@ -76,6 +76,16 @@ def refusal_reason(step: int, op: str, message: str) -> str:
     )
 
 
+def gate_reason(exc: Exception) -> str:
+    """ONE text for the LAST gate (authorize_execution) stopping a write: the approvals do not
+    match this card any more, or a policy (stock, certificate, cap) fails NOW. Block, not Retry:
+    nothing was sent, and the same plan would be stopped again; the case needs a new plan."""
+    return (
+        f"Blocked before any write by the last gate ({type(exc).__name__}): {exc}. "
+        "Nothing was sent to the procurement system. Not a Retry: the case needs a new plan."
+    )
+
+
 def internal_error(case_id: str, exc: BaseException) -> BridgeError:
     """ONE text for a bug in WorkflowBridge and FakeBridge (the UI sees the same in both)."""
     return BridgeError(

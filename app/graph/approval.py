@@ -167,6 +167,7 @@ class ApproveNode:
             "last_decision": "approve",
             "approval": card.model_copy(update={"approvals_so_far": approvals, "error": None}),
             "approvers": approvals,
+            "decisions": [*state.get("decisions", []), decision],
             "approved_hash": card.payload_hash,
             "trace": [
                 TraceStep(

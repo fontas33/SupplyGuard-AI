@@ -539,7 +539,12 @@ class ChallengeNode:
             checked.card,
         )
         after_change = state.get("last_decision") == "change"
-        reset: dict[str, Any] = {"approvers": [], "approved_hash": None, "last_decision": None}
+        reset: dict[str, Any] = {
+            "approvers": [],
+            "decisions": [],
+            "approved_hash": None,
+            "last_decision": None,
+        }
         if blocks and not after_change:
             reason = "Plan blocked by the challenge: " + "; ".join(blocks)
             return {

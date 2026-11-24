@@ -83,17 +83,23 @@ from app.contracts import (
     can_see_document,
     certification_valid,
     looks_like_injection,
-    make_idempotency_key,
     match_suppliers,
 )
 from app.domain.calc import approval_tier
 from app.domain.options import build_options
 from app.graph.case_data import collect_case_data
 from app.graph.change import PlanChangeError, apply_change
-from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error, refusal_reason
+from app.graph.errors import (
+    TOOL_ERRORS,
+    failed_reason,
+    gate_reason,
+    internal_error,
+    refusal_reason,
+)
 from app.graph.plan import CaseReader, check_plan
 from app.graph.policies import load_policies
 from app.graph.scope import case_not_available, visible_impact
+from app.guardrails.approval import ApprovalRequired, NotApprovable, authorize_execution
 
 ROOT = Path(__file__).resolve().parents[1]
 logger = logging.getLogger(__name__)
@@ -671,6 +677,7 @@ class _FakeCase:
     retry: Retry | None = None
     done: Done | None = None
     approved_by: list[str] = field(default_factory=list)
+    decisions: list[ApprovalDecision] = field(default_factory=list)  # of THIS card (last gate)
     results: list[ActionResult] = field(default_factory=list)  # last run, in step order
     committed_eur: Decimal = Decimal("0.00")  # approved/executed so far; no card after execution
 
@@ -782,6 +789,8 @@ class FakeBridge:
             )
             return _shown(user, state.approval)
         self.store.record_approval(case_id, decision)
+        if decision.decision == "approve":
+            state.decisions.append(decision)
         state.trace.append(TraceStep(node="approve", summary=decision.decision, actor=user.user_id))
         if decision.decision == "reject":
             return self._finish(case_id, "rejected", "Rejected: nothing was executed.", [])
@@ -882,6 +891,7 @@ class FakeBridge:
             evidence_ids=["DOC-CON-S004-v1", "structured/inventory.csv"],
         )
         card = checked.card
+        state.decisions = []  # a new card: its approvals start again, as in the graph
         self.store.save_card(card)  # as the graph's challenge: the MCP executes stored cards only
         state.status = "approval"
         state.approval = Approval(
@@ -897,15 +907,24 @@ class FakeBridge:
         state = self._case(case_id)
         assert state.approval is not None and self.procurement is not None
         card = state.approval.card
+        case = mc17_case(case_id, state.user.user_id, self.data_dir)
+        try:  # the SAME last gate as the graph's execute: block, never Retry
+            writes = authorize_execution(
+                card, card.actions, state.decisions, affected_supplier_id=case.supplier_id
+            )
+        except (ApprovalRequired, NotApprovable) as exc:
+            state.trace.append(TraceStep(node="execute", summary="Blocked: no Retry"))
+            return self._finish(case_id, "failed", gate_reason(exc), [])
         results: list[ActionResult] = []
         error: str | None = None
-        for step, action in enumerate(card.actions):
+        for step, write in enumerate(writes):
+            action = write.action
             try:
                 result = self.procurement.execute(
                     action,
-                    approval_id=card.payload_hash,
-                    idempotency_key=make_idempotency_key(case_id, card.payload_hash, step),
-                    approved_by=state.approved_by,
+                    approval_id=write.approval_id,
+                    idempotency_key=write.idempotency_key,
+                    approved_by=write.approved_by,
                 )
             except TOOL_ERRORS as exc:  # temporary: Retry
                 error = f"step {step} ({action.op}): {type(exc).__name__}: {exc}"

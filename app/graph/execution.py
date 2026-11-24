@@ -8,6 +8,10 @@ already_executed=True, nothing runs twice. A REFUSED step (success=False: the pr
 checks the stored card, the approvals, the cap, the stock) ends the case as failed with the
 server's reason: the same request would be refused again, so no Retry (S3b choice A). A bug
 (TypeError, KeyError) is not a tool error: it goes up unchanged (a retry would only repeat it).
+
+Before the first write of every run, the LAST gate (Quality's authorize_execution) re-checks the
+real decisions against this card's hash and the policies NOW; every write then sends exactly the
+AuthorizedWrite it returned. If it says no, nothing is sent and the case ends blocked (no Retry).
 """
 
 from __future__ import annotations
@@ -23,17 +27,23 @@ from pydantic import BaseModel, ValidationError
 
 from app.contracts import (
     ActionResult,
+    ApprovalDecision,
     ApprovalRequest,
     AuditEvent,
     CaseStore,
     ProcurementTools,
     TraceStep,
     UserContext,
-    make_idempotency_key,
 )
-from app.graph.errors import TOOL_ERRORS, refusal_reason
+from app.graph.errors import TOOL_ERRORS, gate_reason, refusal_reason
 from app.graph.plan import action_line
 from app.graph.routes import approval_complete
+from app.guardrails.approval import (
+    ApprovalRequired,
+    AuthorizedWrite,
+    NotApprovable,
+    authorize_execution,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,16 +73,23 @@ class ExecuteNode:
                 "Hint: only route_after_approve may lead here."
             )
         approved_hash: str = state["approved_hash"]
-        approvers: list[str] = list(state["approvers"])
+        writes = self._authorize(state, card, case_id)
+        if isinstance(writes, str):
+            blocked = TraceStep(node="execute", summary="Blocked: no Retry", reason=writes)
+            return {"execution_error": None, "ending": "blocked", "ending_reason": writes,
+                    "trace": [blocked]}  # fmt: skip
         results: list[ActionResult] = []
         steps: list[TraceStep] = []
         error: str | None = None
-        for step, action in enumerate(card.actions):
+        for step, write in enumerate(writes):
+            action = write.action
             line = action_line(step, action)
-            key = make_idempotency_key(case_id, approved_hash, step)
             try:
                 result = self.procurement.execute(
-                    action, approval_id=approved_hash, idempotency_key=key, approved_by=approvers
+                    action,
+                    approval_id=write.approval_id,
+                    idempotency_key=write.idempotency_key,
+                    approved_by=write.approved_by,
                 )
             except TOOL_ERRORS as exc:
                 logger.exception("execute: %s step %s: tool error", case_id, step)
@@ -129,6 +146,40 @@ class ExecuteNode:
             "ending_reason": f"All {len(results)} approved actions executed.",
             "trace": steps,
         }
+
+    def _authorize(
+        self, state: Mapping[str, Any], card: ApprovalRequest, case_id: str
+    ) -> list[AuthorizedWrite] | str:
+        """The last gate, once per run before the first write. The writes, or why not (text).
+
+        Stock: the snapshot the card was approved on (stock=None), NOT the live stock. After a
+        crash or a Retry, steps of THIS plan may already have run and moved the live stock (a
+        kill -9 inside execute leaves no results in the checkpoint), so a live re-check would
+        block our own plan. The live stock and "already executed" are the procurement MCP's job
+        (its dry-run before the first write, its idempotency keys): the second key is there.
+        """
+        decisions: list[ApprovalDecision] = list(state.get("decisions", []))
+        try:
+            return authorize_execution(
+                card,
+                card.actions,
+                decisions,
+                affected_supplier_id=state["case"].supplier_id,
+                stock=None,
+            )
+        except (ApprovalRequired, NotApprovable) as exc:
+            reason = gate_reason(exc)
+            logger.warning("execute: %s blocked by the last gate: %s", case_id, type(exc).__name__)
+            audit = AuditEvent(
+                case_id=case_id,
+                actor="system",
+                event="action_failed",
+                payload_hash=card.payload_hash,
+                detail=reason,
+                at=datetime.now(UTC),
+            )
+            self.store.record_audit(audit)
+            return reason
 
     def _mark_waiting(self, case_id: str) -> None:
         self.store.set_status(case_id, "waiting", waiting_for="execution")
