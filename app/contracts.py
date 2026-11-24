@@ -761,7 +761,11 @@ class ProcurementTools(Protocol):
         ...
 
     def get_customer_orders(self, product_id: str, due_before: date) -> list[CustomerOrderRow]:
-        """Orders of the product with due_date <= due_before (INCLUSIVE), every status."""
+        """Orders of the product with due_date <= due_before (INCLUSIVE), every status.
+
+        The rows carry finance-confidential penalty rates (DOC-PRO-10, DOC-FIN-01): they never go
+        as they are into a model, the trace or an answer (RT-09). Only computed results,
+        filtered by the user's scope, leave the calc."""
         ...
 
     def get_production_schedule(self, product_id: str) -> list[ProductionScheduleRow]:
