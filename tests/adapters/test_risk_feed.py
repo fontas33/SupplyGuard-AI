@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from adapters.mcp_processes import external_service, free_port, mcp_server
+from app.adapters import mcp_client
 from app.adapters.risk import McpRiskFeed
 from app.contracts import RiskFeed
 from app.fakes import FakeRiskFeed
@@ -60,12 +61,14 @@ def test_third_party_service_down_is_unknown_not_empty() -> None:
 def _answer(
     monkeypatch: pytest.MonkeyPatch, result: Any = None, error: Exception | None = None
 ) -> McpRiskFeed:
-    async def call(self: McpRiskFeed, region: str | None) -> Any:
+    """Stub the MCP session (app.adapters.mcp_client._call): no server needed."""
+
+    async def call(url: str, tool: str, arguments: dict[str, Any]) -> Any:
         if error is not None:
             raise error
         return result
 
-    monkeypatch.setattr(McpRiskFeed, "_call", call)
+    monkeypatch.setattr(mcp_client, "_call", call)
     return McpRiskFeed("http://unused/mcp")
 
 

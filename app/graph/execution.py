@@ -11,7 +11,7 @@ error: it goes up unchanged (a retry would only repeat it).
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -76,16 +76,15 @@ class ExecuteNode:
                 logger.exception("execute: %s step %s: tool error", case_id, step)
                 error = f"step {step + 1} ({action.op}): {type(exc).__name__}: {exc}"
                 steps.append(TraceStep(node="execute", summary=f"Not executed: {line}: {error}"))
-                self.store.record_audit(
-                    AuditEvent(
-                        case_id=case_id,
-                        actor="system",
-                        event="action_failed",
-                        payload_hash=approved_hash,
-                        detail=f"{line}: {type(exc).__name__} (tool error, waiting for Retry)",
-                        at=datetime.now(UTC),
-                    )
+                failed = AuditEvent(
+                    case_id=case_id,
+                    actor="system",
+                    event="action_failed",
+                    payload_hash=approved_hash,
+                    detail=f"{line}: {type(exc).__name__} (tool error, waiting for Retry)",
+                    at=datetime.now(UTC),
                 )
+                self._best_effort(case_id, self.store.record_audit, failed)
                 break
             results.append(result)
             steps.append(executed_step(step, line, result))
@@ -104,7 +103,7 @@ class ExecuteNode:
                 error = f"step {step + 1} ({action.op}): {result.message}"
                 break
         if error is not None:
-            self.store.set_status(case_id, "waiting", waiting_for="execution")
+            self._best_effort(case_id, self._mark_waiting, case_id)
             return {"results": results, "execution_error": error, "trace": steps}
         committed = Decimal(state.get("committed_eur", Decimal("0"))) + card.total_cost_eur
         self.store.set_status(case_id, "executed")
@@ -117,6 +116,19 @@ class ExecuteNode:
             "ending_reason": f"All {len(results)} approved actions executed.",
             "trace": steps,
         }
+
+    def _mark_waiting(self, case_id: str) -> None:
+        self.store.set_status(case_id, "waiting", waiting_for="execution")
+
+    @staticmethod
+    def _best_effort(case_id: str, write: Callable[..., None], *args: Any) -> None:
+        """A store write on the tool-error path (rule 98): the store may live on the SAME
+        database that just failed. Its own failure is logged, never hides the Retry: the
+        checkpoint (approval, error) is what the Retry needs."""
+        try:
+            write(*args)
+        except TOOL_ERRORS:
+            logger.exception("execute: %s: case store write failed too (service down?)", case_id)
 
 
 class RetryAnswer(BaseModel):
