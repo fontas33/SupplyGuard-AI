@@ -59,10 +59,14 @@ def plan_1(
 
 # --- payload hash ---------------------------------------------------------------------------
 
+CASE = "CASE-1"
+
 
 def test_same_plan_gives_the_same_hash() -> None:
     """Two separate builds of the same plan (e.g. before and after a restart, EV-0086)."""
-    assert payload_hash(plan_1()) == payload_hash(plan_1())
+    assert payload_hash(case_id=CASE, actions=plan_1()) == payload_hash(
+        case_id=CASE, actions=plan_1()
+    )
 
 
 def test_key_order_of_the_incoming_json_does_not_change_the_hash() -> None:
@@ -74,11 +78,13 @@ def test_key_order_of_the_incoming_json_does_not_change_the_hash() -> None:
     )
     a = ACTIONS.validate_json(f"[{forward}]")
     b = ACTIONS.validate_json(f"[{backward}]")
-    assert payload_hash(a) == payload_hash(b)
+    assert payload_hash(case_id=CASE, actions=a) == payload_hash(case_id=CASE, actions=b)
 
 
 def test_9_8_and_9_80_are_the_same_amount_and_the_same_hash() -> None:
-    assert payload_hash(plan_1(price="9.8")) == payload_hash(plan_1(price="9.80"))
+    assert payload_hash(case_id=CASE, actions=plan_1(price="9.8")) == payload_hash(
+        case_id=CASE, actions=plan_1(price="9.80")
+    )
     assert (
         CreatePO.model_validate(
             {
@@ -104,12 +110,27 @@ def test_9_8_and_9_80_are_the_same_amount_and_the_same_hash() -> None:
     ],
 )
 def test_any_change_of_the_payload_gives_a_new_hash(changed: list[ProcurementAction]) -> None:
-    assert payload_hash(changed) != payload_hash(plan_1())
+    assert payload_hash(case_id=CASE, actions=changed) != payload_hash(
+        case_id=CASE, actions=plan_1()
+    )
+
+
+def test_same_plan_in_another_case_gives_another_hash() -> None:
+    # RT-05: an approval of CASE-1 must not be replayable on CASE-2 with the same plan.
+    assert payload_hash(case_id="CASE-1", actions=plan_1()) != payload_hash(
+        case_id="CASE-2", actions=plan_1()
+    )
+
+
+@pytest.mark.parametrize("case_id", ["", "   "])
+def test_an_empty_case_id_has_no_hash(case_id: str) -> None:
+    with pytest.raises(ValueError, match="needs the case_id"):
+        payload_hash(case_id=case_id, actions=plan_1())
 
 
 def test_an_empty_plan_has_no_hash() -> None:
     with pytest.raises(ValueError, match="at least one action"):
-        payload_hash([])
+        payload_hash(case_id=CASE, actions=[])
 
 
 def test_a_third_decimal_is_refused_not_rounded() -> None:
@@ -121,7 +142,7 @@ def test_a_third_decimal_is_refused_not_rounded() -> None:
 
 
 def test_idempotency_key_is_case_hash12_step() -> None:
-    digest = payload_hash(plan_1())
+    digest = payload_hash(case_id=CASE, actions=plan_1())
     assert make_idempotency_key("CASE-1", digest, 3) == f"CASE-1:{digest[:12]}:3"
 
 
@@ -145,7 +166,9 @@ def test_idempotency_key_fails_early(case_id: str, digest: str, step: int, messa
 def test_actions_survive_a_json_round_trip_with_their_types() -> None:
     restored = ACTIONS.validate_json(ACTIONS.dump_json(plan_1()))
     assert [type(a) for a in restored] == [StockTransfer, StockTransfer, ExpeditePO, CreatePO]
-    assert payload_hash(restored) == payload_hash(plan_1())
+    assert payload_hash(case_id=CASE, actions=restored) == payload_hash(
+        case_id=CASE, actions=plan_1()
+    )
 
 
 def test_an_action_without_op_is_refused_not_guessed() -> None:
@@ -165,13 +188,13 @@ def test_approval_card_survives_the_checkpoint_serializer() -> None:
         total_cost_eur=Decimal("30378"),
         spending_cap_eur=Decimal("75000"),
         required_roles=[Role.PROCUREMENT_MANAGER, Role.FINANCE_CONTROLLER],
-        payload_hash=payload_hash(actions),
+        payload_hash=payload_hash(case_id=CASE, actions=actions),
         preview="4 actions",
     )
     serde = checkpoint_serializer()
     restored = serde.loads_typed(serde.dumps_typed(card))
     assert restored == card
-    assert payload_hash(restored.actions) == card.payload_hash
+    assert payload_hash(case_id=CASE, actions=restored.actions) == card.payload_hash
 
 
 def test_an_op_with_the_fields_of_another_op_is_refused() -> None:
@@ -312,7 +335,7 @@ def test_approval_outcome_round_trip() -> None:
             total_cost_eur=Decimal("30378"),
             spending_cap_eur=Decimal("75000"),
             required_roles=[Role.PROCUREMENT_MANAGER],
-            payload_hash=payload_hash(actions),
+            payload_hash=payload_hash(case_id=CASE, actions=actions),
             preview="",
         ),
         option=RecoveryOption(

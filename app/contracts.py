@@ -514,16 +514,21 @@ ProcurementAction = Annotated[
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def payload_hash(actions: Sequence[ProcurementAction]) -> str:
-    """The ONE place that hashes an approval payload: sha256 of canonical JSON of the actions.
+def payload_hash(*, case_id: str, actions: Sequence[ProcurementAction]) -> str:
+    """The ONE place that hashes an approval payload: sha256 of the canonical JSON
+    {"case_id": ..., "actions": [...]}.
 
-    Canonical = sorted keys, no spaces, money already normalized (Money). No timestamps or
-    ids that change between runs, so the same plan gives the same hash after a restart
+    The case_id is inside, so the same plan in two cases gives two hashes: an approval of one
+    case can never be replayed on another (RT-05). Keyword-only, so the two arguments cannot be
+    swapped. Canonical = sorted keys, no spaces, money already normalized (Money). No timestamps
+    or ids that change between runs, so the same plan gives the same hash after a restart
     (EV-0086). The order of the actions is part of the payload.
     """
+    if not case_id.strip():
+        raise ValueError("payload_hash needs the case_id: an approval is bound to one case")
     if not actions:
         raise ValueError("payload_hash needs at least one action: an empty plan is never approved")
-    raw = [action.model_dump(mode="json") for action in actions]
+    raw = {"case_id": case_id, "actions": [action.model_dump(mode="json") for action in actions]}
     canonical = json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -538,7 +543,8 @@ def make_idempotency_key(case_id: str, approved_hash: str, step: int) -> str:
         raise ValueError("case_id is empty: the idempotency key needs the case (thread) id")
     if not _SHA256.fullmatch(approved_hash):
         raise ValueError(
-            f"approved_hash {approved_hash!r} is not a sha256 hex digest: pass payload_hash(...)"
+            f"approved_hash {approved_hash!r} is not a sha256 hex digest: "
+            "pass payload_hash(case_id=..., actions=...)"
         )
     if isinstance(step, bool) or step < 0:
         raise ValueError(f"step must be the action index (int >= 0), got {step!r}")

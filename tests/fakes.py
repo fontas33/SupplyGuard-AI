@@ -883,7 +883,7 @@ class FakeBridge:
         plan, option, impact = mc17_plan_1(self.data_dir)
         actions = actions if actions is not None else plan
         option = option.model_copy(update={"actions": actions})
-        digest = payload_hash(actions)
+        digest = payload_hash(case_id=case_id, actions=actions)
         card = ApprovalRequest(
             case_id=case_id,
             option_id=option.option_id,
