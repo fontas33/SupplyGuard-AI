@@ -8,10 +8,19 @@ it. No service is contacted: each class is built with a stand-in connection that
 from typing import Any
 
 from app.adapters.procurement import PostgresProcurementTools
-from app.contracts import DocumentRetriever, GraphTools, InventoryTools, ProcurementTools
+from app.contracts import (
+    CaseMemory,
+    CaseStore,
+    DocumentRetriever,
+    GraphTools,
+    InventoryTools,
+    ProcurementTools,
+    RiskFeed,
+)
 from app.fakes import FakeProcurement
 from app.knowledge.graph_tools import Neo4jGraphTools
 from app.knowledge.inventory_tools import PostgresInventoryTools
+from app.knowledge.memory import PgVectorCaseMemory
 from app.knowledge.retriever import PgVectorRetriever
 
 
@@ -53,3 +62,29 @@ def test_pgvector_retriever_is_document_retriever() -> None:
 def test_postgres_procurement_tools_is_procurement_tools() -> None:
     tools = PostgresProcurementTools(writer=FakeProcurement(), connect=_never_connect)
     assert accept_procurement(tools) is tools
+
+
+def accept_memory(memory: CaseMemory) -> CaseMemory:
+    return memory
+
+
+def accept_store(store: CaseStore) -> CaseStore:
+    return store
+
+
+def accept_risk(risk: RiskFeed) -> RiskFeed:
+    return risk
+
+
+def test_pgvector_case_memory_is_case_memory() -> None:
+    memory = PgVectorCaseMemory(store=object())
+    assert accept_memory(memory) is memory
+
+
+def test_our_adapters_are_their_protocols() -> None:
+    from app.adapters.case_store import PostgresCaseStore
+    from app.adapters.risk import McpRiskFeed
+
+    store = PostgresCaseStore(connect=_never_connect)
+    risk = McpRiskFeed("http://unused/mcp")
+    assert accept_store(store) is store and accept_risk(risk) is risk

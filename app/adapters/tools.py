@@ -7,8 +7,8 @@ SAYS so: a warning in the log and the part in `simulated`, which the bridge show
 
 Real today: procurement reads (Postgres), inventory (Postgres), graph and upstream regions
 (Neo4j), retriever (pgvector), risk (external-info MCP, S3 step 2), store (our sg_ tables,
-S3 step 4). Still simulated: procurement.execute (no procurement MCP yet; its executed keys
-are kept in Postgres all the same) and memory (PgVectorCaseMemory, PR #12, not on develop).
+S3 step 4), memory (PgVectorCaseMemory, #12). Still simulated: procurement.execute (no
+procurement MCP yet; its executed keys are kept in Postgres all the same).
 """
 
 from __future__ import annotations
@@ -145,6 +145,7 @@ def real_tools() -> ToolBundle:
     from app.adapters.upstream import Neo4jUpstreamRegions
     from app.knowledge.graph_tools import Neo4jGraphTools
     from app.knowledge.inventory_tools import PostgresInventoryTools
+    from app.knowledge.memory import PgVectorCaseMemory
     from app.knowledge.retriever import PgVectorRetriever
 
     return _announce(
@@ -155,9 +156,9 @@ def real_tools() -> ToolBundle:
             retriever=PgVectorRetriever(),
             risk=McpRiskFeed(),
             regions=Neo4jUpstreamRegions(),
-            memory=FakeCaseMemory(),
+            memory=PgVectorCaseMemory(),
             store=PostgresCaseStore(),
-            simulated=frozenset({"procurement.execute", "memory"}),
+            simulated=frozenset({"procurement.execute"}),
         ),
         "real",
     )

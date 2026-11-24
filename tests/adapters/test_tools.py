@@ -12,6 +12,7 @@ from app.adapters.tools import ALL_PARTS, ToolBundle, fake_tools, real_tools
 from app.adapters.upstream import Neo4jUpstreamRegions
 from app.contracts import make_idempotency_key
 from app.fakes import FakeProcurement, mc17_plan_1
+from app.knowledge.memory import PgVectorCaseMemory
 
 
 def _never_connect() -> Any:
@@ -25,8 +26,8 @@ def test_fake_tools_say_that_everything_is_simulated() -> None:
 def test_real_tools_declare_what_is_still_fake(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger="app.adapters.tools"):
         bundle = real_tools()  # nothing connects while building
-    assert bundle.simulated == {"procurement.execute", "memory"}
-    assert bundle.simulated_notice() == ["memory: simulated", "procurement.execute: simulated"]
+    assert bundle.simulated == {"procurement.execute"}
+    assert bundle.simulated_notice() == ["procurement.execute: simulated"]
     logged = [r.getMessage() for r in caplog.records]
     assert logged == [f"real tools: {line}" for line in bundle.simulated_notice()]
 
@@ -37,7 +38,8 @@ def test_real_tools_use_the_real_reads_and_feed() -> None:
     assert isinstance(bundle.risk, McpRiskFeed)
     assert isinstance(bundle.regions, Neo4jUpstreamRegions)
     assert isinstance(bundle.store, PostgresCaseStore)
-    assert not {"procurement.reads", "risk", "regions", "store"} & bundle.simulated
+    assert isinstance(bundle.memory, PgVectorCaseMemory)
+    assert bundle.simulated == {"procurement.execute"}
 
 
 def test_an_unknown_simulated_part_fails_early() -> None:
