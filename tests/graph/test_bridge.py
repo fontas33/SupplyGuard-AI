@@ -402,3 +402,26 @@ def test_a_refusal_is_done_failed_in_both_bridges(make: Make) -> None:
     assert done.message == refusal_reason(0, card.card.actions[0].op, "no")
     assert s.bridge.get_pending(PM, "B-REF") is None  # nothing to retry
     assert s.store.cases["B-REF"].status == "failed"
+
+
+def test_every_graph_run_carries_the_trace_config() -> None:
+    """S3b (delta): Quality's trace_config on every run: thread_id = case_id (the same id as
+    the checkpoint), who ran it and which step, so a case is ONE thread in LangSmith."""
+    rig = Rig()
+    compiled = rig.build(extract(**ATLAS_12))
+    seen: list[RunnableConfig] = []
+    real_invoke = compiled.invoke
+
+    def spy(payload: Any, config: RunnableConfig, **kwargs: Any) -> Any:
+        seen.append(config)
+        assert kwargs.get("durability") == "sync"  # S3b step 4: never lose a checkpoint
+        return real_invoke(payload, config, **kwargs)
+
+    compiled.invoke = spy  # type: ignore[method-assign,assignment]
+    bridge = WorkflowBridge(compiled, rig.store)
+    card = to_card(Setup(bridge, rig.procurement, rig.store, rig), "B-TRACE")
+    bridge.decide(PM, "B-TRACE", decision(card, PM))
+    steps = [c["metadata"]["thread_id"] + "/" + c["tags"][-1] for c in seen]
+    assert steps == ["B-TRACE/step:start", "B-TRACE/step:answer", "B-TRACE/step:decide"]
+    assert all(c["configurable"]["thread_id"] == "B-TRACE" for c in seen)
+    assert {c["metadata"]["user_id"] for c in seen} == {"u-pm-01"}
