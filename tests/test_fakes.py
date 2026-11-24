@@ -102,7 +102,7 @@ def test_mc17_usable_by_location(procurement: FakeProcurement, golden: dict[str,
 
 
 def test_component_filter_is_exact_not_a_prefix(procurement: FakeProcurement) -> None:
-    # Guard (rule 67): the trap exists in the data: MC-170..MC-179 start with "MC-17".
+    # Guard: the trap exists in the data: MC-170..MC-179 start with "MC-17".
     assert any(
         r.component_id.startswith("MC-17")
         for r in procurement.inventory

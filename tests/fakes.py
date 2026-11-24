@@ -1,8 +1,8 @@
 """Fakes of every Protocol in app/contracts.py, on the REAL support-data/ files (test-only code).
 Owner: Workflow.
 
-Same signatures as the real tools (rules 43, 73), same shared rules (match_suppliers,
-can_see_document, can_see_case: rule 60), so a fake is never stricter or looser than the real
+Same signatures as the real tools, same shared rules (match_suppliers, can_see_document,
+can_see_case: one function for fake and real), so a fake is never stricter or looser than the real
 tool. When a real tool arrives, the caller changes one line.
 
     procurement = FakeProcurement()       # MCP reads + execute (idempotency in a dict)
@@ -255,7 +255,7 @@ def _parse_document(path: Path) -> _Doc:
 class FakeRetriever:
     """DocumentRetriever on documents/**/*.md. Deterministic keyword score instead of vectors.
 
-    The scope filter runs BEFORE scoring, in code (rule 21): a document the user may not see
+    The scope filter runs BEFORE scoring, in code, not in a prompt: a document the user may not see
     is never scored, never returned.
     """
 
@@ -389,7 +389,7 @@ class FakeProcurement:
         idempotency_key: str,
         approved_by: list[str],
     ) -> ActionResult:
-        # Guard clauses first (rule 36): no approval = programming error, never a silent write.
+        # Guard clauses first: no approval = programming error, never a silent write.
         if not approval_id.strip():
             raise ValueError("execute without approval_id: pass the approved payload_hash")
         if not approved_by or not all(u.strip() for u in approved_by):

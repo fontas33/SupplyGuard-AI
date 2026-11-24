@@ -337,7 +337,7 @@ def test_bom_line_qty_per_unit_must_be_positive() -> None:
 
 
 def test_impact_without_the_new_window_field_still_loads() -> None:
-    # Rule 41: an Impact stored before shortage_window_order_ids existed (old checkpoint).
+    # New field with a safe default: an Impact stored before it existed (old checkpoint).
     old = {
         "on_hand": 5200,
         "reserved": 1400,
