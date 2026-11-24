@@ -3,7 +3,7 @@ Load the provided data package (support-data/) into the services. Owner: Platfor
 
     docker compose run --rm --build seed        # inside Docker (waits for the databases)
     uv run python scripts/seed.py               # from your laptop (services already up)
-    uv run python scripts/seed.py --reset       # wipe the graph first, then load
+    uv run python scripts/seed.py --reset       # wipe the graph and tables first, then load
 
 Safe to run again: the graph load uses MERGE and "IF NOT EXISTS", so a second run changes
 nothing. Each step checks what it loaded against the source files and fails loudly if they
