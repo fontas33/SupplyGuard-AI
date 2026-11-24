@@ -213,6 +213,13 @@ def test_unknown_supplier_and_too_early_delivery_block() -> None:
     assert "lead_time" in [f.check for f in option_findings(early, mc17().offers, mc17_context())]
 
 
+def _only_transfer(transfer: StockTransfer) -> RecoveryOption:
+    """Plan 1 with its two hub transfers replaced by this one transfer."""
+    option = plan_1()
+    rest = [a for a in option.actions if not isinstance(a, StockTransfer)]
+    return option.model_copy(update={"actions": [transfer, *rest]})
+
+
 def _usable_findings(
     option: RecoveryOption, usable: Mapping[LocationId, int]
 ) -> list[ChallengeFinding]:
@@ -234,20 +241,43 @@ def test_transfer_from_location_without_stock_data_blocks() -> None:
 
 
 def test_transfer_above_usable_blocks() -> None:
-    too_much = _with_action(
-        0, StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=900)
+    too_much = _only_transfer(
+        StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=900)
     )
     found = _usable_findings(too_much, mc17().usable)
     assert [f.severity for f in found] == ["block"]
-    assert "usable is 800" in found[0].message
+    assert "transfer 900 from W-HUB: usable is 800" in found[0].message
 
 
 @pytest.mark.parametrize("qty", [1, 800])
 def test_transfer_within_usable_has_no_finding(qty: int) -> None:
-    ok = _with_action(
-        0, StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=qty)
+    ok = _only_transfer(
+        StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=qty)
     )
     assert _usable_findings(ok, mc17().usable) == []
+
+
+def test_two_transfers_from_one_location_are_checked_on_their_sum() -> None:
+    # 500 + 500 from W-HUB: each fits in 800 alone, together 1,000 > 800 -> one block.
+    option = plan_1()
+    actions = list(option.actions)
+    actions[0] = StockTransfer(
+        component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=500
+    )
+    actions[1] = StockTransfer(
+        component_id="MC-17", from_location="W-HUB", to_location="W-LYO", qty=500
+    )
+    double = option.model_copy(update={"actions": actions})
+    found = _usable_findings(double, mc17().usable)
+    assert [f.severity for f in found] == ["block"]
+    assert "transfer 1,000 from W-HUB: usable is 800" in found[0].message
+
+
+def test_plan_1_hub_transfers_350_plus_450_have_no_usable_finding() -> None:
+    option = plan_1()
+    transfers = [a for a in option.actions if isinstance(a, StockTransfer)]
+    assert [(a.from_location, a.qty) for a in transfers] == [("W-HUB", 350), ("W-HUB", 450)]
+    assert _usable_findings(option, mc17().usable) == []
 
 
 def test_challenge_context_requires_usable() -> None:
