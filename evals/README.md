@@ -78,6 +78,7 @@ uv run python -m evals.upload_dataset                         # dataset "supplyg
 uv run python -m evals.run_eval                               # experiment στο LangSmith
 uv run python -m evals.run_eval --target app.graph.eval_adapter:run_case --judge
 uv run python -m evals.retrieval                              # retrieval benchmark
+uv run python -m evals.retrieval --with pgvector,chroma,hybrid  # + οι retrievers του Knowledge
 ```
 
 - **Dataset:** το `support-data/evaluation/eval_cases.jsonl` **αυτούσιο** (105 cases, 7 κατηγορίες).
