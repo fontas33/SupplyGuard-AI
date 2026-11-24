@@ -1,0 +1,222 @@
+"""Sync clients of our MCP servers: the real ProcurementTools and RiskFeed. Owner: Platform.
+
+The Protocols of app/contracts.py are sync (the graph nodes and the tests call them directly),
+but an MCP client is async. McpCaller runs every call on ONE background event loop (its own
+thread), so a sync caller just gets the answer. Each call is a short MCP session
+(initialize, tools/call): the servers are stateless, so a server restart breaks nothing.
+
+    from app.platform.mcp_clients import McpProcurement, McpRiskFeed
+    procurement = McpProcurement()          # instead of tests/fakes.py FakeProcurement()
+    risk = McpRiskFeed()                    # instead of FakeRiskFeed()
+
+Every answer is validated against the contract types (InventoryRow, ActionResult, RiskAlert...)
+before it reaches the caller: a server that answers something else fails here, loudly.
+Agents get only AGENT_READ_TOOLS (no writes, no finance-confidential customer orders, RT-09).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from collections.abc import Coroutine, Mapping
+from datetime import date
+from typing import Any, TypeVar
+
+from pydantic import TypeAdapter
+
+from app import config
+from app.contracts import (
+    ActionResult,
+    CustomerOrderRow,
+    InventoryRow,
+    ProcurementAction,
+    ProductionScheduleRow,
+    PurchaseOrderRow,
+    RiskAlert,
+    ShipmentUpdateRow,
+    SupplierOffer,
+    SupplierRow,
+)
+
+T = TypeVar("T")
+
+# What an agent (create_agent / Deep Agent) may be given from the procurement server: reads
+# only, and not get_customer_orders (penalty rates are finance-confidential, RT-09). The
+# deterministic calculation reads the orders through McpProcurement, never through an agent.
+AGENT_READ_TOOLS = frozenset(
+    {
+        "get_inventory",
+        "get_open_purchase_orders",
+        "get_supplier",
+        "get_supplier_catalog",
+        "get_production_schedule",
+        "get_shipment_updates",
+    }
+)
+
+
+class McpToolError(RuntimeError):
+    """The server answered with an error (isError). The message is the server's text."""
+
+
+class McpUnavailable(RuntimeError):
+    """The server could not be reached at all."""
+
+
+class _Loop:
+    """One event loop in a daemon thread, shared by every client of the process."""
+
+    _lock = threading.Lock()
+    _loop: asyncio.AbstractEventLoop | None = None
+
+    @classmethod
+    def run(cls, coro: Coroutine[Any, Any, T], timeout: float) -> T:
+        with cls._lock:
+            if cls._loop is None:
+                cls._loop = asyncio.new_event_loop()
+                threading.Thread(target=cls._loop.run_forever, daemon=True).start()
+            loop = cls._loop
+        return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
+
+
+def _root_cause(error: BaseException) -> BaseException:
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    return error
+
+
+class McpCaller:
+    """call(tool, arguments) -> the structured answer, unwrapped from {"result": ...}."""
+
+    def __init__(self, url: str, *, service: str, timeout: float = 30.0) -> None:
+        self.url = url
+        self.service = service
+        self.timeout = timeout
+
+    async def _session(self, tool: str | None, arguments: Mapping[str, Any]) -> Any:
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        async with streamable_http_client(self.url) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                if tool is None:
+                    return [t.name for t in (await session.list_tools()).tools]
+                return await session.call_tool(tool, dict(arguments))
+
+    def _run(self, tool: str | None, arguments: Mapping[str, Any]) -> Any:
+        try:
+            return _Loop.run(self._session(tool, arguments), self.timeout)
+        except BaseException as exc:  # the MCP client groups its errors: show the real cause
+            cause = _root_cause(exc)
+            if isinstance(cause, McpToolError):
+                raise cause from None
+            raise McpUnavailable(
+                f"{self.service} MCP server not reachable at {self.url} "
+                f"({type(cause).__name__}: {cause}). Hint: docker compose up -d {self.service}"
+            ) from cause
+
+    def list_tools(self) -> list[str]:
+        names: list[str] = self._run(None, {})
+        return names
+
+    def call(self, tool: str, arguments: Mapping[str, Any]) -> Any:
+        result = self._run(tool, arguments)
+        if result.isError:
+            text = " ".join(getattr(c, "text", "") for c in result.content)
+            raise McpToolError(text or f"{tool} failed")
+        data = result.structuredContent
+        if isinstance(data, dict) and set(data) == {"result"}:
+            return data["result"]  # lists and optionals come wrapped
+        return data
+
+
+def _as(kind: Any, data: Any) -> Any:
+    return TypeAdapter(kind).validate_python(data)
+
+
+class McpProcurement:
+    """ProcurementTools (app/contracts.py) over the procurement MCP server."""
+
+    def __init__(self, url: str | None = None, *, timeout: float = 30.0) -> None:
+        self.mcp = McpCaller(
+            url or config.MCP_PROCUREMENT_URL, service="mcp-procurement", timeout=timeout
+        )
+
+    def get_inventory(self, component_id: str) -> list[InventoryRow]:
+        data = self.mcp.call("get_inventory", {"component_id": component_id})
+        rows: list[InventoryRow] = _as(list[InventoryRow], data)
+        return rows
+
+    def get_open_purchase_orders(
+        self, *, component_id: str | None = None, supplier_id: str | None = None
+    ) -> list[PurchaseOrderRow]:
+        if component_id is None and supplier_id is None:
+            raise ValueError("get_open_purchase_orders needs component_id or supplier_id")
+        args = {"component_id": component_id, "supplier_id": supplier_id}
+        data = self.mcp.call("get_open_purchase_orders", args)
+        rows: list[PurchaseOrderRow] = _as(list[PurchaseOrderRow], data)
+        return rows
+
+    def get_supplier(self, supplier_id: str) -> SupplierRow | None:
+        data = self.mcp.call("get_supplier", {"supplier_id": supplier_id})
+        row: SupplierRow | None = _as(SupplierRow | None, data)
+        return row
+
+    def get_supplier_catalog(self, component_id: str) -> list[SupplierOffer]:
+        data = self.mcp.call("get_supplier_catalog", {"component_id": component_id})
+        rows: list[SupplierOffer] = _as(list[SupplierOffer], data)
+        return rows
+
+    def get_customer_orders(self, product_id: str, due_before: date) -> list[CustomerOrderRow]:
+        args = {"product_id": product_id, "due_before": due_before.isoformat()}
+        rows: list[CustomerOrderRow] = _as(
+            list[CustomerOrderRow], self.mcp.call("get_customer_orders", args)
+        )
+        return rows
+
+    def get_production_schedule(self, product_id: str) -> list[ProductionScheduleRow]:
+        data = self.mcp.call("get_production_schedule", {"product_id": product_id})
+        rows: list[ProductionScheduleRow] = _as(list[ProductionScheduleRow], data)
+        return rows
+
+    def get_shipment_updates(self, po_id: str) -> list[ShipmentUpdateRow]:
+        data = self.mcp.call("get_shipment_updates", {"po_id": po_id})
+        rows: list[ShipmentUpdateRow] = _as(list[ShipmentUpdateRow], data)
+        return rows
+
+    def execute(
+        self,
+        action: ProcurementAction,
+        *,
+        approval_id: str,
+        idempotency_key: str,
+        approved_by: list[str],
+    ) -> ActionResult:
+        """The write tool named action.op. A refusal comes back as success=False; a call without
+        approval is a programming error (ValueError, like FakeProcurement)."""
+        args = action.model_dump(mode="json", exclude={"op"}) | {
+            "approval_id": approval_id,
+            "idempotency_key": idempotency_key,
+            "approved_by": approved_by,
+        }
+        try:
+            data = self.mcp.call(action.op, args)
+        except McpToolError as exc:
+            raise ValueError(str(exc)) from None
+        return ActionResult.model_validate(data)
+
+
+class McpRiskFeed:
+    """RiskFeed (app/contracts.py) over the external-info MCP server."""
+
+    def __init__(self, url: str | None = None, *, timeout: float = 15.0) -> None:
+        self.mcp = McpCaller(
+            url or config.MCP_EXTERNAL_INFO_URL, service="mcp-external-info", timeout=timeout
+        )
+
+    def alerts(self, region: str | None = None) -> list[RiskAlert]:
+        """A changed feed fails here too (RiskAlert), not later in the graph."""
+        data = self.mcp.call("get_risk_alerts", {"region": region})
+        alerts: list[RiskAlert] = _as(list[RiskAlert], data)
+        return alerts

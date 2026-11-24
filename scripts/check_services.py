@@ -1,7 +1,7 @@
 """
 Smoke test: is my environment ready?  Owner: Platform.
 
-    docker compose up -d postgres neo4j chroma external-info mcp-external-info
+    docker compose up -d postgres neo4j chroma external-info mcp-external-info mcp-procurement
     uv run python scripts/check_services.py
 """
 
@@ -93,6 +93,16 @@ def mcp_external_info():
         ) from cause
 
 
+def mcp_procurement():
+    """MCP like the graph: the 11 tools of the contract, and MC-17 usable stock (golden 3,200)."""
+    from app.platform.mcp_clients import McpProcurement
+
+    procurement = McpProcurement(timeout=15)
+    tools = procurement.mcp.list_tools()
+    usable = sum(r.usable for r in procurement.get_inventory("MC-17"))
+    return f"{len(tools)} tools, MC-17 usable {usable:,}"
+
+
 def azure_chat():
     reply = config.get_chat_model().invoke("Reply with the single word: pong")
     return f"replied: {reply.content!r}"
@@ -107,6 +117,7 @@ check("Neo4j", neo4j)
 check("ChromaDB", chroma)
 check("External info service", external_info)
 check("MCP external-info", mcp_external_info)
+check("MCP procurement", mcp_procurement)
 if os.getenv("AZURE_OPENAI_API_KEY"):
     check("Azure OpenAI chat", azure_chat)
     if os.getenv("AZURE_OPENAI_EMBEDDING_DEPLOYMENT"):
