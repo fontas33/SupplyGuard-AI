@@ -33,6 +33,7 @@ from app.contracts import (
     TraceStep,
 )
 from app.graph.approval import ApproveNode
+from app.graph.execution import ExecuteNode, WaitRetryNode
 from app.graph.intake import ClarifyNode, IntakeNode
 from app.graph.plan import CaseReader, ChallengeNode, InvestigateNode, OptionsNode
 from app.graph.policies import Policies, load_policies
@@ -40,6 +41,7 @@ from app.graph.routes import (
     route_after_approve,
     route_after_challenge,
     route_after_clarify,
+    route_after_execute,
     route_after_intake,
     route_after_investigate,
     route_after_options,
@@ -62,6 +64,7 @@ NODES = (
     "challenge",
     "approve",
     "execute",
+    "wait_retry",
     "report",
     "refuse",
 )
@@ -89,6 +92,8 @@ class Workflow:
         self._options = OptionsNode(read, self.store)
         self._challenge = ChallengeNode(read, self.store, self.policies)
         self._approve = ApproveNode(self.store)
+        self._execute = ExecuteNode(self.procurement, self.store)
+        self._wait_retry = WaitRetryNode()
 
     def _skeleton(self, node: str) -> WorkflowState:
         logger.info("%s: skeleton node", node)
@@ -125,7 +130,14 @@ class Workflow:
         return result
 
     def execute(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
-        return self._skeleton("execute")
+        """The approved steps, once each (idempotency keys); a tool error -> wait_retry."""
+        result: WorkflowState = self._execute(state, get_case_id(config))  # type: ignore[assignment]
+        return result
+
+    def wait_retry(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
+        """Pause (interrupt) until the Retry button; then execute again, same keys."""
+        result: WorkflowState = self._wait_retry(state, get_case_id(config))  # type: ignore[assignment]
+        return result
 
     def report(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
         return self._skeleton("report")
@@ -176,7 +188,8 @@ def build_graph(
     builder.add_conditional_edges("options", route_after_options)
     builder.add_conditional_edges("challenge", route_after_challenge)
     builder.add_conditional_edges("approve", route_after_approve)
-    builder.add_edge("execute", "report")
+    builder.add_conditional_edges("execute", route_after_execute)
+    builder.add_edge("wait_retry", "execute")
     builder.add_edge("report", END)
     builder.add_edge("refuse", END)
     return builder.compile(checkpointer=checkpointer)
