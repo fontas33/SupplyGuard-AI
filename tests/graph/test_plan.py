@@ -103,7 +103,9 @@ def test_a_second_card_in_the_same_case_is_blocked_by_the_cap() -> None:
     rig = Rig()
     state = run(rig, "C-SECOND")
     policies = load_policies()
-    read = CaseReader(rig.procurement, rig.inventory, rig.graph_tools, rig.risk, policies)
+    read = CaseReader(
+        rig.procurement, rig.inventory, rig.graph_tools, rig.risk, rig.regions, policies
+    )
     node = ChallengeNode(read, rig.store, policies)
     second = node({**state, "committed_eur": Decimal("50000.00"), "last_decision": None})
     assert second["approval"] is None and second["ending"] == "blocked"
@@ -114,9 +116,9 @@ def test_evaluate_plan_recosts_a_changed_plan() -> None:
     rig = Rig()
     state = run(rig, "C-EVAL")
     policies = load_policies()
-    data = CaseReader(rig.procurement, rig.inventory, rig.graph_tools, rig.risk, policies)(
-        state["case"]
-    )
+    data = CaseReader(
+        rig.procurement, rig.inventory, rig.graph_tools, rig.risk, rig.regions, policies
+    )(state["case"])
     base = next(o for o in state["options"] if o.option_id == "plan_1")
     same, _ = evaluate_plan(base, base.actions, data)
     assert same == base

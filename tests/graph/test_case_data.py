@@ -29,6 +29,7 @@ from app.fakes import (
     FakeInventory,
     FakeProcurement,
     FakeRiskFeed,
+    FakeUpstreamRegions,
     load_users,
     mc17_case,
 )
@@ -46,6 +47,7 @@ def collect(**changes: object) -> CaseData:
         inventory=FakeInventory(),
         graph=FakeGraph(),
         risk=FakeRiskFeed(),
+        regions=FakeUpstreamRegions(),
         policies=load_policies(),
     )
 
@@ -64,11 +66,12 @@ def test_the_graph_reads_give_the_s1_impact() -> None:
 
 def test_the_graph_inputs_equal_the_s1_inputs() -> None:
     ours, s1 = collect().inputs, mc17_inputs()
-    # alerts: the S1 tests pick region TW by hand; the graph passes every alert (ASSUMPTION).
-    assert replace(ours, ctx=replace(ours.ctx, alerts=())) == replace(
-        s1, ctx=replace(s1.ctx, alerts=())
-    )
-    assert {a.region for a in ours.ctx.alerts if a.severity == "high"} == {"TW"}
+    # alerts: the S1 tests pick region TW by hand; the graph finds TW itself (S3 choice B:
+    # S001 -> upstream U01 Veltro -> country TW), so the alerts are the same ones.
+    assert ours.ctx.risk_region == "TW"
+    assert replace(ours, ctx=replace(ours.ctx, risk_region=None)) == s1
+    assert ours.ctx.alerts is not None
+    assert [(a.region, a.severity) for a in ours.ctx.alerts] == [("TW", "high")]
     assert build_options(ours) == build_options(s1)
 
 

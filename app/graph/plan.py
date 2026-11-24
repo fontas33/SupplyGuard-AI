@@ -54,9 +54,9 @@ from app.domain.calc import (
     recovery_cost,
     uncovered_units,
 )
-from app.domain.checks import is_blocked, option_findings
+from app.domain.checks import EXTERNAL_INFO, is_blocked, option_findings
 from app.domain.options import build_options, expedite_fee
-from app.graph.case_data import CaseData, collect_case_data
+from app.graph.case_data import CaseData, UpstreamRegions, alert_findings, collect_case_data
 from app.graph.intake import require_user
 from app.graph.policies import Policies, load_role_directory
 
@@ -82,8 +82,10 @@ class CaseReader:
         inventory: InventoryTools,
         graph: GraphTools,
         risk: RiskFeed,
+        regions: UpstreamRegions,
         policies: Policies,
     ) -> None:
+        self.regions = regions
         self.procurement = procurement
         self.inventory = inventory
         self.graph = graph
@@ -97,6 +99,7 @@ class CaseReader:
             inventory=self.inventory,
             graph=self.graph,
             risk=self.risk,
+            regions=self.regions,
             policies=self.policies,
         )
         ctx = replace(data.inputs.ctx, committed_eur=committed_eur)
@@ -171,6 +174,7 @@ class InvestigateNode:
                 "trace": [TraceStep(node="investigate", summary="Blocked", reason=reason)],
             }
         impact = data.impact
+        alerts = data.inputs.ctx.alerts or ()
         evidence = gather_evidence(
             self.retriever,
             self.memory,
@@ -178,14 +182,12 @@ class InvestigateNode:
             user,
             memory_text=f"{title} supplier delay",
         )
-        findings: list[SecurityFinding] = []
-        for item in evidence:
-            finding = finding_from_evidence(item)
-            if finding is not None:
-                findings.append(finding)
-                self._audit(
-                    case, "injection_reported", f"{finding.source_id}: ignored and reported"
-                )
+        findings: list[SecurityFinding] = [
+            f for f in (finding_from_evidence(item) for item in evidence) if f is not None
+        ]
+        findings += alert_findings(data.inputs.ctx.alerts or ())
+        for finding in findings:
+            self._audit(case, "injection_reported", f"{finding.source_id}: ignored and reported")
         logger.info(
             "investigate: %s usable %s, uncovered %s, %d evidence, %d findings",
             case.case_id,
@@ -208,6 +210,12 @@ class InvestigateNode:
                 reason="Deterministic calc on the data; penalty exposure kept apart "
                 "(finance-confidential)",
                 evidence_ids=["structured/inventory.csv", "structured/customer_orders.csv"],
+            ),
+            TraceStep(
+                node="investigate",
+                summary=data.risk_note,
+                reason="Only the region of the delayed supplier's upstream; alert text is data",
+                evidence_ids=sorted({f"{EXTERNAL_INFO}#{a.region}" for a in alerts}),
             ),
             TraceStep(
                 node="investigate",

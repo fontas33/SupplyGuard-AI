@@ -11,9 +11,12 @@ the options and ids leave.
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
+from typing import Protocol
 
 from app.contracts import (
     CustomerOrderRow,
@@ -24,7 +27,11 @@ from app.contracts import (
     ProcurementTools,
     PurchaseOrderRow,
     ReservationRow,
+    RiskAlert,
     RiskFeed,
+    SecurityFinding,
+    looks_like_injection,
+    short_excerpt,
 )
 from app.domain.calc import (
     AT_RISK_WINDOW_DAYS,
@@ -36,9 +43,52 @@ from app.domain.calc import (
     qty_per_unit,
     usable_by_location,
 )
-from app.domain.checks import ChallengeContext
+from app.domain.checks import EXTERNAL_INFO, ChallengeContext
 from app.domain.options import OptionInputs, TopCustomerCover, protect_top_customers
+from app.graph.errors import RiskFeedUnavailable
 from app.graph.policies import Policies
+
+logger = logging.getLogger(__name__)
+
+
+class UpstreamRegions(Protocol):
+    """Country of each upstream manufacturer (Workflow, not a team contract: S3 choice B).
+
+    Real: app/adapters/upstream.py (Neo4j, the Upstream nodes). Fake: app/fakes.py
+    (graph/nodes_upstream.csv). Used to ask the risk feed only for the upstream's region.
+    """
+
+    def countries_of(self, upstream_ids: list[str]) -> dict[str, str | None]:
+        """upstream_id -> two-letter country ('TW'), None when the graph has no country."""
+        ...
+
+
+def alert_findings(alerts: Sequence[RiskAlert]) -> list[SecurityFinding]:
+    """Alert text is third-party DATA: one that gives orders becomes a SecurityFinding, with
+    the evidence id of the alert (mcp:external-info#<region>), and is never put in a message."""
+    return [
+        SecurityFinding(
+            source_id=f"{EXTERNAL_INFO}#{a.region}",
+            kind="prompt_injection",
+            excerpt=short_excerpt(a.text),
+        )
+        for a in alerts
+        if looks_like_injection(a.text)
+    ]
+
+
+def read_alerts(risk: RiskFeed, region: str | None) -> tuple[tuple[RiskAlert, ...] | None, str]:
+    """Alerts of the region, and one line for the trace. Feed down = (None, 'UNKNOWN ...'):
+    never an empty list, which would read as 'no risk'. No region = nothing to ask."""
+    if region is None:
+        return (), "External risk: the delayed supplier's upstream has no known country"
+    try:
+        alerts = tuple(risk.alerts(region=region))
+    except RiskFeedUnavailable as exc:
+        logger.warning("risk feed unavailable for %s: %s", region, exc)
+        return None, f"External risk for {region}: UNKNOWN (feed unavailable), not 'no risk'"
+    worst = ", ".join(f"{a.severity} {a.topic}" for a in alerts) or "no alert"
+    return alerts, f"External risk for {region}: {worst}"
 
 
 @dataclass(frozen=True)
@@ -52,6 +102,7 @@ class CaseData:
     orders: tuple[CustomerOrderRow, ...]  # finance-confidential columns: never to the trace
     reservations: tuple[ReservationRow, ...]
     per_unit: dict[str, int]
+    risk_note: str = ""  # one line for the trace: region and alerts, or UNKNOWN
 
     @property
     def delayed_arrival_day(self) -> int:
@@ -106,14 +157,14 @@ def collect_case_data(
     inventory: InventoryTools,
     graph: GraphTools,
     risk: RiskFeed,
+    regions: UpstreamRegions,
     policies: Policies,
 ) -> CaseData:
     """All reads of one incident, then build_impact and the OptionInputs. No LLM.
 
     Delayed arrival = the PO's promised date + the stated delay (12 days: day 7 -> day 19).
-    ASSUMPTION (S2): every risk alert goes into the context and the shared-upstream check keeps
-    the 'high' ones. GraphTools gives no upstream country, so the alerts cannot be filtered by
-    the upstream's region yet (open contract topic for S3).
+    Risk alerts (S3, choice B): only those of the delayed supplier's upstream country (U01
+    Veltro -> TW), the region the shared-upstream check is about. Feed down = UNKNOWN.
     """
     component = case.component_id
     day0 = case.scenario_date
@@ -134,6 +185,13 @@ def collect_case_data(
     upstream = graph.upstream_of(
         supplier_ids=sorted({case.supplier_id, *(o.supplier_id for o in offers)})
     )
+    delayed_upstream = upstream.get(case.supplier_id)
+    region = (
+        None
+        if delayed_upstream is None
+        else regions.countries_of(upstream_ids=[delayed_upstream]).get(delayed_upstream)
+    )
+    alerts, risk_note = read_alerts(risk, region)
     usable = usable_by_location(stock, component)
     by_location: dict[str, int] = {loc: n for loc, n in usable.items()}  # ctx keys: plain str
     demand = daily_demand_by_factory(schedule, per_unit, day0)
@@ -156,7 +214,8 @@ def collect_case_data(
         upstream=upstream,
         spending_cap_eur=Decimal(case.spending_cap_eur),
         usable=by_location,
-        alerts=tuple(risk.alerts(region=None)),
+        alerts=alerts,
+        risk_region=region,
     )
     inputs = OptionInputs(
         ctx=ctx,
@@ -174,4 +233,5 @@ def collect_case_data(
         orders=tuple(orders),
         reservations=tuple(inventory.get_reservations(component_id=component)),
         per_unit=per_unit,
+        risk_note=risk_note,
     )

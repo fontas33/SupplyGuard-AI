@@ -25,6 +25,7 @@ from app.fakes import (
     FakeInventory,
     FakeProcurement,
     FakeRiskFeed,
+    FakeUpstreamRegions,
     mc17_case,
 )
 from app.graph.case_data import CaseData, collect_case_data
@@ -127,6 +128,7 @@ def _mc17(procurement: ProcurementTools, inventory: InventoryTools, graph: Graph
         inventory=inventory,
         graph=graph,
         risk=FakeRiskFeed(),
+        regions=FakeUpstreamRegions(),
         policies=load_policies(SUPPORT_DATA / "config" / "policies.json"),
     )
 

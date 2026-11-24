@@ -11,3 +11,15 @@ OSError covers ConnectionError and TimeoutError. S3 adds the real drivers' error
 from __future__ import annotations
 
 TOOL_ERRORS: tuple[type[Exception], ...] = (OSError,)
+
+
+class RiskFeedUnavailable(RuntimeError):
+    """The external risk feed did not answer (or answered something invalid).
+
+    Not a Retry: the case goes on and shows the risk as UNKNOWN, never as 'no risk'. A RiskFeed
+    adapter raises this for its own transport errors only; a bug in it goes up unchanged.
+    """
+
+    def __init__(self, message: str, *, hint: str | None = None) -> None:
+        super().__init__(message if hint is None else f"{message} Hint: {hint}")
+        self.hint = hint

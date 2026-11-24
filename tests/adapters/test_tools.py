@@ -6,7 +6,9 @@ from typing import Any
 import pytest
 
 from app.adapters.procurement import PostgresProcurementTools
+from app.adapters.risk import McpRiskFeed
 from app.adapters.tools import ALL_PARTS, ToolBundle, fake_tools, real_tools
+from app.adapters.upstream import Neo4jUpstreamRegions
 from app.contracts import make_idempotency_key
 from app.fakes import FakeProcurement, mc17_plan_1
 
@@ -22,21 +24,22 @@ def test_fake_tools_say_that_everything_is_simulated() -> None:
 def test_real_tools_declare_what_is_still_fake(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger="app.adapters.tools"):
         bundle = real_tools()  # nothing connects while building
-    assert bundle.simulated == {"procurement.execute", "risk", "memory", "store"}
+    assert bundle.simulated == {"procurement.execute", "memory", "store"}
     assert bundle.simulated_notice() == [
         "memory: simulated",
         "procurement.execute: simulated",
-        "risk: simulated",
         "store: simulated",
     ]
     logged = [r.getMessage() for r in caplog.records]
     assert logged == [f"real tools: {line}" for line in bundle.simulated_notice()]
 
 
-def test_real_tools_use_the_real_reads() -> None:
+def test_real_tools_use_the_real_reads_and_feed() -> None:
     bundle = real_tools()
     assert isinstance(bundle.procurement, PostgresProcurementTools)
-    assert "procurement.reads" not in bundle.simulated
+    assert isinstance(bundle.risk, McpRiskFeed)
+    assert isinstance(bundle.regions, Neo4jUpstreamRegions)
+    assert not {"procurement.reads", "risk", "regions"} & bundle.simulated
 
 
 def test_an_unknown_simulated_part_fails_early() -> None:
@@ -48,6 +51,7 @@ def test_an_unknown_simulated_part_fails_early() -> None:
             graph=fake.graph,
             retriever=fake.retriever,
             risk=fake.risk,
+            regions=fake.regions,
             memory=fake.memory,
             store=fake.store,
             simulated=frozenset({"procurment"}),  # type: ignore[arg-type]

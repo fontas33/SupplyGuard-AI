@@ -5,10 +5,10 @@ and the graph never knows which one it got. What has no real implementation yet 
 SAYS so: a warning in the log and the part in `simulated`, which the bridge shows to the user
 ("procurement.execute: simulated"). Never a silent fake in the demo.
 
-Real today (S3, step 0): procurement reads (Postgres), inventory (Postgres), graph (Neo4j),
-retriever (pgvector). Still simulated: procurement.execute (no procurement MCP yet), risk
-(McpRiskFeed = step 2), memory (PgVectorCaseMemory, PR #12, not on develop yet), store (no
-CaseStore tables yet).
+Real today: procurement reads (Postgres), inventory (Postgres), graph and upstream regions
+(Neo4j), retriever (pgvector), risk (external-info MCP, S3 step 2). Still simulated:
+procurement.execute (no procurement MCP yet), memory (PgVectorCaseMemory, PR #12, not on
+develop yet), store (no CaseStore tables yet).
 """
 
 from __future__ import annotations
@@ -35,7 +35,9 @@ from app.fakes import (
     FakeProcurement,
     FakeRetriever,
     FakeRiskFeed,
+    FakeUpstreamRegions,
 )
+from app.graph.case_data import UpstreamRegions
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,7 @@ ToolPart = Literal[
     "graph",
     "retriever",
     "risk",
+    "regions",
     "memory",
     "store",
 ]
@@ -61,6 +64,7 @@ class ToolBundle:
     graph: GraphTools
     retriever: DocumentRetriever
     risk: RiskFeed
+    regions: UpstreamRegions
     memory: CaseMemory
     store: CaseStore
     simulated: frozenset[ToolPart]
@@ -93,6 +97,7 @@ def fake_tools() -> ToolBundle:
             graph=FakeGraph(),
             retriever=FakeRetriever(),
             risk=FakeRiskFeed(),
+            regions=FakeUpstreamRegions(),
             memory=FakeCaseMemory(),
             store=FakeCaseStore(),
             simulated=ALL_PARTS,
@@ -107,6 +112,8 @@ def real_tools() -> ToolBundle:
     Nothing connects here: Postgres opens a connection per call, the Neo4j driver and the
     pgvector store connect on first use.
     """
+    from app.adapters.risk import McpRiskFeed
+    from app.adapters.upstream import Neo4jUpstreamRegions
     from app.knowledge.graph_tools import Neo4jGraphTools
     from app.knowledge.inventory_tools import PostgresInventoryTools
     from app.knowledge.retriever import PgVectorRetriever
@@ -117,10 +124,11 @@ def real_tools() -> ToolBundle:
             inventory=PostgresInventoryTools(),
             graph=Neo4jGraphTools(),
             retriever=PgVectorRetriever(),
-            risk=FakeRiskFeed(),
+            risk=McpRiskFeed(),
+            regions=Neo4jUpstreamRegions(),
             memory=FakeCaseMemory(),
             store=FakeCaseStore(),
-            simulated=frozenset({"procurement.execute", "risk", "memory", "store"}),
+            simulated=frozenset({"procurement.execute", "memory", "store"}),
         ),
         "real",
     )

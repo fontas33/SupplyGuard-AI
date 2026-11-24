@@ -476,6 +476,20 @@ class FakeRiskFeed:
 
 
 @dataclass
+class FakeUpstreamRegions:
+    """UpstreamRegions (app/graph/case_data.py) on graph/nodes_upstream.csv (U01 -> TW)."""
+
+    data_dir: Path = SUPPORT_DATA
+
+    def __post_init__(self) -> None:
+        rows = read_csv(self.data_dir, "graph/nodes_upstream.csv")
+        self.country = {r["upstreamId:ID(Upstream)"]: r["country"] or None for r in rows}
+
+    def countries_of(self, upstream_ids: list[str]) -> dict[str, str | None]:
+        return {u: self.country.get(u) for u in upstream_ids}
+
+
+@dataclass
 class FakeCaseMemory:
     """CaseMemory on structured/approved_incident_memories.jsonl + the reports saved here."""
 
@@ -631,6 +645,7 @@ def mc17_plan_1(
         inventory=FakeInventory(data_dir),
         graph=FakeGraph(data_dir),
         risk=FakeRiskFeed(data_dir),
+        regions=FakeUpstreamRegions(data_dir),
         policies=policies,
     )
     option = next(o for o in build_options(data.inputs) if o.option_id == "plan_1")
