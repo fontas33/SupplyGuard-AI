@@ -231,3 +231,41 @@ def test_a_document_retriever_is_scored_per_document() -> None:
     assert rank("q", get_user("u-pm-01"), 1) == ["DOC-PRO-03-v1"]
     with pytest.raises(SystemExit):
         main(["--with", "no-such-store"])
+
+
+def test_a_store_that_cannot_run_fails_the_benchmark(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from evals import retrieval
+
+    def down(name: str) -> None:
+        raise RuntimeError("no embeddings key")
+
+    monkeypatch.setattr(retrieval, "store_retriever", down)
+    with pytest.raises(SystemExit) as exit_:
+        retrieval.main(["--with", "pgvector"])
+    out = capsys.readouterr()
+    assert exit_.value.code == 1
+    assert "keyword " in out.out and "1.000" in out.out  # the others still print
+    assert "pgvector     skipped: RuntimeError: no embeddings key" in out.out
+    assert "not run: pgvector" in out.err
+
+
+def test_the_markdown_table_is_ready_for_the_readme(capsys: pytest.CaptureFixture[str]) -> None:
+    from evals.retrieval import main
+
+    main(["--with", "hybrid-bm25", "--markdown"])
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "| retriever | recall@5 | MRR | leaks | stale@1 | ms/q |"
+    assert lines[2].startswith("| keyword | 1.000 | 0.885 | 0 | 1 |")
+
+
+def test_ms_per_query_leaves_out_one_warm_up_call() -> None:
+    calls: list[str] = []
+
+    def counting(question: str, user: object, k: int) -> list[str]:
+        calls.append(question)
+        return []
+
+    benchmark("counting", counting)
+    assert len(calls) == len(QUERIES) + 1
