@@ -40,7 +40,6 @@ from app.contracts import (
     ActionResult,
     Approval,
     ApprovalDecision,
-    ApprovalRequest,
     AuditEvent,
     BomLine,
     BridgeError,
@@ -84,13 +83,13 @@ from app.contracts import (
     looks_like_injection,
     make_idempotency_key,
     match_suppliers,
-    payload_hash,
 )
 from app.domain.calc import approval_tier
 from app.domain.options import build_options
 from app.graph.case_data import collect_case_data
 from app.graph.change import PlanChangeError, apply_change
 from app.graph.errors import TOOL_ERRORS
+from app.graph.plan import CaseReader, check_plan
 from app.graph.policies import load_policies
 from app.graph.scope import case_not_available, visible_impact
 
@@ -683,6 +682,15 @@ class FakeBridge:
         if self.procurement is None:
             self.procurement = FakeProcurement(self.data_dir)
         self.inventory = FakeInventory(self.data_dir)
+        self.policies = load_policies(self.data_dir / "config" / "policies.json")
+        # The graph's reader over fresh fakes (reads only; self.procurement keeps the writes).
+        self.read = CaseReader(
+            FakeProcurement(self.data_dir),
+            self.inventory,
+            FakeGraph(self.data_dir),
+            FakeRiskFeed(self.data_dir),
+            self.policies,
+        )
 
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
         if user.role is Role.VIEWER:
@@ -833,26 +841,27 @@ class FakeBridge:
         return state
 
     def _card(self, case_id: str, actions: list[ProcurementAction] | None = None) -> Approval:
+        """Plan 1, or the changed actions, through the SAME check_plan as the graph's
+        challenge: cost again, option_findings, roles, hash. A block -> card.error."""
         state = self._case(case_id)
-        plan, option, impact, roles = mc17_plan_1(self.data_dir)
-        actions = actions if actions is not None else plan
-        option = option.model_copy(update={"actions": actions})
-        digest = payload_hash(case_id=case_id, actions=actions)
-        card = ApprovalRequest(
-            case_id=case_id,
-            option_id=option.option_id,
-            actions=actions,
-            total_cost_eur=option.recovery_cost_eur,
-            spending_cap_eur=Decimal("75000"),
-            committed_eur=state.committed_eur,
-            required_roles=roles,
+        case = mc17_case(case_id, state.user.user_id, self.data_dir)
+        data = self.read(case, committed_eur=state.committed_eur)
+        base = next(o for o in build_options(data.inputs) if o.option_id == "plan_1")
+        checked = check_plan(
+            case=case,
+            data=data,
+            base=base,
+            actions=base.actions if actions is None else actions,
+            committed=state.committed_eur,
+            policies=self.policies,
             evidence_ids=["DOC-CON-S004-v1", "structured/inventory.csv"],
-            payload_hash=digest,
-            preview="\n".join(json.dumps(a.model_dump(mode="json")) for a in actions),
         )
+        card = checked.card
         state.status = "approval"
-        state.approval = Approval(case_id=case_id, card=card, option=option, impact=impact)
-        state.trace.append(TraceStep(node="approval", summary=f"card {digest[:12]}"))
+        state.approval = Approval(
+            case_id=case_id, card=card, option=checked.option, impact=data.impact
+        )
+        state.trace.append(TraceStep(node="approval", summary=f"card {card.payload_hash[:12]}"))
         self.store.set_status(case_id, "waiting", waiting_for="approval")
         return state.approval
 

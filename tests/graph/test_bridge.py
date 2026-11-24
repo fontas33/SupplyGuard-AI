@@ -22,6 +22,7 @@ from app.contracts import (
     BridgeError,
     Done,
     Impact,
+    PlanChange,
     Question,
     Retry,
     UserContext,
@@ -73,6 +74,17 @@ def decision(card: Approval, user: UserContext, kind: str = "approve") -> Approv
             "role": user.role.value,
             "payload_hash": card.card.payload_hash,
         }
+    )
+
+
+def qty_change(card: Approval, qty: int) -> ApprovalDecision:
+    """The PM's "Request change": qty of the purchase order (action 3 of plan 1)."""
+    return ApprovalDecision(
+        decision="change",
+        user_id=PM.user_id,
+        role=PM.role,
+        payload_hash=card.card.payload_hash,
+        change=PlanChange(action_index=3, qty=qty),
     )
 
 
@@ -187,6 +199,38 @@ def test_tool_error_is_a_retry_and_change_is_refused(make: Make) -> None:
     done = s.bridge.retry(PM, "B-3")
     assert isinstance(done, Done) and done.status == "executed"
     assert len(s.procurement.executed) == len(card.card.actions)  # nothing ran twice
+
+
+@BRIDGES
+def test_change_qty_4000_is_checked_again(make: Make) -> None:
+    """S004 can make 3,000: qty 4,000 is costed again and blocked, in BOTH bridges."""
+    s = make([])
+    card = to_card(s, "B-CHG")
+    change = qty_change(card, 4000)
+    changed = s.bridge.decide(PM, "B-CHG", change)
+    assert isinstance(changed, Approval)
+    assert changed.card.total_cost_eur == Decimal("40178.00")  # not the old 30,378
+    assert changed.card.error is not None and "blocked" in changed.card.error
+    assert changed.card.payload_hash != card.card.payload_hash
+    assert changed.card.approvals_so_far == []
+
+
+def test_change_gives_the_same_card_in_both_bridges() -> None:
+    fake, real = fake_bridge([]), real_bridge([])
+    cards = []
+    for s in (fake, real):
+        card = to_card(s, "B-PAR")
+        change = qty_change(card, 4000)
+        changed = s.bridge.decide(PM, "B-PAR", change)
+        assert isinstance(changed, Approval)
+        cards.append(changed.card)
+    a, b = cards
+    assert a.payload_hash == b.payload_hash
+    assert a.total_cost_eur == b.total_cost_eur
+    assert a.error == b.error
+    assert [(w.check, w.severity) for w in a.warnings] == [
+        (w.check, w.severity) for w in b.warnings
+    ]
 
 
 def test_both_bridges_build_the_same_card() -> None:

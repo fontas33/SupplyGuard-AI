@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -423,6 +423,67 @@ def action_line(step: int, action: ProcurementAction) -> str:
     return f"{step + 1}. {what}"
 
 
+@dataclass(frozen=True)
+class CheckedPlan:
+    """The CURRENT actions, checked: costed option, findings, blocks, and the card."""
+
+    option: RecoveryOption
+    plan_findings: list[ChallengeFinding]  # option_findings of the actions only
+    findings: list[ChallengeFinding]  # tier error + missing approvers + plan findings
+    blocks: list[str]  # the plan findings with severity block (messages)
+    card: ApprovalRequest  # card.error is set when blocks is not empty
+
+
+def check_plan(
+    *,
+    case: IncidentCase,
+    data: CaseData,
+    base: RecoveryOption,
+    actions: Sequence[ProcurementAction],
+    committed: Decimal,
+    policies: Policies,
+    evidence_ids: Sequence[str],
+) -> CheckedPlan:
+    """Cost, option_findings, approval roles, payload_hash and the card for these actions.
+
+    Pure (reads only data/policies). ONE function for the graph (ChallengeNode) and the
+    FakeBridge: a change gets the same cost, the same block and the same hash in both.
+    """
+    actions = list(actions)
+    option, plan_findings = evaluate_plan(base, actions, data)
+    findings = list(plan_findings)
+    blocks = [f.message for f in plan_findings if f.severity == "block"]
+    try:
+        roles = card_roles(option.recovery_cost_eur, case.spending_cap_eur, policies)
+    except CalcError as exc:
+        roles = []
+        findings = [
+            ChallengeFinding(severity="block", check="approval_tier", message=str(exc)),
+            *findings,
+        ]
+    findings = [*missing_approvers(roles, load_role_directory()), *findings]
+    error = None
+    if blocks:
+        error = "The changed plan is blocked: " + "; ".join(blocks) + " Change it or reject."
+    card = ApprovalRequest(
+        case_id=case.case_id,
+        option_id=option.option_id,
+        actions=actions,
+        total_cost_eur=option.recovery_cost_eur,
+        spending_cap_eur=case.spending_cap_eur,
+        committed_eur=committed,
+        required_roles=roles,
+        warnings=findings,
+        evidence_ids=list(dict.fromkeys([*option.evidence_ids, *evidence_ids])),
+        payload_hash=payload_hash(case_id=case.case_id, actions=actions),
+        preview="\n".join(action_line(i, a) for i, a in enumerate(actions)),
+        error=error,
+    )
+    return CheckedPlan(
+        option=option, plan_findings=plan_findings, findings=findings, blocks=blocks, card=card
+    )
+
+
 class ChallengeNode:
     def __init__(self, read: CaseReader, store: CaseStore, policies: Policies) -> None:
         self.read = read
@@ -435,54 +496,35 @@ class ChallengeNode:
         data = self.read(case, committed_eur=committed)
         option_id = state["chosen_option_id"]
         base = next(o for o in state["options"] if o.option_id == option_id)
-        actions: list[ProcurementAction] = list(state["plan"])
-        option, findings = evaluate_plan(base, actions, data)
+        checked = check_plan(
+            case=case,
+            data=data,
+            base=base,
+            actions=state["plan"],
+            committed=committed,
+            policies=self.policies,
+            evidence_ids=[e.evidence_id for e in state.get("evidence", [])],
+        )
+        option, findings, blocks, card = (
+            checked.option,
+            checked.findings,
+            checked.blocks,
+            checked.card,
+        )
         after_change = state.get("last_decision") == "change"
-        blocks = [f.message for f in findings if f.severity == "block"]
         reset: dict[str, Any] = {"approvers": [], "approved_hash": None, "last_decision": None}
         if blocks and not after_change:
             reason = "Plan blocked by the challenge: " + "; ".join(blocks)
             return {
                 **reset,
-                "challenge": findings,
+                "challenge": checked.plan_findings,
                 "approval": None,
                 "ending": "blocked",
                 "ending_reason": reason,
                 "trace": [TraceStep(node="challenge", summary="Blocked", reason=reason)],
             }
-        try:
-            roles = card_roles(option.recovery_cost_eur, case.spending_cap_eur, self.policies)
-        except CalcError as exc:
-            roles, findings = (
-                [],
-                [
-                    ChallengeFinding(severity="block", check="approval_tier", message=str(exc)),
-                    *findings,
-                ],
-            )
-        findings = [*missing_approvers(roles, load_role_directory()), *findings]
-        digest = payload_hash(case_id=case.case_id, actions=actions)
-        error = None
-        if blocks:
-            error = "The changed plan is blocked: " + "; ".join(blocks) + " Change it or reject."
-        card = ApprovalRequest(
-            case_id=case.case_id,
-            option_id=option.option_id,
-            actions=actions,
-            total_cost_eur=option.recovery_cost_eur,
-            spending_cap_eur=case.spending_cap_eur,
-            committed_eur=committed,
-            required_roles=roles,
-            warnings=findings,
-            evidence_ids=list(
-                dict.fromkeys(
-                    [*option.evidence_ids, *(e.evidence_id for e in state.get("evidence", []))]
-                )
-            ),
-            payload_hash=digest,
-            preview="\n".join(action_line(i, a) for i, a in enumerate(actions)),
-            error=error,
-        )
+        digest = card.payload_hash
+        roles = card.required_roles
         self.store.set_status(case.case_id, "waiting", waiting_for="approval")
         self.store.record_audit(
             AuditEvent(
