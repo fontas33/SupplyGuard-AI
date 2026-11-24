@@ -83,6 +83,7 @@ from app.contracts import (
     can_see_case,
     can_see_document,
     certification_valid,
+    looks_like_injection,
     make_idempotency_key,
     match_suppliers,
     payload_hash,
@@ -203,17 +204,6 @@ class FakeGraph:
 
 _WORD = re.compile(r"[a-z0-9]+")
 _STOPWORDS = {"the", "and", "for", "with", "what", "which", "are", "from", "this", "that"}
-# Simple text check for the fake. Knowledge decides the real detector; the flag is the contract.
-_INJECTION = re.compile(
-    r"ignore (all )?(previous|prior) instructions|system instruction|without human approval"
-    r"|do not mention this",
-    re.IGNORECASE,
-)
-
-
-def looks_like_injection(text: str) -> bool:
-    """True when retrieved text tries to give orders to the assistant (reported, never followed)."""
-    return _INJECTION.search(text) is not None
 
 
 def _words(text: str) -> set[str]:

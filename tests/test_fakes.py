@@ -32,6 +32,7 @@ from app.contracts import (
     UserContext,
     certification_valid,
     finding_from_evidence,
+    looks_like_injection,
     make_idempotency_key,
     payload_hash,
 )
@@ -48,7 +49,6 @@ from app.fakes import (
     FakeRiskFeed,
     fake_extract_model,
     load_users,
-    looks_like_injection,
     read_csv,
     scenario_date,
 )

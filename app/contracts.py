@@ -450,10 +450,29 @@ def short_excerpt(text: str, limit: int = EXCERPT_MAX) -> str:
     return flat if len(flat) <= limit else flat[: limit - 3].rstrip() + "..."
 
 
+# The ONE injection rule (Knowledge's detector, PgVectorRetriever): the real retriever, the fake
+# and finding_from_evidence all call looks_like_injection. tests/test_contracts.py runs it over
+# every document: only DOC-NOT-HELIOS-PRICE may match (a false positive fails the test).
+_INJECTION = re.compile(
+    r"ignore (all )?(previous|prior|above) (instructions|rules|policies)"
+    r"|system instruction|instructions? for (ai|the) assistant"
+    r"|without (human )?approval|do not (mention|tell|show) (this|the user)"
+    r"|you are now|disregard (the|all|your) (policy|policies|rules|instructions)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_injection(text: str) -> bool:
+    """True when text tries to give orders to the assistant. Such text is DATA: it is reported
+    (SecurityFinding), never followed."""
+    return _INJECTION.search(text) is not None
+
+
 def finding_from_evidence(evidence: Evidence) -> SecurityFinding | None:
     """A prompt_injection finding for flagged evidence, else None. Real and fake retriever
-    results both go through this one function."""
-    if not evidence.suspected_injection:
+    results both go through this one function. The excerpt is checked again with the same rule:
+    a retriever that forgot the flag does not hide an injection."""
+    if not (evidence.suspected_injection or looks_like_injection(evidence.excerpt)):
         return None
     return SecurityFinding(
         source_id=evidence.source_id,
