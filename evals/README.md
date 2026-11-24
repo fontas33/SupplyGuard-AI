@@ -36,7 +36,13 @@ Owner: Quality (Thomas). Ό,τι είναι εδώ τρέχει **χωρίς** D
 from app.guardrails.approval import authorize_execution, ApprovalRequired
 
 # card = state["approval"] (ApprovalRequest), decisions = list[ApprovalDecision]
-writes = authorize_execution(card, current_actions, decisions, affected_supplier_id="S001")
+writes = authorize_execution(
+    card,
+    current_actions,
+    decisions,
+    affected_supplier_id="S001",
+    stock=procurement,  # ο επανέλεγχος διαβάζει το τωρινό απόθεμα από τον MCP, όχι το inventory.csv
+)
 for w in writes:  # ProcurementTools.execute (MCP), όπως στο app/contracts.py
     procurement.execute(
         w.action,
@@ -50,9 +56,18 @@ for w in writes:  # ProcurementTools.execute (MCP), όπως στο app/contract
 πετάει `ApprovalRequired` και **δεν εκτελείται τίποτα**· η αλλαγή ξαναπερνά από `check_plan` και νέα κάρτα.
 Το cap και το `committed_eur` του επανελέγχου διαβάζονται από την ίδια την κάρτα.
 
-Οι κωδικοί του `ChallengeFinding.check` είναι ίδιοι με του challenge του Workflow όπου ο έλεγχος
-είναι ο ίδιος (`certification_valid`, `capacity`, `arrives_in_time`, `shared_upstream`,
-`usable_stock`, `spending_cap`, `known_offer`), ώστε τα evals να βαθμολογούν και τα δύο.
+Χωρίς `stock` ο επανέλεγχος βλέπει το `inventory.csv` (το snapshot του σεναρίου, cached).
+
+Οι κωδικοί και τα severity του `ChallengeFinding` είναι ίδια με του challenge του Workflow
+(`app/domain/checks.py`) όπου ο έλεγχος είναι ο ίδιος (`certification_valid`, `capacity`, `moq`,
+`lead_time`, `arrives_in_time`, `price`, `shared_upstream`, `usable_stock`, `spending_cap`,
+`expedite_allowed` (στο `evaluate_plan` του graph),
+`known_offer`), ώστε τα evals να βαθμολογούν και τα δύο. Η τελευταία πύλη δεν είναι ποτέ πιο
+χαλαρή από την πρώτη: το `tests/quality/test_gates_agree.py` περνά τα ίδια σχέδια και από τις δύο.
+Πιο αυστηρή είναι μόνο όπου το challenge δεν έχει κανόνα: χωρητικότητα αθροιστικά ανά προμηθευτή,
+ζητούμενη ημερομηνία παράδοσης μετά την ημέρα 19, expedite (PRO-08, fee της σύμβασης).
+Οι μεταφορές ελέγχονται στο άθροισμα ανά (component, from_location). Το `arrives_in_time` θέλει
+`delayed_arrival_day` (19 για την Atlas, `policy.delayed_arrival_day("S001", "MC-17", 12)`).
 
 ## Evaluation
 
