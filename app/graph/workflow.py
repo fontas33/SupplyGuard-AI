@@ -37,6 +37,7 @@ from app.graph.execution import ExecuteNode, WaitRetryNode
 from app.graph.intake import ClarifyNode, IntakeNode
 from app.graph.plan import CaseReader, ChallengeNode, InvestigateNode, OptionsNode
 from app.graph.policies import Policies, load_policies
+from app.graph.report import ReportNode
 from app.graph.routes import (
     route_after_approve,
     route_after_challenge,
@@ -94,10 +95,7 @@ class Workflow:
         self._approve = ApproveNode(self.store)
         self._execute = ExecuteNode(self.procurement, self.store)
         self._wait_retry = WaitRetryNode()
-
-    def _skeleton(self, node: str) -> WorkflowState:
-        logger.info("%s: skeleton node", node)
-        return {"trace": [TraceStep(node=node, summary="skeleton")]}
+        self._report = ReportNode(self.memory, self.store)
 
     def intake(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
         """LLM labels the newest message (ExtractedIncident); injection -> finding."""
@@ -140,7 +138,9 @@ class Workflow:
         return result
 
     def report(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
-        return self._skeleton("report")
+        """Close the case: IncidentReport, final status, audit, memory (executed only)."""
+        result: WorkflowState = self._report(state)  # type: ignore[assignment]
+        return result
 
     def refuse(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
         """Fixed answer from code (out of scope, or clarify could not complete the case)."""

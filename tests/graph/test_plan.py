@@ -37,7 +37,7 @@ def run(rig: Rig, case_id: str, user: UserContext | None = None, **fields: Any) 
 
 
 def first_card(state: dict[str, Any]) -> ApprovalRequest:
-    # The skeleton approve/execute (steps 4-5) do not touch the card yet.
+    # The card as challenge left it (state["approval"]), before any approval.
     card: ApprovalRequest = state["approval"]
     return card
 
