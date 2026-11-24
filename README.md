@@ -32,11 +32,11 @@ docker compose up --build
 
 ### Τρόπος 2: services σε Docker, κώδικας στο laptop (για ανάπτυξη)
 ```bash
-docker compose up -d postgres neo4j chroma external-info mcp-external-info
+docker compose up -d postgres neo4j chroma external-info mcp-external-info mcp-procurement
 docker compose ps                             # περίμενε μέχρι να γράφουν (healthy)
 uv sync
 uv run python scripts/check_services.py       # όλα OK; (περιμένει το Neo4j έως 60")
-uv run chainlit run app/ui/main.py -w         # το UI με auto-reload
+uv run python -m chainlit run app/ui/main.py -w # το UI με auto-reload
 ```
 
 | Τι | Πού |
@@ -47,6 +47,7 @@ uv run chainlit run app/ui/main.py -w         # το UI με auto-reload
 | ChromaDB | http://localhost:8001 (8001 γιατί το 8000 το έχει η εφαρμογή) |
 | External info service | http://localhost:8099/alerts?region=TW (η υπηρεσία όπως παραδόθηκε) |
 | MCP external-info | http://localhost:8100/mcp (MCP, όχι για browser) · έλεγχος: http://localhost:8100/health |
+| MCP procurement | http://localhost:8101/mcp (MCP) · έλεγχος: http://localhost:8101/health |
 
 ### Φόρτωση δεδομένων (μία φορά, και μετά από `docker compose down -v`)
 Με **μία εντολή**, μέσα από το Docker (περιμένει μόνη της να σηκωθούν τα services):
@@ -64,8 +65,9 @@ docker compose run --rm --build seed
   Οι τιμές μένουν όπως παραδόθηκαν: κενό κείμενο = `''` (όχι `NULL`), και το `SUM()` σε ακέραιες
   στήλες επιστρέφει `Decimal`.
 - `documents`: τα **έγγραφα** του `support-data/documents/` στη συλλογή `sg_documents` του pgvector
-  (`scripts/ingest_documents.py`). Χρειάζεται τα Azure embedding keys στο `.env`. Ξαναχτίζεται σε
-  κάθε εκτέλεση (δεν το γράφει η εφαρμογή) και ελέγχει το πλήθος των chunks.
+  **και** του ChromaDB, με τα ίδια vectors (`scripts/ingest_documents.py`). Χρειάζεται τα Azure
+  embedding keys στο `.env`. Ξαναχτίζεται σε κάθε εκτέλεση (δεν το γράφει η εφαρμογή) και ελέγχει
+  το πλήθος των chunks.
 - `memories`: τις 40 εγκεκριμένες **μνήμες παλιών cases** (`approved_incident_memories.jsonl`) στη
   συλλογή `sg_memories` του pgvector (`scripts/ingest_memories.py`). Δεν σβήνει ποτέ όσες έσωσε η
   εφαρμογή (`save_summary`), εκτός με `--reset`.
@@ -80,6 +82,7 @@ docker compose run --rm --build seed
 |---|---|
 | `docker compose ps` | Ποια services τρέχουν και αν είναι healthy |
 | `docker compose run --rm --build seed` | Φορτώνει τα δεδομένα, πάντα με τον τρέχοντα κώδικα |
+| `uv run python scripts/data_quality_report.py` | Αναφορά ποιότητας δεδομένων (μόνο ανάγνωση· `--details` για κάθε εγγραφή) |
 | `docker compose logs -f app` | Logs της εφαρμογής (ή `postgres`, `neo4j`, `chroma`, `external-info`) |
 | `docker compose restart app` | Restart μόνο της εφαρμογής (όπως στο demo: τα δεδομένα μένουν) |
 | `docker compose down` | Σταματάει τα πάντα, **κρατάει** τα δεδομένα |
@@ -120,6 +123,7 @@ from app.config import (
     get_chroma_client,
     get_checkpointer,
     MCP_EXTERNAL_INFO_URL,
+    MCP_PROCUREMENT_URL,
 )
 ```
 - **Μία** μεταβλητή περιβάλλοντος χρειάζεσαι; Πρόσθεσέ τη στο `.env.example` **και** στο
@@ -143,6 +147,35 @@ tools = await client.get_tools()  # async: τα MCP tools θέλουν await too
 ```
 Αν η υπηρεσία είναι κάτω, το tool επιστρέφει **σφάλμα** («UNKNOWN, not low»), ποτέ κενή λίστα:
 «δεν ξέρουμε» δεν σημαίνει «δεν υπάρχει κίνδυνος».
+
+### Το σύστημα προμηθειών μέσω MCP (`mcp-procurement`)
+Ο MCP server του `support-data/config/procurement_system_operations.json`
+(`app/mcp_servers/procurement.py`): 7 read tools και 4 write tools, με **ακριβώς** τα ονόματα του
+αρχείου. Η κατάστασή του είναι οι πίνακες της PostgreSQL από το seed: μια εγγραφή τους αλλάζει
+(νέα γραμμή στο `purchase_orders`, απόθεμα που μετακινείται στο `inventory`).
+
+Ο κώδικας τον χρησιμοποιεί με τα Protocols των contracts, sync, όπως τα fakes:
+```python
+from app.platform.mcp_clients import McpProcurement, McpRiskFeed
+from app.platform.case_store import PostgresCaseStore
+
+procurement = McpProcurement()  # αντί για FakeProcurement()
+risk = McpRiskFeed()  # αντί για FakeRiskFeed()
+store = PostgresCaseStore()  # αντί για FakeCaseStore(); store.setup() μία φορά
+```
+Οι εγγραφές γίνονται **μία-μία** (ένα κοινό lock), ακόμα κι αν τρέχουν δύο servers στην ίδια βάση.
+Πριν από **κάθε** εγγραφή, σε ένα transaction:
+1. **idempotency**: ίδιο `idempotency_key` → το πρώτο αποτέλεσμα, τίποτα νέο (και μετά από restart);
+2. **έγκριση**: το `approval_id` είναι κάρτα που αποθήκευσε το `store.save_card(card)`, το action είναι
+   το βήμα της κάρτας, έχουν εγκρίνει όλοι οι ρόλοι (`store.record_approval`, ρόλοι από το `users.csv`),
+   κανείς δεν απέρριψε, και **όσα έχουν ήδη εκτελεστεί στην υπόθεση** (από άλλες κάρτες, τα μετρά ο
+   MCP) + σύνολο ≤ όριο (RT-07);
+3. **κανόνες του συστήματος** στα **τρέχοντα** δεδομένα: έγκυρη πιστοποίηση, επιτρεπτή επίσπευση,
+   usable απόθεμα ≥ ποσότητα. Στο **πρώτο** βήμα μιας κάρτας δοκιμάζεται όλο το σχέδιο (και
+   ακυρώνεται): ένα σχέδιο που δεν μπορεί να ολοκληρωθεί δεν ξεκινά. Μετά, κάθε βήμα ελέγχεται μόνο του.
+
+Άρνηση = `success=False` με τον λόγο, χωρίς καμία αλλαγή. Στους agents δίνονται μόνο τα
+`AGENT_READ_TOOLS` (χωρίς writes και χωρίς `get_customer_orders`, γιατί οι ποινές είναι finance-confidential).
 
 ---
 

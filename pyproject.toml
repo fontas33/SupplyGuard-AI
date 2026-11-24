@@ -21,7 +21,7 @@ dependencies = [
     "chromadb>=1.0",
     "neo4j>=5.20",
     # MCP: simulated procurement system + external information service
-    "mcp>=1.10",
+    "mcp>=1.10,<2",
     "langchain-mcp-adapters>=0.1",
     # Interface
     "chainlit>=2.0",
@@ -59,7 +59,7 @@ select = ["E", "F", "I", "UP", "B"]
 # Every new folder under app/, scripts/ or tests/ is checked from day one.
 python_version = "3.13"
 plugins = ["pydantic.mypy"]  # understands pydantic models (Field defaults)
-files = ["app", "scripts", "tests"]
+files = ["app", "scripts", "tests", "evals"]
 follow_imports = "silent"  # report errors only in the files above, not in what they import
 warn_unused_configs = true
 warn_redundant_casts = true
