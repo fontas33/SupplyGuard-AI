@@ -66,6 +66,9 @@ docker compose run --rm --build seed
 - `documents`: τα **έγγραφα** του `support-data/documents/` στη συλλογή `sg_documents` του pgvector
   (`scripts/ingest_documents.py`). Χρειάζεται τα Azure embedding keys στο `.env`. Ξαναχτίζεται σε
   κάθε εκτέλεση (δεν το γράφει η εφαρμογή) και ελέγχει το πλήθος των chunks.
+- `memories`: τις 40 εγκεκριμένες **μνήμες παλιών cases** (`approved_incident_memories.jsonl`) στη
+  συλλογή `sg_memories` του pgvector (`scripts/ingest_memories.py`). Δεν σβήνει ποτέ όσες έσωσε η
+  εφαρμογή (`save_summary`), εκτός με `--reset`.
 
 Ασφαλές να ξανατρέξει: δεν φορτώνει τίποτα δύο φορές, και **δεν σβήνει** ό,τι έγραψε η εφαρμογή
 (π.χ. παραγγελίες του MCP). Αν ένας πίνακας διαφέρει από το CSV, σταματά με σφάλμα χωρίς να αλλάξει
