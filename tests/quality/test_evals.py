@@ -201,3 +201,33 @@ def test_langsmith_scripts_read_the_endpoint_from_dotenv(
     )
     load_langsmith_env(env_file)
     assert os.environ["LANGSMITH_ENDPOINT"] == "https://eu.api.smith.langchain.com"
+
+
+class _Chunks:
+    """A DocumentRetriever that returns two chunks of the same document first."""
+
+    def search(self, query: str, user: object, k: int = 5, source_types: object = None) -> list:
+        from app.contracts import Evidence
+
+        ids = ["DOC-PRO-03-v1#0", "DOC-PRO-03-v1#1", "DOC-PRO-06-v1#0"]
+        return [
+            Evidence(
+                evidence_id=i,
+                source_id=i.split("#")[0],
+                source_type="procedure",
+                access_scope="internal",
+                claim="",
+                excerpt="",
+            )
+            for i in ids
+        ][:k]
+
+
+def test_a_document_retriever_is_scored_per_document() -> None:
+    from evals.retrieval import from_document_retriever, main
+
+    rank = from_document_retriever(_Chunks())
+    assert rank("q", get_user("u-pm-01"), 5) == ["DOC-PRO-03-v1", "DOC-PRO-06-v1"]
+    assert rank("q", get_user("u-pm-01"), 1) == ["DOC-PRO-03-v1"]
+    with pytest.raises(SystemExit):
+        main(["--with", "no-such-store"])

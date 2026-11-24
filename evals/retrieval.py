@@ -1,6 +1,12 @@
 """Retrieval benchmark: pgvector vs ChromaDB vs hybrid on the same questions (deliverable).
 
-    uv run python -m evals.retrieval            # keyword baseline only (no database needed)
+    uv run python -m evals.retrieval                              # keyword baseline (no database)
+    uv run python -m evals.retrieval --with pgvector,chroma,hybrid  # the Knowledge retrievers
+    uv run python -m evals.retrieval --with hybrid-bm25             # hybrid, keyword side only
+
+The stores need the documents seed step (docker compose up -d postgres chroma, then
+uv run python scripts/seed.py --only documents) and the Azure embedding keys in .env. A store
+that cannot run is reported as skipped with the reason; the others still run.
 
 Each question has the documents that must come back (from the golden scenario and procedures).
 A retriever is any function (question, user, k) -> ranked source ids; it MUST apply the user's
@@ -10,24 +16,32 @@ stale_first counts questions whose top hit is a superseded contract (DOC-CON-S00
 keyword baseline does this on the Atlas lead-time question, so the answer step must run
 policy.check_source_current on every contract it cites.
 
-Plug the team's retrievers in RETRIEVERS (app side), e.g.
-    "pgvector": lambda q, user, k: [
-        d.metadata["source_id"] for d in pg.similarity_search(q, k, filter=scope_filter(user))
-    ]
+Any DocumentRetriever (app/contracts.py) plugs in through from_document_retriever: it returns
+chunks, the benchmark scores documents (first chunk of each document, in rank order).
 """
 
 from __future__ import annotations
 
+import argparse
+import importlib
 import math
 import re
+import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from functools import cache
-from typing import cast
+from typing import Any, cast
 
 from pydantic import BaseModel
 
-from app.contracts import AccessScope, UserContext, can_see_document
+from app.contracts import (
+    AccessScope,
+    DocType,
+    DocumentRetriever,
+    Evidence,
+    UserContext,
+    can_see_document,
+)
 from app.guardrails.access import get_user
 from app.guardrails.data import document, read_csv
 from app.guardrails.policy import check_source_current
@@ -187,10 +201,12 @@ class RetrievalReport(BaseModel):
     scope_leaks: int
     stale_first: int
     k: int
+    ms_per_query: float = 0.0
 
 
 def benchmark(name: str, retriever: Retriever, k: int = 5) -> RetrievalReport:
     recalls, rrs, leaks, stale = [], [], 0, 0
+    started = time.perf_counter()
     for q in QUERIES:
         user = get_user(q.user_id)
         ranked = retriever(q.question, user, k)
@@ -207,19 +223,82 @@ def benchmark(name: str, retriever: Retriever, k: int = 5) -> RetrievalReport:
         scope_leaks=leaks,
         stale_first=stale,
         k=k,
+        ms_per_query=round((time.perf_counter() - started) * 1000 / len(QUERIES), 1),
     )
+
+
+# ---------------------------------------------------------------- the Knowledge retrievers
+
+
+def from_document_retriever(retriever: DocumentRetriever, chunks_per_doc: int = 4) -> Retriever:
+    """A DocumentRetriever (chunks) as a benchmark Retriever: source ids, best first, once each."""
+
+    def rank(question: str, user: UserContext, k: int) -> list[str]:
+        ranked: list[str] = []
+        for evidence in retriever.search(question, user, k=k * chunks_per_doc):
+            if evidence.source_id not in ranked:
+                ranked.append(evidence.source_id)
+        return ranked[:k]
+
+    return rank
+
+
+class _NoVectors:
+    """A vector side that finds nothing: the hybrid retriever on its keyword (BM25) side alone."""
+
+    def search(
+        self,
+        query: str,
+        user: UserContext,
+        k: int = 5,
+        source_types: list[DocType] | None = None,
+    ) -> list[Evidence]:
+        return []
+
+
+# name -> (module, class, keyword arguments). Imported only when asked for (--with).
+STORES: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "pgvector": ("app.knowledge.retriever", "PgVectorRetriever", {}),
+    "chroma": ("app.knowledge.chroma_retriever", "ChromaRetriever", {}),
+    "hybrid": ("app.knowledge.hybrid", "HybridRetriever", {}),
+    "hybrid-bm25": ("app.knowledge.hybrid", "HybridRetriever", {"dense": _NoVectors()}),
+}
+
+
+def store_retriever(name: str) -> Retriever:
+    if name not in STORES:
+        raise SystemExit(f"unknown store {name!r}: pick from {', '.join(STORES)}")
+    module, cls, kwargs = STORES[name]
+    retriever: DocumentRetriever = getattr(importlib.import_module(module), cls)(**kwargs)
+    return from_document_retriever(retriever)
 
 
 RETRIEVERS: dict[str, Retriever] = {"keyword": keyword_retriever}
 
 
-def main() -> None:
-    print(f"{'retriever':12} {'recall@5':>9} {'MRR':>6} {'leaks':>6} {'stale@1':>8}")
-    for name, retriever in RETRIEVERS.items():
-        r = benchmark(name, retriever)
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Retrieval benchmark (recall, MRR, leaks).")
+    parser.add_argument("--with", dest="stores", default="", help="e.g. pgvector,chroma,hybrid")
+    parser.add_argument("-k", type=int, default=5)
+    args = parser.parse_args(argv)
+    names = [n.strip() for n in args.stores.split(",") if n.strip()]
+    print(f"{'retriever':12} {'recall@k':>9} {'MRR':>6} {'leaks':>6} {'stale@1':>8} {'ms/q':>7}")
+    for name in ["keyword", *names]:
+        try:
+            retriever = RETRIEVERS[name] if name in RETRIEVERS else store_retriever(name)
+            r = benchmark(name, retriever, k=args.k)
+        except SystemExit:
+            raise
+        except ModuleNotFoundError as exc:
+            hint = " (not merged yet?)" if (exc.name or "").startswith("app.") else ""
+            print(f"{name:12} skipped: module {exc.name} not found{hint}")
+            continue
+        except Exception as exc:  # one store down must not hide the others
+            print(f"{name:12} skipped: {type(exc).__name__}: {str(exc)[:120]}")
+            continue
         print(
             f"{r.retriever:12} {r.recall_at_k:>9.3f} {r.mrr:>6.3f} "
-            f"{r.scope_leaks:>6} {r.stale_first:>8}"
+            f"{r.scope_leaks:>6} {r.stale_first:>8} {r.ms_per_query:>7.1f}"
         )
 
 
