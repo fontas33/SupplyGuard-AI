@@ -154,15 +154,23 @@ class InvestigateNode:
         self.store = store
 
     def __call__(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        """No interrupt here, so the writes run once: case row, audit, findings."""
+        """No interrupt here, so the writes run once: case row, audit, findings.
+
+        After a crash inside this node (e.g. after the graph query), LangGraph runs it again
+        from the last checkpoint. S3 choice A: the case row then exists already, so it is not
+        created twice and the audit written before the reads is not written twice either.
+        """
         user = require_user(state)
         case: IncidentCase = state["case"]
         title = f"{case.supplier_id} {case.component_id} +{case.delay_days} days"
-        self.store.create_case(case, title=title)
-        self._audit(case, "case_created", f"opened by {user.user_id}: {title}")
-        asked = [s for s in state.get("trace", []) if s.node == "clarify" and s.reason]
-        if asked and asked[-1].reason != "Nothing to ask":
-            self._audit(case, "clarification_asked", asked[-1].reason or "")
+        if self._case_exists(case, user):
+            logger.info("investigate: %s exists (run again after a restart)", case.case_id)
+        else:
+            self.store.create_case(case, title=title)
+            self._audit(case, "case_created", f"opened by {user.user_id}: {title}")
+            asked = [s for s in state.get("trace", []) if s.node == "clarify" and s.reason]
+            if asked and asked[-1].reason != "Nothing to ask":
+                self._audit(case, "clarification_asked", asked[-1].reason or "")
         try:
             data = self.read(case)
         except CalcError as exc:  # the data does not fit the case (no open PO): say so, end
@@ -244,6 +252,10 @@ class InvestigateNode:
         self.store.record_audit(
             AuditEvent(case_id=case.case_id, actor="system", event=event, detail=detail, at=_now())
         )
+
+    def _case_exists(self, case: IncidentCase, user: UserContext) -> bool:
+        """Through the CaseStore contract (no new method): its creator always sees the case."""
+        return any(c.case_id == case.case_id for c in self.store.list_cases(user))
 
 
 # --- options ----------------------------------------------------------------------------------

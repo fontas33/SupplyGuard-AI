@@ -109,10 +109,11 @@ def fake_tools() -> ToolBundle:
 def real_tools() -> ToolBundle:
     """The real implementations the team has delivered; the rest stay fakes, declared.
 
-    Nothing connects here: Postgres opens a connection per call, the Neo4j driver and the
-    pgvector store connect on first use.
+    Nothing connects here: Postgres opens a connection per call (the simulated writer creates
+    its table on first use), the Neo4j driver and the pgvector store connect on first use.
     """
     from app.adapters.risk import McpRiskFeed
+    from app.adapters.sim_procurement import PostgresSimulatedWriter
     from app.adapters.upstream import Neo4jUpstreamRegions
     from app.knowledge.graph_tools import Neo4jGraphTools
     from app.knowledge.inventory_tools import PostgresInventoryTools
@@ -120,7 +121,7 @@ def real_tools() -> ToolBundle:
 
     return _announce(
         ToolBundle(
-            procurement=PostgresProcurementTools(writer=FakeProcurement()),
+            procurement=PostgresProcurementTools(writer=PostgresSimulatedWriter()),
             inventory=PostgresInventoryTools(),
             graph=Neo4jGraphTools(),
             retriever=PgVectorRetriever(),
