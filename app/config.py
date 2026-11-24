@@ -52,6 +52,7 @@ NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "supplyguard123")
 CHROMA_HOST = os.getenv("CHROMA_HOST", "localhost")
 CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8001"))
 EXTERNAL_INFO_URL = os.getenv("EXTERNAL_INFO_URL", "http://localhost:8099")
+MCP_EXTERNAL_INFO_URL = os.getenv("MCP_EXTERNAL_INFO_URL", "http://localhost:8100/mcp")
 
 
 def sqlalchemy_url() -> str:

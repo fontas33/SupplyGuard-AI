@@ -42,7 +42,7 @@ assistant_message_autoscroll = true
 auto_tag_thread = true
 
 # Allow users to edit their own messages
-edit_message = true
+edit_message = false
 
 # Allow users to share threads (backend + UI). Requires an app-defined on_shared_thread_view callback.
 allow_thread_sharing = false
@@ -114,7 +114,7 @@ reaction_on_message_received = false
 
 [UI]
 # Name of the assistant.
-name = "SupplyGuard-AI"
+name = "SupplyGuard AI"
 
 # default_theme = "dark"
 
