@@ -61,6 +61,7 @@ from app.graph.scope import (
     visible_report,
 )
 from app.graph.state import WorkflowState
+from app.guardrails.tracing import trace_config
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
@@ -200,7 +201,7 @@ class WorkflowBridge:
             raise case_not_available(user, case_id, "start() on a case_id in use")
         logger.info("bridge.start: case %s by %s", case_id, user.user_id)
         new: WorkflowState = {"messages": [HumanMessage(text)], "user": user}
-        self._invoke(case_id, new)
+        self._invoke(user, case_id, new, step="start")
         return self._outcome(user, case_id)
 
     def answer(self, user: UserContext, case_id: str, answers: Mapping[str, str | None]) -> Outcome:
@@ -214,7 +215,7 @@ class WorkflowBridge:
                 hint='send None for "don\'t know", e.g. {"supplier_id": None}, never {}',
             )
         logger.info("bridge.answer: case %s, fields %s", case_id, sorted(answers))
-        self._invoke(case_id, Command(resume=dict(answers)))
+        self._invoke(user, case_id, Command(resume=dict(answers)), step="answer")
         return self._outcome(user, case_id)
 
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
@@ -236,7 +237,7 @@ class WorkflowBridge:
             "login": user.model_dump(mode="json"),
             "decision": decision.model_dump(mode="json"),
         }
-        self._invoke(case_id, Command(resume=answer))
+        self._invoke(user, case_id, Command(resume=answer), step="decide")
         return self._outcome(user, case_id)
 
     def retry(self, user: UserContext, case_id: str) -> Outcome:
@@ -247,9 +248,10 @@ class WorkflowBridge:
         logger.info("bridge.retry: case %s by %s", case_id, user.user_id)
         config = _config(case_id)
         if self.graph.get_state(config).interrupts:  # paused in wait_retry (a tool error)
-            self._invoke(case_id, Command(resume={"login": user.model_dump(mode="json")}))
+            login = {"login": user.model_dump(mode="json")}
+            self._invoke(user, case_id, Command(resume=login), step="retry")
         else:  # the app died inside execute: continue from the checkpoint
-            self._invoke(case_id, None)
+            self._invoke(user, case_id, None, step="retry")
         return self._outcome(user, case_id)
 
     # --- read only --------------------------------------------------------------------------
@@ -266,7 +268,7 @@ class WorkflowBridge:
         snapshot = self._visible(user, case_id)
         if snapshot.next and not snapshot.interrupts and "execute" not in snapshot.next:
             logger.warning("bridge: case %s was cut at %s; continuing it", case_id, snapshot.next)
-            self._invoke(case_id, None)  # a bug here also ends the case as failed (#15)
+            self._invoke(user, case_id, None, step="resume")  # a bug here: failed too (#15)
             snapshot = self.graph.get_state(_config(case_id))
         return self._pending(user, case_id, snapshot)
 
@@ -298,7 +300,7 @@ class WorkflowBridge:
 
     # --- helpers ----------------------------------------------------------------------------
 
-    def _invoke(self, case_id: str, payload: Any) -> None:
+    def _invoke(self, user: UserContext, case_id: str, payload: Any, *, step: str) -> None:
         """Run the graph. A bug (any error outside TOOL_ERRORS) is NOT a Retry: the case is
         marked failed (state, CaseStore, audit) and the UI gets a BridgeError.
 
@@ -311,7 +313,8 @@ class WorkflowBridge:
             # LangGraph's default ("async") writes it in the background while execute already
             # runs: a kill -9 there lost the "approved, go to execute" checkpoint and the case
             # was silently forgotten (S3b step 4, real SIGKILL). Costs one wait per step.
-            self.graph.invoke(payload, _config(case_id), durability="sync")
+            config = trace_config(case_id, user_id=user.user_id, step=step)  # one thread per case
+            self.graph.invoke(payload, config, durability="sync")
         except BridgeError:
             raise
         except TOOL_ERRORS:  # not from a node (execute catches them): the checkpointer is down
