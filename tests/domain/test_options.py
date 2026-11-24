@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-from fakes import needs_support_data
+from markers import needs_support_data
 
 from app.contracts import (
     CreatePO,

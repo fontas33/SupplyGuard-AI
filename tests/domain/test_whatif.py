@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
-from fakes import needs_support_data
+from markers import needs_support_data
 
 from app.contracts import Role, payload_hash
 from app.domain.calc import CalcError, qty_per_unit

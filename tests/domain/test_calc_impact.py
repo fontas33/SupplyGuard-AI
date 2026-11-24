@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import date
 
 import pytest
-from fakes import SUPPORT_DATA, FakeGraph, needs_support_data, read_csv
+from fakes import SUPPORT_DATA, FakeGraph, read_csv
+from markers import needs_support_data
 
 from app.contracts import InventoryRow
 from app.domain.calc import (
@@ -68,7 +69,7 @@ def test_usable_by_location_matches_golden() -> None:
 
 def test_component_filter_is_exact_equality() -> None:
     inventory = mc17().inventory
-    # Guard (rule 67): the trap is in the data. MC-170..MC-179 start with "MC-17".
+    # Guard: the trap is in the data. MC-170..MC-179 start with "MC-17".
     lookalikes = {r.component_id for r in inventory if r.component_id.startswith("MC-17")}
     assert len(lookalikes - {"MC-17"}) >= 5
     prefix_total = sum(r.usable for r in inventory if r.component_id.startswith("MC-17"))

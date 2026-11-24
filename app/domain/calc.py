@@ -29,7 +29,7 @@ from app.contracts import (
 )
 
 # structured/locations.csv: the warehouse of each plant. W-HUB has no plant (transfer source).
-# tests/domain/test_calc.py checks this against the CSV (guard, rule 67).
+# tests/domain/test_calc_impact.py checks this against the CSV (guard).
 FACTORY_WAREHOUSE: Mapping[FactoryId, LocationId] = {"F1": "W-STU", "F2": "W-KAT", "F3": "W-LYO"}
 HUB: LocationId = "W-HUB"
 
