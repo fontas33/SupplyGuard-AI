@@ -6,9 +6,9 @@ SAYS so: a warning in the log and the part in `simulated`, which the bridge show
 ("procurement.execute: simulated"). Never a silent fake in the demo.
 
 Real today: procurement reads (Postgres), inventory (Postgres), graph and upstream regions
-(Neo4j), retriever (pgvector), risk (external-info MCP, S3 step 2). Still simulated:
-procurement.execute (no procurement MCP yet), memory (PgVectorCaseMemory, PR #12, not on
-develop yet), store (no CaseStore tables yet).
+(Neo4j), retriever (pgvector), risk (external-info MCP, S3 step 2), store (our sg_ tables,
+S3 step 4). Still simulated: procurement.execute (no procurement MCP yet; its executed keys
+are kept in Postgres all the same) and memory (PgVectorCaseMemory, PR #12, not on develop).
 """
 
 from __future__ import annotations
@@ -139,6 +139,7 @@ def real_tools() -> ToolBundle:
     Nothing connects here: Postgres opens a connection per call (the simulated writer creates
     its table on first use), the Neo4j driver and the pgvector store connect on first use.
     """
+    from app.adapters.case_store import PostgresCaseStore
     from app.adapters.risk import McpRiskFeed
     from app.adapters.sim_procurement import PostgresSimulatedWriter
     from app.adapters.upstream import Neo4jUpstreamRegions
@@ -155,8 +156,8 @@ def real_tools() -> ToolBundle:
             risk=McpRiskFeed(),
             regions=Neo4jUpstreamRegions(),
             memory=FakeCaseMemory(),
-            store=FakeCaseStore(),
-            simulated=frozenset({"procurement.execute", "memory", "store"}),
+            store=PostgresCaseStore(),
+            simulated=frozenset({"procurement.execute", "memory"}),
         ),
         "real",
     )

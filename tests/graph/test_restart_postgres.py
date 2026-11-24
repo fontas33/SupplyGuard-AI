@@ -3,9 +3,9 @@ WorkflowBridge (new process = new checkpointer, new tool objects) on the same Po
 
 Expected for every point: resume from the checkpoint, the same approval payload, no action run
 twice. Two checkpointers = two processes (rule 77); one red check with InMemorySaver proves the
-test needs Postgres. The store stays the simulated in-memory one (shared: the "other system"
-that survives), the write is the Postgres simulated writer. No LLM: a fake extract model.
-Only our own rows are deleted (unique case ids).
+test needs Postgres. Each process has its OWN objects: PostgresCaseStore and the Postgres
+simulated writer, so only the database is shared, as in the demo. No LLM: a fake extract
+model. Only our own rows are deleted (unique case ids).
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from markers import needs_support_data
 
+from app.adapters.case_store import PostgresCaseStore
 from app.adapters.procurement import PostgresProcurementTools, ProcurementWriter
 from app.adapters.sim_procurement import PostgresSimulatedWriter
 from app.adapters.tools import fake_tools
@@ -34,7 +35,7 @@ from app.contracts import (
     UserContext,
     make_idempotency_key,
 )
-from app.fakes import FakeCaseStore, FakeGraph, FakeProcurement, load_users
+from app.fakes import FakeGraph, FakeProcurement, load_users
 from app.graph.bridge import WorkflowBridge
 from graph.helpers import ATLAS_12, extract
 from graph.test_rerun_investigate import DiesAfterGraphQuery, Killed
@@ -79,16 +80,19 @@ class KillingWriter:
 
 @dataclass
 class World:
-    """What survives a restart: Postgres (checkpoints + executed keys) and the case store."""
+    """What survives a restart: Postgres only (checkpoints, executed keys, case store)."""
 
     case_id: str
-    store: FakeCaseStore = field(default_factory=FakeCaseStore)
     savers: list[Any] = field(default_factory=list)
+
+    @property
+    def store(self) -> PostgresCaseStore:
+        return PostgresCaseStore()  # a fresh object reads what any process wrote
 
     def process(
         self, writer: ProcurementWriter | None = None, graph: FakeGraph | None = None
     ) -> WorkflowBridge:
-        """A new 'process': new checkpointer, new tool objects, same Postgres and store."""
+        """A new 'process': new checkpointer, new tool objects, only Postgres is shared."""
         from app.config import make_checkpointer
 
         saver = make_checkpointer()
@@ -98,7 +102,7 @@ class World:
             fresh,
             procurement=PostgresProcurementTools(writer=writer or PostgresSimulatedWriter()),
             graph=graph or fresh.graph,
-            store=self.store,
+            store=PostgresCaseStore(),
         )
         return WorkflowBridge.real(
             tools=tools,
@@ -129,6 +133,7 @@ def world() -> Iterator[World]:
     for saver in w.savers:
         saver.delete_thread(w.case_id)
         saver.conn.close()
+    PostgresCaseStore().delete_case(w.case_id)
 
 
 def decide(bridge: WorkflowBridge, case_id: str, card: Approval, user: UserContext) -> Any:
@@ -169,6 +174,7 @@ def test_approval_pending_same_card_after_restart(world: World) -> None:
     done = decide(after, world.case_id, after_pm, FC)
     assert isinstance(done, Done) and done.status == "executed"
     assert len(world.executed_keys()) == len(card.card.actions)
+    assert [a.user_id for a in world.store.approvals_of(world.case_id)] == ["u-pm-01", "u-fc-01"]
 
 
 def test_without_postgres_the_restart_loses_the_card(world: World) -> None:
@@ -198,13 +204,15 @@ def test_after_graph_query_resumes_without_asking_or_double_audit(world: World) 
 
     clean = World(case_id=world.case_id + "-clean")
     clean_card = to_card(clean.process(), clean.case_id)
+    clean_events = [e.event for e in clean.store.audit_of(clean.case_id)]
     for saver in clean.savers:
         saver.delete_thread(clean.case_id)
         saver.conn.close()
+    clean.store.delete_case(clean.case_id)
     assert pending.card.actions == clean_card.card.actions
     assert pending.card.total_cost_eur == clean_card.card.total_cost_eur
-    events = [e.event for e in world.store.audit]
-    assert events == [e.event for e in clean.store.audit]
+    events = [e.event for e in world.store.audit_of(world.case_id)]
+    assert events == clean_events  # the same audit as without the crash, nothing twice
     assert events.count("case_created") == 1
 
 
@@ -228,6 +236,7 @@ def test_killed_in_execute_is_a_retry_and_nothing_runs_twice(
     assert isinstance(pending, Retry) and pending.error is None
     assert pending.card.payload_hash == after_pm.card.payload_hash  # same approval payload
     assert pending.approved_by == ["u-pm-01", "u-fc-01"]  # nobody approves again
+    assert len(world.store.approvals_of(world.case_id)) == 2
 
     done = after.retry(PM, world.case_id)
     assert isinstance(done, Done) and done.status == "executed"
