@@ -67,11 +67,13 @@ def test_expand_reads_the_manifest_ranges() -> None:
 
 @pytest.fixture(scope="module")
 def issues() -> Iterator[list[Issue]]:
-    from app.config import get_pg_connection
-    from scripts.load_structured import load_all
+    """Own schema (tests/pg_schema.py), loaded from the CSV: the app's tables (and the orders the
+    procurement MCP wrote there in a demo) are never read or changed by the test."""
+    from pg_schema import own_schema
 
-    with get_pg_connection() as conn:
-        load_all(conn)  # "already loaded" when the seed ran
+    from app.config import get_pg_connection
+
+    with own_schema("test_data_quality"), get_pg_connection() as conn:
         yield scan(conn)
 
 
