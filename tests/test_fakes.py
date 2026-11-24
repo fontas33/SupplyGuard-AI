@@ -437,6 +437,22 @@ def test_bridge_list_cases_hides_other_users_cases(users: dict[str, UserContext]
         bridge.start(users["u-ro-01"], "CASE-4", "Atlas")
 
 
+def test_no_change_after_an_executed_step(users: dict[str, UserContext]) -> None:
+    pm, fc = users["u-pm-01"], users["u-fc-01"]
+    bridge = FakeBridge()
+    card = bridge.start(pm, "CASE-6", "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    after_pm = bridge.decide(pm, "CASE-6", approve(card, pm))
+    assert isinstance(after_pm, Approval)
+    done = bridge.decide(fc, "CASE-6", approve(after_pm, fc))
+    assert isinstance(done, Done) and any(r.success for r in done.results)
+    change = approve(after_pm, fc, "change", change=PlanChange(action_index=3, qty=2500))
+    with pytest.raises(BridgeError, match="already executed") as error:
+        bridge.decide(fc, "CASE-6", change)
+    assert error.value.hint is not None and "Retry" in error.value.hint
+    assert bridge.procurement is not None and len(bridge.procurement.created_pos) == 1
+
+
 def test_bridge_checks_access_before_anything_else(users: dict[str, UserContext]) -> None:
     bridge = FakeBridge()
     pm, analyst, viewer, fc = (users[u] for u in ("u-pm-01", "u-an-01", "u-ro-01", "u-fc-01"))

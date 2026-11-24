@@ -615,7 +615,11 @@ class PlanChange(BaseModel):
 
 
 class ApprovalDecision(BaseModel):
-    """The answer to an approval card. user_id and role come from the login, not the chat."""
+    """The answer to an approval card. user_id and role come from the login, not the chat.
+
+    'change' only BEFORE any step runs. Once a step is executed, the only way on is Retry: a
+    change = new hash = new idempotency keys = the executed steps would run twice.
+    """
 
     decision: Literal["approve", "reject", "change"]
     user_id: str
@@ -962,7 +966,8 @@ class WorkflowBridgeProtocol(Protocol):
         ...
 
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
-        """Approve / reject / change. Returns the next Approval when another role must approve."""
+        """Approve / reject / change. Returns the next Approval when another role must approve.
+        'change' after an executed step = BridgeError (only Retry: no new hash, no new keys)."""
         ...
 
     def get_pending(self, user: UserContext, case_id: str) -> Question | Approval | Retry | None:

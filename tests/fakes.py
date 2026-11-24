@@ -710,6 +710,7 @@ class FakeBridge:
     decide(change)     -> Approval with the changed action, NEW hash, approvals reset
     Wrong role / stale hash -> the same card with card.error (never an exception).
     A user who may not see the case (can_see_case) -> BridgeError, checked first.
+    change after an executed step -> BridgeError (only Retry).
     """
 
     data_dir: Path = SUPPORT_DATA
@@ -768,6 +769,12 @@ class FakeBridge:
 
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
         state = self._visible(user, case_id)
+        executed = [r for r in (state.done.results if state.done else []) if r.success]
+        if decision.decision == "change" and executed:
+            raise BridgeError(
+                f"case {case_id}: {len(executed)} step(s) already executed, the plan cannot change",
+                hint="a change = new hash = new idempotency keys = double execution; use Retry",
+            )
         if state.status != "approval" or state.approval is None:
             raise BridgeError(f"case {case_id} has no approval card waiting")
         card = state.approval.card
