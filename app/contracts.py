@@ -9,11 +9,11 @@ every role it affects; see CONTRIBUTING.md section 5 and CONTRACTS.md).
     5. Procurement actions + payload hash          (Workflow <-> Platform MCP)
     6. Approval, results, trace, report            (Workflow <-> Interface)
     7. Graph state                                 (Workflow owns, Interface/Quality read)
-    8. Tool Protocols                              (fakes with the same signatures: tests/fakes.py)
+    8. Tool Protocols                              (fakes with the same signatures: app/fakes.py)
     9. Case store                                  (Platform tables, Workflow writes, UI lists)
    10. UI bridge                                   (Workflow provides, Interface calls)
 
-Until a real part exists, each role works against the fakes in tests/fakes.py.
+Until a real part exists, each role works against the fakes in app/fakes.py.
 """
 
 from __future__ import annotations
@@ -741,7 +741,7 @@ class IncidentState(TypedDict, total=False):
 
 
 # ---------------------------------------------------------------------------
-# 8. Tool Protocols. Fakes in tests/fakes.py have the same signatures (swap = one line).
+# 8. Tool Protocols. Fakes in app/fakes.py have the same signatures (swap = one line).
 #    Call them with keyword arguments (positional = wrong value in the wrong field).
 # ---------------------------------------------------------------------------
 

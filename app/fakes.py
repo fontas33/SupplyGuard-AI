@@ -1,4 +1,4 @@
-"""Fakes of every Protocol in app/contracts.py, on the REAL support-data/ files (test-only code).
+"""Fakes of every Protocol in app/contracts.py, on the REAL support-data/ files.
 Owner: Workflow.
 
 Same signatures as the real tools, same shared rules (match_suppliers, can_see_document,

@@ -15,23 +15,6 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from fakes import (
-    ROOT,
-    SUPPORT_DATA,
-    FakeBridge,
-    FakeCaseMemory,
-    FakeCaseStore,
-    FakeGraph,
-    FakeInventory,
-    FakeProcurement,
-    FakeRetriever,
-    FakeRiskFeed,
-    fake_extract_model,
-    load_users,
-    looks_like_injection,
-    read_csv,
-    scenario_date,
-)
 from markers import needs_support_data
 
 from app.contracts import (
@@ -51,6 +34,23 @@ from app.contracts import (
     finding_from_evidence,
     make_idempotency_key,
     payload_hash,
+)
+from app.fakes import (
+    ROOT,
+    SUPPORT_DATA,
+    FakeBridge,
+    FakeCaseMemory,
+    FakeCaseStore,
+    FakeGraph,
+    FakeInventory,
+    FakeProcurement,
+    FakeRetriever,
+    FakeRiskFeed,
+    fake_extract_model,
+    load_users,
+    looks_like_injection,
+    read_csv,
+    scenario_date,
 )
 
 pytestmark = needs_support_data
@@ -507,14 +507,15 @@ def test_fake_extract_model_gives_structured_output() -> None:
 
 
 def test_fakes_import_without_pytest() -> None:
-    # The UI container has no dev packages: importing pytest there = ModuleNotFoundError.
-    # Loaded the way pytest loads it (tests/ on sys.path): a third-party package installs its
-    # own top-level `tests` in site-packages, so `import tests.fakes` would find that one.
-    code = 'import sys; sys.modules["pytest"] = None; import fakes; print("ok")'
+    # The UI imports `from app.fakes import FakeBridge` in a container without dev packages
+    # (no pytest), from the repo root only: tests/ is NOT on the path there. literalai (a
+    # Chainlit dependency) installs its own top-level `tests` package, so the fakes live in app/.
+    code = 'import sys; sys.modules["pytest"] = None; from app.fakes import FakeBridge; print("ok")'
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     result = subprocess.run(
         [sys.executable, "-c", code],
         cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": f"{ROOT / 'tests'}{os.pathsep}{ROOT}"},
+        env={**env, "PYTHONPATH": str(ROOT)},
         capture_output=True,
         text=True,
         check=False,
