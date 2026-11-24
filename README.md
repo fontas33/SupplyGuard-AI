@@ -36,7 +36,7 @@ docker compose up -d postgres neo4j chroma external-info mcp-external-info mcp-p
 docker compose ps                             # περίμενε μέχρι να γράφουν (healthy)
 uv sync
 uv run python scripts/check_services.py       # όλα OK; (περιμένει το Neo4j έως 60")
-uv run chainlit run app/ui/main.py -w         # το UI με auto-reload
+uv run python -m chainlit run app/ui/main.py -w # το UI με auto-reload
 ```
 
 | Τι | Πού |
