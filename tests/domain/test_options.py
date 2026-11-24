@@ -166,7 +166,9 @@ def test_every_option_has_evidence_for_its_rows() -> None:
 def test_options_are_deterministic_same_hash_twice() -> None:
     first = build_options(mc17_inputs())
     second = build_options(mc17_inputs())
-    assert [payload_hash(o.actions) for o in first] == [payload_hash(o.actions) for o in second]
+    assert [payload_hash(case_id="GOLD-001", actions=o.actions) for o in first] == [
+        payload_hash(case_id="GOLD-001", actions=o.actions) for o in second
+    ]
 
 
 def test_option_over_the_cap_is_not_feasible() -> None:

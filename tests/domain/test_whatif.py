@@ -49,8 +49,8 @@ def test_same_plan_means_same_payload_hash() -> None:
 
     inputs = mc17_inputs()
     raised = replace(inputs, ctx=replace(inputs.ctx, spending_cap_eur=Decimal("90000")))
-    assert [payload_hash(o.actions) for o in build_options(inputs)] == [
-        payload_hash(o.actions) for o in build_options(raised)
+    assert [payload_hash(case_id="GOLD-001", actions=o.actions) for o in build_options(inputs)] == [
+        payload_hash(case_id="GOLD-001", actions=o.actions) for o in build_options(raised)
     ]
 
 
