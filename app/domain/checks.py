@@ -16,6 +16,8 @@ from decimal import Decimal
 from app.contracts import (
     ChallengeFinding,
     CreatePO,
+    ExpeditePO,
+    PurchaseOrderRow,
     RecoveryOption,
     RiskAlert,
     StockTransfer,
@@ -29,6 +31,7 @@ SUPPLIERS = "structured/suppliers.csv"
 INVENTORY = "structured/inventory.csv"
 GRAPH_UPSTREAM = "graph/rel_sources_from.csv"
 POLICIES = "config/policies.json"
+PURCHASE_ORDERS = "structured/purchase_orders.csv"
 EXTERNAL_INFO = "mcp:external-info"  # evidence prefix of a RiskFeed alert, + "#<region>"
 
 
@@ -327,3 +330,30 @@ def option_findings(
         found += _transfer_findings(component_id, location, qty, ctx)
     found += [f for f in (check_cost_cap(option, ctx), check_evidence(option)) if f is not None]
     return sorted(found, key=lambda f: f.severity != "block")
+
+
+def check_expedite_fee(
+    action: ExpeditePO, po: PurchaseOrderRow, contract_id: str | None
+) -> ChallengeFinding | None:
+    """PRO-02: the signed contract wins over an e-mail. A fee different from the contract's
+    (the PO row's expedite_fee_pct, clause 6 of the contract) blocks: 10% per the Cordillera
+    e-mail vs 6% per DOC-CON-S004-v1. Same check name as the Quality gate (Thomas).
+
+    contract_id = the supplier's contract in force (documents index); None = only the PO row.
+    """
+    if action.fee_pct == po.expedite_fee_pct:
+        return None
+    evidence = [row_ref(PURCHASE_ORDERS, po.po_id)]
+    if contract_id is not None:
+        evidence.append(contract_id)
+    source = contract_id or "the contract terms on the PO"
+    return ChallengeFinding(
+        severity="block",
+        check="expedite_fee_conflict",
+        message=(
+            f"Expedite fee {action.fee_pct}% on {po.po_id} differs from the contract "
+            f"({po.expedite_fee_pct}% per {source}). The contract wins (PRO-02): "
+            f"use {po.expedite_fee_pct}%, or get a signed amendment first."
+        ),
+        evidence_ids=evidence,
+    )

@@ -13,8 +13,8 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from fakes import SUPPORT_DATA
 
+from app.fakes import SUPPORT_DATA
 from app.knowledge.data_quality import Issue, scan, scan_documents, to_finding
 
 # Kinds that are not rules on the data of one table (see the module docstring).

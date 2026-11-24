@@ -12,7 +12,9 @@ from markers import needs_support_data
 from app.contracts import (
     ChallengeFinding,
     CreatePO,
+    ExpeditePO,
     LocationId,
+    PurchaseOrderRow,
     RecoveryOption,
     RiskAlert,
     StockTransfer,
@@ -24,6 +26,7 @@ from app.domain.checks import (
     check_certification,
     check_cost_cap,
     check_evidence,
+    check_expedite_fee,
     check_shared_upstream,
     is_blocked,
     offer_findings,
@@ -347,3 +350,30 @@ def test_order_9000_from_cordillera_is_blocked_ev_0095() -> None:
         if f.severity == "block"
     ]
     assert blocks == ["capacity", "spending_cap"]  # 9,000 > 3,000/month and 89,178 > 75,000
+
+
+# --- expedite fee: the contract wins over the e-mail (PRO-02) ----------------------------------
+
+
+def _po_9002() -> PurchaseOrderRow:
+    po = next(p for p in mc17_inputs().open_pos if p.po_id == "PO-2026-9002")
+    assert po.expedite_fee_pct == Decimal("6")  # guard: the contract fee in the data
+    return po
+
+
+@pytest.mark.parametrize(
+    ("fee", "blocked"), [(Decimal("10"), True), (Decimal("6"), False), (Decimal("6.00"), False)]
+)
+def test_expedite_fee_other_than_the_contract_blocks(fee: Decimal, blocked: bool) -> None:
+    po = _po_9002()
+    action = ExpeditePO(po_id=po.po_id, days_gain=7, fee_pct=fee)
+    finding = check_expedite_fee(action, po, "DOC-CON-S004-v1")
+    if not blocked:
+        assert finding is None
+        return
+    assert finding is not None and finding.severity == "block"
+    assert finding.check == "expedite_fee_conflict"  # the same name as the Quality gate
+    assert finding.evidence_ids == [
+        "structured/purchase_orders.csv#PO-2026-9002",
+        "DOC-CON-S004-v1",
+    ]

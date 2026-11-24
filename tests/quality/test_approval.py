@@ -5,7 +5,6 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
-from fakes import FakeProcurement
 
 from app.contracts import (
     ApprovalDecision,
@@ -15,6 +14,7 @@ from app.contracts import (
     make_idempotency_key,
     payload_hash,
 )
+from app.fakes import FakeProcurement
 from app.guardrails.approval import (
     ApprovalProblem,
     ApprovalRequired,
