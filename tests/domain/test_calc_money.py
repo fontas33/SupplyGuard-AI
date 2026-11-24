@@ -15,6 +15,7 @@ from app.domain.calc import (
     approval_tier,
     at_risk_orders,
     order_penalty,
+    orders_in_shortage_window,
     parse_approval_tiers,
     penalty_exposure,
     recovery_cost,
@@ -96,7 +97,8 @@ def test_weeks_late_counts_started_weeks(days: int, weeks: int) -> None:
     assert weeks_late(days) == weeks
 
 
-def test_penalty_exposure_of_the_77_orders() -> None:
+def test_penalty_function_on_the_77_orders() -> None:
+    # The function itself; build_impact passes only the 36 shortage-window orders.
     orders = risky()
     # 32 orders at 2%/week, 19 at 1%/week, 26 without penalty. 12 days = 2 weeks.
     assert penalty_exposure(orders, 2) == Decimal("831940.07")
@@ -118,8 +120,22 @@ def test_impact_keeps_revenue_and_penalty_apart() -> None:
         original_arrival=data.original_arrival,
         delayed_arrival=data.delayed_arrival,
     )
-    assert impact.revenue_at_risk_eur == Decimal("37983380.43")
-    assert impact.penalty_exposure_eur == Decimal("831940.07")
+    assert impact.revenue_at_risk_eur == Decimal("37983380.43")  # all 77 orders
+    # DOC-PRO-12-v1: penalties only for orders that actually miss their date = the 36 orders
+    # due in the shortage window (day 7-19), not the 77.
+    assert impact.penalty_exposure_eur == Decimal("424256.43")
+
+
+def test_penalty_only_for_orders_that_miss_their_date() -> None:
+    data = mc17()
+    orders = risky()
+    window = orders_in_shortage_window(orders, data.scenario_date, 7, 19)
+    assert len(window) == 36
+    assert penalty_exposure(window, 2) == Decimal("424256.43")
+    # Guard: orders outside the window do carry penalty rates, so the filter matters.
+    outside = [o for o in orders if o not in window]
+    assert penalty_exposure(outside, 2) > 0
+    assert penalty_exposure(window, 2) < penalty_exposure(orders, 2)
 
 
 # --- recovery cost ----------------------------------------------------------------------------

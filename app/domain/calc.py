@@ -319,8 +319,9 @@ def order_penalty(order: CustomerOrderRow, weeks: int) -> Decimal:
 
 
 def penalty_exposure(orders: Iterable[CustomerOrderRow], weeks: int) -> Decimal:
-    """Late penalties if every order slips `weeks` weeks: once per order, cap 5%, kept apart
-    from revenue_at_risk and from the recovery cost (brief: never count penalties twice)."""
+    """Late penalties of the given orders if each slips `weeks` weeks: once per order, cap 5%,
+    kept apart from revenue_at_risk and from the recovery cost (brief, DOC-PRO-12-v1).
+    Pass only the orders that actually miss their date (orders_in_shortage_window)."""
     return _cents(sum((order_penalty(o, weeks) for o in _unique(orders)), Decimal("0")))
 
 
@@ -399,8 +400,10 @@ def build_impact(
     """All impact numbers in one Impact. MC-17: usable 3,200, demand 450/day, first stockout
     day 7, uncovered 5,350, 6 products, 77 orders.
 
-    penalty_exposure assumes every at-risk order slips by the whole delay (original ->
-    delayed arrival, 12 days = 2 started weeks): an upper bound, like revenue at risk.
+    Revenue at risk: all 77 at-risk orders (exposure). Penalty exposure: ONLY the orders that
+    actually miss their date, i.e. due inside the shortage window (36 for MC-17), once per
+    order, capped at 5% (DOC-PRO-12-v1). Weeks late = started weeks of the whole delay
+    (original -> delayed arrival, 12 days = 2 weeks).
     """
     rows = list(inventory)
     totals = stock_totals(rows, component_id)
@@ -408,6 +411,8 @@ def build_impact(
     daily = sum(demand_by_factory.values())
     delayed_day = day_number(delayed_arrival, scenario_date)
     risky = at_risk_orders(orders, products, scenario_date, window_days)
+    stockout = first_stockout_day(totals.usable, daily)
+    missing_date = orders_in_shortage_window(risky, scenario_date, stockout, delayed_day)
     weeks = weeks_late((delayed_arrival - original_arrival).days)
     return Impact(
         on_hand=totals.on_hand,
@@ -416,10 +421,10 @@ def build_impact(
         usable=totals.usable,
         daily_demand=daily,
         days_of_cover=days_of_cover(per_location, demand_by_factory),
-        first_stockout_day=first_stockout_day(totals.usable, daily),
+        first_stockout_day=stockout,
         uncovered_units=uncovered_units(totals.usable, daily, delayed_day),
         affected_products=sorted(products),
         at_risk_order_ids=[o.order_id for o in risky],
         revenue_at_risk_eur=revenue_at_risk(risky),
-        penalty_exposure_eur=penalty_exposure(risky, weeks),
+        penalty_exposure_eur=penalty_exposure(missing_date, weeks),
     )
