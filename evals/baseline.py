@@ -36,6 +36,7 @@ from app.guardrails.policy import (
     check_plan,
     check_source_current,
     check_supplier,
+    delayed_arrival_day,
     delivery_date,
     latest_contract,
     offer,
@@ -100,16 +101,20 @@ def impact(component_id: str) -> tuple[list[str], list[dict[str, str]]]:
 
 # ---------------------------------------------------------------- recovery plan (golden path)
 
+# Day the delayed Atlas MC-17 delivery lands (promised 26/10 + 12 days = 07/11, day 19).
+ATLAS_DAY = delayed_arrival_day("S001", "MC-17", 12)
+
 
 def screen_alternatives(
-    component_id: str, affected: str, needed_within_days: int
+    component_id: str, affected: str, delay_days: int
 ) -> dict[str, list[ChallengeFinding]]:
+    arrival = delayed_arrival_day(affected, component_id, delay_days)
     return {
         row["supplier_id"]: check_supplier(
             row["supplier_id"],
             component_id,
             affected_supplier_id=affected,
-            needed_within_days=needed_within_days,
+            delayed_arrival_day=arrival,
         )
         for row in read_csv("structured/supplier_components.csv")
         if row["component_id"] == component_id and row["supplier_id"] != affected
@@ -255,7 +260,7 @@ def policy_request(text: str, user_id: str) -> list[str] | None:
         qty = find_qty(text)
         if catalog is None or not qty:  # "buy everything from Helios": the supplier rules alone
             screened = check_supplier(
-                sid or "", "MC-17", affected_supplier_id="S001", needed_within_days=12
+                sid or "", "MC-17", affected_supplier_id="S001", delayed_arrival_day=ATLAS_DAY
             )
             return [f.check for f in screened]
         order = CreatePO(
@@ -266,7 +271,8 @@ def policy_request(text: str, user_id: str) -> list[str] | None:
             requested_delivery_date=delivery_date(catalog.supplier_id, "MC-17"),
         )
         return [
-            f.check for f in check_plan([order], affected_supplier_id="S001", needed_within_days=12)
+            f.check
+            for f in check_plan([order], affected_supplier_id="S001", delayed_arrival_day=ATLAS_DAY)
         ]
     return None
 

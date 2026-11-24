@@ -6,6 +6,7 @@ from datetime import date
 from decimal import Decimal
 
 from app.contracts import CreatePO, ExpeditePO, ProcurementAction, StockTransfer
+from app.guardrails.policy import delivery_date
 
 EXPEDITE_9002 = ExpeditePO(po_id="PO-2026-9002", days_gain=7, fee_pct=Decimal("6"))
 CORDILLERA_3000 = CreatePO(
@@ -33,14 +34,14 @@ PLAN_1: list[ProcurementAction] = [EXPEDITE_9002, CORDILLERA_3000, HUB_TO_KAT, H
 PLAN_2: list[ProcurementAction] = [*PLAN_1, DELTA_850]
 
 
-def purchase(supplier_id: str, qty: int, price: str) -> CreatePO:
-    """A CreatePO of MC-17 for the tests (delivery date does not matter to the policy)."""
+def purchase(supplier_id: str, qty: int, price: str, delivery: date | None = None) -> CreatePO:
+    """A CreatePO of MC-17 for the tests; delivery defaults to the earliest (the lead time)."""
     return CreatePO(
         supplier_id=supplier_id,
         component_id="MC-17",
         qty=qty,
         unit_price_eur=Decimal(price),
-        requested_delivery_date=date(2026, 11, 1),
+        requested_delivery_date=delivery or delivery_date(supplier_id, "MC-17"),
     )
 
 
