@@ -98,3 +98,12 @@ def test_neo4j_answers() -> None:
 @pytest.mark.chroma
 def test_chroma_answers() -> None:
     config.get_chroma_client().heartbeat()
+
+
+def test_seed_job_runs_on_demand_with_the_app_settings() -> None:
+    """`docker compose run --rm --build seed`: one command for the data, never started by `up`."""
+    seed = SERVICES["seed"]
+    assert seed["command"] == ["python", "scripts/seed.py"]
+    assert seed["profiles"] == ["tools"], "seed must not start with `docker compose up`"
+    assert seed["environment"] == SERVICES["app"]["environment"]
+    assert seed["depends_on"] == SERVICES["app"]["depends_on"]
