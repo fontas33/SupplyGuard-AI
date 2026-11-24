@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from fakes import SUPPORT_DATA, FakeGraph, FakeInventory
+from pg_schema import own_schema
 
 from app.contracts import GraphTools, InventoryTools
 from app.knowledge.graph_tools import Neo4jGraphTools
@@ -30,13 +31,9 @@ SUPPLIERS = [*_ids("structured/suppliers.csv", "supplier_id"), "S999"]
 
 @pytest.fixture(scope="module")
 def inventory() -> Iterator[InventoryTools]:
-    from app.config import get_pg_connection
-    from scripts.load_structured import load_all
-
-    with get_pg_connection() as conn:
-        load_all(conn)
-    tools: InventoryTools = PostgresInventoryTools()
-    yield tools
+    with own_schema("test_knowledge_tools"):  # never the app's tables (tests/pg_schema.py)
+        tools: InventoryTools = PostgresInventoryTools()
+        yield tools
 
 
 @pytest.fixture(scope="module")

@@ -56,6 +56,8 @@ ENV_VARS = {
     "MCP_HOST": "127.0.0.1",
     "MCP_EXTERNAL_INFO_PORT": "8100",
     "MCP_EXTERNAL_INFO_URL": "http://localhost:8100/mcp",
+    "MCP_PROCUREMENT_PORT": "8101",
+    "MCP_PROCUREMENT_URL": "http://localhost:8101/mcp",
     "LANGSMITH_TRACING": "true",
     "LANGSMITH_ENDPOINT": "https://eu.api.smith.langchain.com",
     "LANGSMITH_API_KEY": "secret",

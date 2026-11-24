@@ -1,6 +1,6 @@
 # SupplyGuard AI — local stack. Owner: Platform.
 #   docker compose up                                -> everything (Chainlit on http://localhost:8000)
-#   docker compose up -d postgres neo4j chroma external-info mcp-external-info
+#   docker compose up -d postgres neo4j chroma external-info mcp-external-info mcp-procurement
 #                                                    -> only the services (run the code with uv)
 #   docker compose run --rm --build seed             -> load support-data/ (always with --build)
 #   docker compose down                              -> stop, KEEP the data (volumes)
@@ -15,6 +15,7 @@ x-app-env: &app-env
   CHROMA_PORT: "8000"
   EXTERNAL_INFO_URL: http://external-info:8099
   MCP_EXTERNAL_INFO_URL: http://mcp-external-info:8100/mcp
+  MCP_PROCUREMENT_URL: http://mcp-procurement:8101/mcp
 
 x-wait-for-services: &wait-for-services
   postgres:
@@ -26,6 +27,8 @@ x-wait-for-services: &wait-for-services
   external-info:
     condition: service_healthy
   mcp-external-info:
+    condition: service_healthy
+  mcp-procurement:
     condition: service_healthy
 
 services:
@@ -112,8 +115,26 @@ services:
       timeout: 5s
       retries: 10
 
-  # The simulated procurement system (MCP server) comes here, with its contract in
-  # support-data/config/procurement_system_operations.json. Owner: [to agree].
+  # MCP server of the simulated procurement system (app/mcp_servers/procurement.py):
+  # http://localhost:8101/mcp. Contract: support-data/config/procurement_system_operations.json.
+  # Its state is the PostgreSQL tables of the seed; every write needs an approved card.
+  mcp-procurement:
+    build: .
+    image: supplyguard-ai-app
+    command: ["python", "-m", "app.mcp_servers.procurement"]
+    environment:
+      <<: *app-env                               # DATABASE_URL of the postgres service
+      MCP_HOST: "0.0.0.0"
+    ports:
+      - "${MCP_PROCUREMENT_PORT:-8101}:8101"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8101/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   app:
     build: .

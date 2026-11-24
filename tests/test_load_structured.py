@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from pg_schema import own_schema
 
 from scripts.load_structured import cell, column_type, csv_files, load_all
 
@@ -40,10 +41,10 @@ def test_every_structured_csv_is_loaded_except_the_manifest() -> None:
 
 @pytest.fixture(scope="module")
 def conn() -> Iterator[Any]:
+    """Own schema (tests/pg_schema.py): running pytest never resets the app's tables."""
     from app.config import get_pg_connection
 
-    with get_pg_connection() as connection:
-        load_all(connection, reset=True)
+    with own_schema("test_load_structured"), get_pg_connection() as connection:
         yield connection
 
 
@@ -53,7 +54,9 @@ TABLES = [p.stem for p in csv_files()]
 def _table_oids(conn: Any) -> dict[str, int]:
     """A dropped and re-created table gets a new oid: same oids = nothing was rebuilt."""
     rows = conn.execute(
-        "SELECT relname, oid FROM pg_class WHERE relkind = 'r' AND relname = ANY(%s)", (TABLES,)
+        "SELECT relname, oid FROM pg_class WHERE relkind = 'r' AND relname = ANY(%s)"
+        " AND relnamespace = current_schema()::regnamespace",
+        (TABLES,),
     ).fetchall()
     return {name: int(oid) for name, oid in rows}
 
@@ -96,7 +99,8 @@ def test_rows_written_by_the_app_are_never_dropped_without_reset(conn: Any) -> N
 )
 def test_critical_column_types(conn: Any, table: str, column: str, sql_type: str) -> None:
     (found,) = conn.execute(
-        "SELECT data_type FROM information_schema.columns WHERE table_name = %s"
+        "SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema()"
+        " AND table_name = %s"
         " AND column_name = %s",
         (table, column),
     ).fetchone()
