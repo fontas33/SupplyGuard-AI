@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import load_users
 
 from app.contracts import DocumentRetriever
+from app.fakes import load_users
 from app.knowledge.documents import (
     MAX_CHUNK_CHARS,
     load_chunks,
