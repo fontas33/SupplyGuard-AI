@@ -177,6 +177,10 @@ class WorkflowBridge:
             from app.config import get_checkpointer
 
             checkpointer = get_checkpointer()
+        from app.platform.case_store import PostgresCaseStore
+
+        if isinstance(tools.store, PostgresCaseStore):
+            tools.store.setup()  # Platform's tables (IF NOT EXISTS, under a lock): safe each start
         graph = tools.compile(model=model, checkpointer=checkpointer)
         return cls(graph, tools.store, simulated=tools.simulated_notice())
 

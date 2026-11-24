@@ -5,7 +5,7 @@ Expected for every point: resume from the checkpoint, the same approval payload,
 twice. Two checkpointers = two processes (rule 77); one red check with InMemorySaver proves the
 test needs Postgres. Each process has its OWN objects: PostgresCaseStore and the Postgres
 simulated writer, so only the database is shared, as in the demo. No LLM: a fake extract
-model. Only our own rows are deleted (unique case ids).
+model. Everything runs in its OWN schema (tests/pg_schema.py): no row of the app's tables.
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ from typing import Any
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from markers import needs_support_data
+from pg_schema import own_schema
 
-from app.adapters.case_store import PostgresCaseStore
 from app.adapters.procurement import PostgresProcurementTools, ProcurementWriter
 from app.adapters.sim_procurement import PostgresSimulatedWriter
 from app.adapters.tools import fake_tools
@@ -38,8 +38,10 @@ from app.contracts import (
 )
 from app.fakes import FakeGraph, FakeProcurement, load_users
 from app.graph.bridge import WorkflowBridge
+from app.platform.case_store import PostgresCaseStore
 from graph.helpers import ATLAS_12, extract
 from graph.test_rerun_investigate import DiesAfterGraphQuery, Killed
+from scripts.restart_demo import approvals_recorded
 
 pytestmark = [needs_support_data, pytest.mark.db]
 
@@ -121,20 +123,20 @@ class World:
         return [r[0] for r in rows]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def schema() -> Iterator[str]:
+    """Checkpoints, case store and executed keys in a schema of their own, dropped at the end."""
+    with own_schema("test_restart_postgres") as name:
+        yield name
+
+
 @pytest.fixture
 def world() -> Iterator[World]:
     w = World(case_id=f"S3-RST-{uuid.uuid4().hex[:8]}")
     PostgresSimulatedWriter().setup()
     yield w
-    with get_pg_connection() as conn:  # only our own rows (rule 77)
-        conn.execute(
-            "DELETE FROM sg_sim_procurement_actions WHERE idempotency_key LIKE %s",
-            (f"{w.case_id}:%",),
-        )
     for saver in w.savers:
-        saver.delete_thread(w.case_id)
         saver.conn.close()
-    PostgresCaseStore().delete_case(w.case_id)
 
 
 def decide(bridge: WorkflowBridge, case_id: str, card: Approval, user: UserContext) -> Any:
@@ -175,7 +177,7 @@ def test_approval_pending_same_card_after_restart(world: World) -> None:
     done = decide(after, world.case_id, after_pm, FC)
     assert isinstance(done, Done) and done.status == "executed"
     assert len(world.executed_keys()) == len(card.card.actions)
-    assert [a.user_id for a in world.store.approvals_of(world.case_id)] == ["u-pm-01", "u-fc-01"]
+    assert approvals_recorded(world.case_id) == ["u-pm-01", "u-fc-01"]
 
 
 def test_without_postgres_the_restart_loses_the_card(world: World) -> None:
@@ -205,14 +207,12 @@ def test_after_graph_query_resumes_without_asking_or_double_audit(world: World) 
 
     clean = World(case_id=world.case_id + "-clean")
     clean_card = to_card(clean.process(), clean.case_id)
-    clean_events = [e.event for e in clean.store.audit_of(clean.case_id)]
+    clean_events = [e.event for e in clean.store.list_audit(clean.case_id)]
     for saver in clean.savers:
-        saver.delete_thread(clean.case_id)
         saver.conn.close()
-    clean.store.delete_case(clean.case_id)
     assert pending.card.actions == clean_card.card.actions
     assert pending.card.total_cost_eur == clean_card.card.total_cost_eur
-    events = [e.event for e in world.store.audit_of(world.case_id)]
+    events = [e.event for e in world.store.list_audit(world.case_id)]
     assert events == clean_events  # the same audit as without the crash, nothing twice
     assert events.count("case_created") == 1
 
@@ -237,7 +237,7 @@ def test_killed_in_execute_is_a_retry_and_nothing_runs_twice(
     assert isinstance(pending, Retry) and pending.error is None
     assert pending.card.payload_hash == after_pm.card.payload_hash  # same approval payload
     assert pending.approved_by == ["u-pm-01", "u-fc-01"]  # nobody approves again
-    assert len(world.store.approvals_of(world.case_id)) == 2
+    assert len(approvals_recorded(world.case_id)) == 2
 
     done = after.retry(PM, world.case_id)
     assert isinstance(done, Done) and done.status == "executed"

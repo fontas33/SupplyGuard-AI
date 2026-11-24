@@ -2,7 +2,7 @@
 
 In the demo the two phases are two processes; here each phase builds its OWN bridge,
 checkpointer, case store and writer objects, so they share only Postgres (as in the demo).
-'die' raises instead of os._exit. Deletes only the rows of its own case ids.
+'die' raises instead of os._exit. Runs in its OWN schema (tests/pg_schema.py).
 """
 
 from __future__ import annotations
@@ -14,13 +14,15 @@ from typing import NoReturn
 
 import pytest
 from markers import needs_support_data
+from pg_schema import own_schema
 
-from app.adapters.case_store import PostgresCaseStore
 from app.adapters.procurement import PostgresProcurementTools
 from app.adapters.sim_procurement import PostgresSimulatedWriter
 from app.adapters.tools import ToolBundle, fake_tools
 from app.config import get_pg_connection, make_checkpointer
 from app.contracts import Done
+from app.fakes import mc17_case
+from app.platform.case_store import PostgresCaseStore
 from graph.helpers import ATLAS_12, extract
 from graph.test_rerun_investigate import Killed
 from scripts import restart_demo as demo
@@ -41,18 +43,29 @@ def process_tools() -> ToolBundle:
     )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def schema() -> Iterator[str]:
+    with own_schema("test_restart_demo_script") as name:
+        yield name
+
+
 @pytest.fixture
-def case_id() -> Iterator[str]:
-    cid = f"{demo.PREFIX}test-{uuid.uuid4().hex[:8]}"
-    yield cid
+def case_id() -> str:
+    return f"{demo.PREFIX}test-{uuid.uuid4().hex[:8]}"
+
+
+def test_cleanup_deletes_only_the_demo_cases() -> None:
+    """--cleanup on Platform's tables: the demo's rows go, another case stays."""
+    make_checkpointer().conn.close()  # the checkpoint tables of this schema
+    PostgresSimulatedWriter().setup()
+    store = PostgresCaseStore()
+    store.setup()
+    for cid in (f"{demo.PREFIX}test-cleanup", "S3B-not-a-demo"):
+        store.create_case(mc17_case(cid, "u-pm-01"), title=cid)
+    demo.cleanup()
     with get_pg_connection() as conn:
-        conn.execute(
-            "DELETE FROM sg_sim_procurement_actions WHERE idempotency_key LIKE %s", (f"{cid}:%",)
-        )
-    saver = make_checkpointer()
-    saver.delete_thread(cid)
-    saver.conn.close()
-    PostgresCaseStore().delete_case(cid)
+        left = [r[0] for r in conn.execute("SELECT case_id FROM cases").fetchall()]
+    assert left == ["S3B-not-a-demo"]
 
 
 @pytest.mark.parametrize("kill_at", demo.KILL_POINTS)
@@ -68,8 +81,7 @@ def test_every_kill_point_resumes_and_executes_once(
     assert isinstance(done, Done) and done.status == "executed"
     executed = demo.proof(case_id)
     assert len(executed) == len(done.results) and len(set(executed)) == len(executed)
-    approvals = [a.user_id for a in PostgresCaseStore().approvals_of(case_id)]
-    assert approvals == ["u-pm-01", "u-fc-01"]  # nobody approved twice
+    assert demo.approvals_recorded(case_id) == ["u-pm-01", "u-fc-01"]  # nobody approved twice
 
     again = demo.resume(case_id, tools=process_tools())
     assert again is None  # nothing waits: nothing runs again

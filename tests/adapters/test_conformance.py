@@ -82,8 +82,8 @@ def test_pgvector_case_memory_is_case_memory() -> None:
 
 
 def test_our_adapters_are_their_protocols() -> None:
-    from app.adapters.case_store import PostgresCaseStore
     from app.adapters.risk import McpRiskFeed
+    from app.platform.case_store import PostgresCaseStore
 
     store = PostgresCaseStore(connect=_never_connect)
     risk = McpRiskFeed("http://unused/mcp")

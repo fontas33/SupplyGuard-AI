@@ -44,7 +44,6 @@ sys.path.insert(0, str(ROOT))
 
 from langchain_core.language_models import BaseChatModel  # noqa: E402
 
-from app.adapters.case_store import PostgresCaseStore  # noqa: E402
 from app.adapters.procurement import PostgresProcurementTools, ProcurementWriter  # noqa: E402
 from app.adapters.tools import ToolBundle, real_tools  # noqa: E402
 from app.config import get_pg_connection, make_checkpointer  # noqa: E402
@@ -67,6 +66,8 @@ from app.graph.bridge import WorkflowBridge  # noqa: E402
 logger = logging.getLogger(__name__)
 
 PREFIX = "demo-"
+# Platform's case store (app/platform/case_store.py): what --cleanup deletes for demo cases.
+PLATFORM_TABLES = ("approvals", "approval_cards", "audit_events", "cases")
 KILL_POINTS = ("approval_pending", "after_graph_query", "before_execute", "inside_execute")
 GOLDEN_TEXT = (  # EV-0001 / golden_scenario.json incoming_message
     "Supplier Atlas Components has announced a 12-day delay for component MC-17. Determine "
@@ -228,8 +229,17 @@ def proof(case_id: str) -> list[str]:
     print(f"[proof] executed for {case_id}: {len(rows)} row(s)")
     for key, op in rows:
         print(f"  {key}  {op}")
-    approvals = PostgresCaseStore().approvals_of(case_id)
-    print(f"[proof] approvals recorded: {[a.user_id for a in approvals]}")
+    print(f"[proof] approvals recorded: {approvals_recorded(case_id)}")
+    return [str(r[0]) for r in rows]
+
+
+def approvals_recorded(case_id: str) -> list[str]:
+    """Who answered the case's cards, in order (Platform's approvals table, one row per user
+    and card: a double click is one row)."""
+    with get_pg_connection() as conn:
+        rows = conn.execute(
+            "SELECT user_id FROM approvals WHERE case_id = %s ORDER BY id", (case_id,)
+        ).fetchall()
     return [str(r[0]) for r in rows]
 
 
@@ -279,11 +289,12 @@ def cleanup(prefix: str = PREFIX) -> None:
             "DELETE FROM sg_sim_procurement_actions WHERE idempotency_key LIKE %s",
             (f"{prefix}%",),
         )
-    store, saver = PostgresCaseStore(), make_checkpointer()
+        for table in PLATFORM_TABLES:  # only the demo's rows of Platform's case store
+            conn.execute(f"DELETE FROM {table} WHERE case_id LIKE %s", (f"{prefix}%",))
+    saver = make_checkpointer()
     try:
         for thread_id in threads:
             saver.delete_thread(thread_id)
-            store.delete_case(thread_id)
     finally:
         saver.conn.close()
     print(f"[cleanup] {len(threads)} demo case(s) deleted")
@@ -293,6 +304,7 @@ def offline_tools() -> ToolBundle:
     """Rehearsal tools: fake reads, Postgres for everything that must survive the restart."""
     from app.adapters.sim_procurement import PostgresSimulatedWriter
     from app.adapters.tools import ALL_PARTS, fake_tools
+    from app.platform.case_store import PostgresCaseStore
 
     return replace(
         fake_tools(),

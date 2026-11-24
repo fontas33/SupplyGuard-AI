@@ -5,7 +5,6 @@ from typing import Any
 
 import pytest
 
-from app.adapters.case_store import PostgresCaseStore
 from app.adapters.procurement import PostgresProcurementTools
 from app.adapters.risk import McpRiskFeed
 from app.adapters.tools import ALL_PARTS, ToolBundle, fake_tools, real_tools
@@ -13,6 +12,7 @@ from app.adapters.upstream import Neo4jUpstreamRegions
 from app.contracts import make_idempotency_key
 from app.fakes import FakeProcurement, mc17_plan_1
 from app.knowledge.memory import PgVectorCaseMemory
+from app.platform.case_store import PostgresCaseStore
 
 
 def _never_connect() -> Any:

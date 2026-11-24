@@ -6,9 +6,9 @@ SAYS so: a warning in the log and the part in `simulated`, which the bridge show
 ("procurement.execute: simulated"). Never a silent fake in the demo.
 
 Real today: procurement reads (Postgres), inventory (Postgres), graph and upstream regions
-(Neo4j), retriever (pgvector), risk (external-info MCP, S3 step 2), store (our sg_ tables,
-S3 step 4), memory (PgVectorCaseMemory, #12). Still simulated: procurement.execute (no
-procurement MCP yet; its executed keys are kept in Postgres all the same).
+(Neo4j), retriever (pgvector), risk (external-info MCP, S3 step 2), store (Platform's
+PostgresCaseStore, app/platform, S3b step 1), memory (PgVectorCaseMemory, #12). Still
+simulated: procurement.execute (its executed keys are kept in Postgres all the same).
 """
 
 from __future__ import annotations
@@ -139,7 +139,6 @@ def real_tools() -> ToolBundle:
     Nothing connects here: Postgres opens a connection per call (the simulated writer creates
     its table on first use), the Neo4j driver and the pgvector store connect on first use.
     """
-    from app.adapters.case_store import PostgresCaseStore
     from app.adapters.risk import McpRiskFeed
     from app.adapters.sim_procurement import PostgresSimulatedWriter
     from app.adapters.upstream import Neo4jUpstreamRegions
@@ -147,6 +146,7 @@ def real_tools() -> ToolBundle:
     from app.knowledge.inventory_tools import PostgresInventoryTools
     from app.knowledge.memory import PgVectorCaseMemory
     from app.knowledge.retriever import PgVectorRetriever
+    from app.platform.case_store import PostgresCaseStore
 
     return _announce(
         ToolBundle(

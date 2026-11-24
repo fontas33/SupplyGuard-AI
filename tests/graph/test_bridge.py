@@ -355,3 +355,21 @@ def test_penalty_is_required_but_may_be_hidden() -> None:
     assert (
         Impact.model_validate({**data, "penalty_exposure_eur": None}).penalty_exposure_eur is None
     )
+
+
+@BRIDGES
+def test_every_card_shown_is_stored_for_the_procurement_mcp(make: Make) -> None:
+    """S3b: the procurement MCP executes only a STORED card. The first card is stored when it
+    is shown; a change stores the NEW card (new hash) and keeps the old one; the PM's approval
+    shows the same card again to the FC (same hash): nothing new is stored."""
+    s = make([])
+    card = to_card(s, "B-SAVE")
+    assert list(s.store.cards) == [card.card.payload_hash]
+    assert s.store.cards[card.card.payload_hash].actions == card.card.actions
+    changed = s.bridge.decide(PM, "B-SAVE", qty_change(card, 2800))
+    assert isinstance(changed, Approval) and changed.card.error is None
+    hashes = [card.card.payload_hash, changed.card.payload_hash]
+    assert list(s.store.cards) == hashes and hashes[0] != hashes[1]
+    after_pm = s.bridge.decide(PM, "B-SAVE", decision(changed, PM))
+    assert isinstance(after_pm, Approval) and after_pm.card.approvals_so_far == ["u-pm-01"]
+    assert list(s.store.cards) == hashes  # same hash for the FC: nothing new

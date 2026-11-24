@@ -35,7 +35,7 @@
 |---|---|---|
 | `ProcurementTools` (τα 7 read + `execute`, όπως το `procurement_system_operations.json`) | Platform (MCP) | `FakeProcurement` |
 | `RiskFeed` | Platform (MCP) | `FakeRiskFeed` |
-| `CaseStore` (πίνακες `cases`, `approvals`, `audit_events`) | Platform | `FakeCaseStore` |
+| `CaseStore` (πίνακες `cases`, `approval_cards`, `approvals`, `audit_events`· `save_card` από S3b) | Platform (`app/platform/case_store.py`) | `FakeCaseStore` |
 | `InventoryTools` (resolve_supplier, quarantine, reservations) | Knowledge (Postgres) | `FakeInventory` |
 | `GraphTools` | Knowledge (Neo4j) | `FakeGraph` |
 | `DocumentRetriever` (φίλτρο scope ΜΕΣΑ) | Knowledge | `FakeRetriever` |

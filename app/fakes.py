@@ -41,6 +41,7 @@ from app.contracts import (
     ActionResult,
     Approval,
     ApprovalDecision,
+    ApprovalRequest,
     AuditEvent,
     BomLine,
     BridgeError,
@@ -537,6 +538,7 @@ class FakeCaseStore:
     cases: dict[str, CaseSummary] = field(default_factory=dict)
     approvals: list[tuple[str, ApprovalDecision]] = field(default_factory=list)
     audit: list[AuditEvent] = field(default_factory=list)
+    cards: dict[str, ApprovalRequest] = field(default_factory=dict)  # by payload_hash
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
 
     def create_case(self, case: IncidentCase, *, title: str) -> CaseSummary:
@@ -572,6 +574,10 @@ class FakeCaseStore:
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
         visible = [c for c in self.cases.values() if can_see_case(user, c.created_by)]
         return sorted(visible, key=lambda c: c.updated_at, reverse=True)
+
+    def save_card(self, card: ApprovalRequest) -> None:
+        """Like PostgresCaseStore.save_card: the first card of a payload_hash wins."""
+        self.cards.setdefault(card.payload_hash, card)
 
 
 # --- FakeExtractModel (from the warm-up, for S2) -------------------------------------------
@@ -876,6 +882,7 @@ class FakeBridge:
             evidence_ids=["DOC-CON-S004-v1", "structured/inventory.csv"],
         )
         card = checked.card
+        self.store.save_card(card)  # as the graph's challenge: the MCP executes stored cards only
         state.status = "approval"
         state.approval = Approval(
             case_id=case_id, card=card, option=checked.option, impact=data.impact

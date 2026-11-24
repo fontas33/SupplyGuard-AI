@@ -552,6 +552,9 @@ class ChallengeNode:
             }
         digest = card.payload_hash
         roles = card.required_roles
+        # The procurement MCP executes only a STORED card (S3b). Not an interrupt node, and
+        # save_card is idempotent (first card of a hash wins): a rerun after a crash is safe.
+        self.store.save_card(card)
         self.store.set_status(case.case_id, "waiting", waiting_for="approval")
         self.store.record_audit(
             AuditEvent(
