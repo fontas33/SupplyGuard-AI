@@ -99,16 +99,12 @@ from app.graph.errors import (
     refused_with_status,
 )
 from app.graph.follow_up import (
-    DATA_CHANGED,
     CaseView,
     Waiting,
-    answer_protect,
+    answer_on_case,
     answer_resume,
-    answer_what_if_cap,
-    answer_why_rejected,
     check_arguments,
     no_plan,
-    stale_answer,
     waits_for_user,
 )
 from app.graph.plan import CaseReader, action_line, check_plan
@@ -856,7 +852,7 @@ class FakeBridge:
     ) -> FollowUpAnswer:
         """The same answers as WorkflowBridge.follow_up (the same functions of
         app/graph/follow_up.py), read-only. One difference, said here: the fake tools do not
-        change when the fake executes, so after an execution WHAT_IF_CAP / PROTECT answer
+        change when the fake executes, so after an execution every kind answers
         data_changed directly, as the real tables (written by the MCP) make the real bridge do."""
         check_arguments(question, case_id, supplier, new_cap_eur)
         if question is FollowUpKind.RESUME_LATEST:
@@ -876,15 +872,16 @@ class FakeBridge:
             calc_actions=base.actions,
             rejected_reasons=[r for o in options for r in o.rejected_reasons],
         )
-        if question is FollowUpKind.WHY_REJECTED:
-            assert supplier is not None  # check_arguments
-            return answer_why_rejected(view, data, supplier)
-        if any(r.success for r in state.results):
-            return stale_answer(question, case_id, DATA_CHANGED)
-        if question is FollowUpKind.WHAT_IF_CAP:
-            assert new_cap_eur is not None  # check_arguments
-            return answer_what_if_cap(view, data, new_cap_eur, self.policies, user)
-        return answer_protect(view, data, user)
+        return answer_on_case(  # the SAME function as WorkflowBridge (rule 120)
+            question,
+            view,
+            data,
+            supplier=supplier,
+            new_cap_eur=new_cap_eur,
+            policies=self.policies,
+            user=user,
+            executed=any(r.success for r in state.results),
+        )
 
     def _waiting_for(self, user: UserContext) -> list[tuple[CaseSummary, Waiting]]:
         """The visible cases that wait for THIS user now (as WorkflowBridge._waiting_for)."""

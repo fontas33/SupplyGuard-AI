@@ -46,8 +46,9 @@ from app.contracts import (
 from app.domain.calc import CalcError
 from app.domain.checks import OFFERS, POLICIES, offer_findings
 from app.domain.options import build_options, what_if_cap
+from app.graph.approval import card_deciders
 from app.graph.case_data import CaseData
-from app.graph.policies import Policies, load_document_suppliers
+from app.graph.policies import Policies, load_document_suppliers, load_role_directory
 from app.graph.scope import PENALTY_HIDDEN, can_see_penalty
 
 logger = logging.getLogger(__name__)
@@ -249,10 +250,38 @@ def _conflicts_about(supplier_id: str, conflicts: Sequence[Conflict]) -> list[Co
     ]
 
 
+def answer_on_case(
+    question: FollowUpKind,
+    view: CaseView,
+    data: CaseData,
+    *,
+    supplier: str | None,
+    new_cap_eur: Decimal | None,
+    policies: Policies,
+    user: UserContext,
+    executed: bool = False,
+) -> FollowUpAnswer:
+    """ONE function for both bridges (rule 120, review #27): the same view and data give the
+    same answer in WorkflowBridge and FakeBridge. executed: the FakeBridge's tables do not change
+    when it executes, so it says so here (the real tables make stale_reason say it)."""
+    if executed:
+        return stale_answer(question, view.case.case_id, DATA_CHANGED)
+    if question is FollowUpKind.WHY_REJECTED:
+        assert supplier is not None  # check_arguments
+        return answer_why_rejected(view, data, supplier)
+    if question is FollowUpKind.WHAT_IF_CAP:
+        assert new_cap_eur is not None  # check_arguments
+        return answer_what_if_cap(view, data, new_cap_eur, policies, user)
+    return answer_protect(view, data, user)
+
+
 def answer_why_rejected(view: CaseView, data: CaseData, supplier: str) -> FollowUpAnswer:
     """Why a supplier was rejected: the stored reasons, the catalog facts the checks read, the
     other checks on it, and the source conflicts about it. Never echoes the user's words."""
     case_id = view.case.case_id
+    stale = stale_reason(view, data)  # the catalog facts below are today's data (review #27)
+    if stale is not None:
+        return stale_answer(FollowUpKind.WHY_REJECTED, case_id, stale)
     rejected = _rejected(view, data)
     match = [(o, r) for o, r in rejected.values() if _same(supplier, o)]
     if len(match) != 1:
@@ -431,7 +460,12 @@ def waits_for_user(user: UserContext, owner_id: str, pending: Waiting) -> bool:
     if isinstance(pending, Approval):
         card = pending.card
         turn = len(card.approvals_so_far)
-        return turn < len(card.required_roles) and card.required_roles[turn] == user.role
+        roles = card.required_roles
+        if turn < len(roles) and load_role_directory().get(roles[turn]):
+            return roles[turn] == user.role
+        # Nobody can approve it (no roles, or the next role has no user, #25): it waits for
+        # the roles that may reject or change it (card_deciders: the PM). Review #27.
+        return user.role in card_deciders(card)
     return user.user_id in pending.approved_by
 
 
