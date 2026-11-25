@@ -18,7 +18,8 @@ Guard rails, all in code:
   but the backend cannot run commands, so it only returns an error.
 - The output (EvidenceBrief) is DATA: every evidence_id must be in the ledger of what the tools
   returned (unknown -> dropped, logged); a superseded contract version is dropped (PRO-02);
-  conflicts are resolved by source_precedence in CODE (Quality's resolve_conflict); security
+  conflicts are resolved by source_precedence in CODE (Quality's resolve_conflict), and their
+  topic (model text) is cut to one short line or replaced when it gives orders; security
   findings come from the documents the agent READ (finding_from_evidence), not from the model.
 """
 
@@ -50,6 +51,8 @@ from app.contracts import (
     SecurityFinding,
     UserContext,
     finding_from_evidence,
+    looks_like_injection,
+    short_excerpt,
 )
 from app.graph.policies import contract_in_force, load_contracts
 from app.guardrails.middleware import FindingCallback, quality_middleware
@@ -143,6 +146,18 @@ def superseded(item: Evidence, scenario_date: date) -> bool:
     return contract_in_force(row.supplier_id, scenario_date) != item.source_id
 
 
+SOURCE_CONFLICT = "source conflict"
+
+
+def safe_topic(topic: str) -> str:
+    """The topic is the MODEL's text and goes on to the trace, the challenge finding and the
+    report (review S4, point 4): one short line, and a fixed text when it gives orders."""
+    if looks_like_injection(topic):
+        logger.warning("evidence agent: a conflict topic looked like an injection, replaced")
+        return SOURCE_CONFLICT
+    return short_excerpt(topic) or SOURCE_CONFLICT
+
+
 def resolve(
     reported: Sequence[ReportedConflict], ledger: EvidenceLedger, scenario_date: date
 ) -> tuple[list[Conflict], list[ChallengeFinding]]:
@@ -151,6 +166,7 @@ def resolve(
     conflicts: list[Conflict] = []
     findings: list[ChallengeFinding] = []
     for item in reported:
+        topic = safe_topic(item.topic)
         claims = [
             SourceClaim(
                 value=c.value,
@@ -162,9 +178,9 @@ def resolve(
             and not superseded(ev, scenario_date)
         ]
         if len({c.source_id for c in claims}) < 2:
-            logger.info("evidence agent conflict %r: fewer than 2 known sources", item.topic)
+            logger.info("evidence agent conflict %r: fewer than 2 known sources", topic)
             continue
-        conflict, finding = resolve_conflict(item.topic, claims)
+        conflict, finding = resolve_conflict(topic, claims)
         conflicts.append(conflict)
         if finding is not None:
             findings.append(finding)
