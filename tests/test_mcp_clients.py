@@ -22,9 +22,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import mc17_plan_1
 
-from app.platform.mcp_clients import McpCaller, McpProcurement, McpToolError, McpUnavailable
+from app.fakes import mc17_plan_1
+from app.mcp_servers.procurement import postgres_error
+from app.platform.mcp_clients import (
+    McpCaller,
+    McpProcurement,
+    McpToolError,
+    McpUnavailable,
+    unavailable_answer,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -136,3 +143,59 @@ def test_a_call_the_server_refuses_is_still_a_tool_error(dead_db_server: str) ->
         client.execute(plan_step(), approval_id=" ", idempotency_key="k", approved_by=["u"])
     with pytest.raises(McpToolError):
         client.mcp.call("get_open_purchase_orders", {})  # neither filter: refused by the server
+
+
+@pytest.mark.parametrize(
+    ("code", "unavailable"),
+    [(-32000, True), (408, True), (-32601, False), (-32602, False), (-32603, False)],
+    ids=["connection_closed", "request_timeout", "method_not_found", "invalid_params", "internal"],
+)
+def test_only_the_transport_codes_of_mcp_error_are_unavailable(
+    monkeypatch: pytest.MonkeyPatch, code: int, unavailable: bool
+) -> None:
+    """Review of #21: the mcp library raises McpError for EVERY JSON-RPC error. Only
+    CONNECTION_CLOSED and the request timeout mean the server is gone; the rest are a wrong
+    call (a bug) and must reach the graph as themselves, never as a Retry."""
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData
+
+    async def answer(self: McpCaller, tool: str | None, arguments: Any) -> Any:
+        raise McpError(ErrorData(code=code, message="from the server"))
+
+    monkeypatch.setattr(McpCaller, "_session", answer)
+    client = McpProcurement("http://unused/mcp")
+    if unavailable:
+        with pytest.raises(McpUnavailable):
+            client.get_inventory("MC-17")
+    else:
+        with pytest.raises(McpError):
+            client.get_inventory("MC-17")
+
+
+@pytest.mark.parametrize(
+    ("text", "unavailable"),
+    [
+        ("[unavailable] PostgreSQL not reachable", True),
+        ("Error executing tool get_inventory: [unavailable] PostgreSQL not reachable", True),
+        ("Error executing tool get_supplier: unknown id '[unavailable] x'", False),
+        ("waiting for approval [unavailable]", False),
+    ],
+)
+def test_the_marker_counts_only_at_the_start_of_the_answer(text: str, unavailable: bool) -> None:
+    """FastMCP puts "Error executing tool <name>: " before every tool error, so the marker is
+    looked for right after that prefix, and nowhere else in the text."""
+    assert unavailable_answer(text) is unavailable
+
+
+def test_the_message_says_what_happened_to_postgres() -> None:
+    """Not reachable (connecting) vs the call could not finish (e.g. a serialization failure
+    or a lock timeout): both are a Retry, but the text must not mislead the user."""
+    import psycopg
+    from psycopg import errors
+
+    down = str(postgres_error(psycopg.OperationalError("refused"), connecting=True))
+    busy = str(postgres_error(errors.SerializationFailure("conflict"), connecting=False))
+    assert down.startswith("[unavailable] PostgreSQL not reachable (OperationalError)")
+    assert busy.startswith("[unavailable] PostgreSQL could not complete the call")
+    assert "SerializationFailure" in busy and "not reachable" not in busy
+    assert unavailable_answer(down) and unavailable_answer(busy)

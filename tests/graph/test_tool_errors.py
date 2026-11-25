@@ -117,13 +117,6 @@ def test_a_bug_in_sql_is_not_a_tool_error() -> None:
     assert not isinstance(info.value, TOOL_ERRORS)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason="Platform (#16): Postgres down BEHIND the procurement MCP comes back as ToolError "
-    "-> McpToolError -> ValueError (a bug, case failed), not as a Retry. Goes green when the "
-    "server reports it as 'unavailable' (message for Antonia).",
-)
 def test_postgres_down_behind_the_procurement_mcp_is_a_retry() -> None:
     from adapters.mcp_processes import procurement_server
 
@@ -141,12 +134,6 @@ def _plan() -> list[ProcurementAction]:
     return mc17_plan_1()[0]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=McpUnavailable,
-    reason="Platform (#16): McpCaller._run catches BaseException, so a bug inside the client "
-    "becomes McpUnavailable (a Retry). Goes green when it catches only transport errors.",
-)
 def test_a_bug_in_the_mcp_client_is_not_a_tool_error(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.platform.mcp_clients import McpCaller
 

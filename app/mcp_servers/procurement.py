@@ -130,6 +130,22 @@ def setup() -> None:
     PostgresCaseStore().setup()
 
 
+def postgres_error(exc: Exception, *, connecting: bool) -> ToolError:
+    """PostgreSQL could not serve the call: a Retry (marked UNAVAILABLE), never a bug. The text
+    says which: not reachable at all, or the call could not finish (connection lost, a
+    serialization failure, a lock timeout: psycopg reports all of them as OperationalError).
+    Only the type name is shown: the URL carries the password."""
+    name = type(exc).__name__
+    if connecting:
+        return ToolError(
+            f"{UNAVAILABLE} PostgreSQL not reachable ({name}). Hint: docker compose up -d postgres"
+        )
+    return ToolError(
+        f"{UNAVAILABLE} PostgreSQL could not complete the call ({name}): nothing was written. "
+        "Hint: retry; if it keeps failing, docker compose ps postgres"
+    )
+
+
 @contextmanager
 def transaction() -> Iterator[Any]:
     """One connection, one transaction, rows as dicts.
@@ -141,22 +157,16 @@ def transaction() -> Iterator[Any]:
     from psycopg import OperationalError
     from psycopg.rows import dict_row
 
-    def down(exc: OperationalError) -> ToolError:
-        return ToolError(
-            f"{UNAVAILABLE} PostgreSQL not reachable ({type(exc).__name__}). "
-            "Hint: docker compose up -d postgres"
-        )
-
     try:
         setup()
         conn = get_pg_connection()
     except OperationalError as exc:
-        raise down(exc) from None
+        raise postgres_error(exc, connecting=True) from None
     try:
         with conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
             yield cur
-    except OperationalError as exc:  # the connection was lost during the call
-        raise down(exc) from None
+    except OperationalError as exc:  # lost connection, serialization failure, lock
+        raise postgres_error(exc, connecting=False) from None
 
 
 def _query(sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
