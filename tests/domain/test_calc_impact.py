@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import date
 
 import pytest
-from fakes import SUPPORT_DATA, FakeGraph, read_csv
 from markers import needs_support_data
 
 from app.contracts import InventoryRow
@@ -24,6 +23,7 @@ from app.domain.calc import (
     uncovered_units,
     usable_by_location,
 )
+from app.fakes import SUPPORT_DATA, FakeGraph, read_csv
 from domain.mc17_data import COMPONENT, bom, golden, mc17
 
 pytestmark = needs_support_data

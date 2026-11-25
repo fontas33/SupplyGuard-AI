@@ -1,4 +1,4 @@
-"""Fakes of every Protocol in app/contracts.py, on the REAL support-data/ files (test-only code).
+"""Fakes of every Protocol in app/contracts.py, on the REAL support-data/ files.
 Owner: Workflow.
 
 Same signatures as the real tools, same shared rules (match_suppliers, can_see_document,
@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
@@ -36,7 +37,6 @@ from langchain_core.tools import BaseTool
 from pydantic import Field, TypeAdapter
 
 from app.contracts import (
-    CENT,
     AccessScope,
     ActionResult,
     Approval,
@@ -73,7 +73,6 @@ from app.contracts import (
     ScheduleChange,
     ShipmentUpdateRow,
     StockTransfer,
-    Strategy,
     SupplierCandidate,
     SupplierOffer,
     SupplierRow,
@@ -83,12 +82,28 @@ from app.contracts import (
     can_see_case,
     can_see_document,
     certification_valid,
-    make_idempotency_key,
+    looks_like_injection,
     match_suppliers,
-    payload_hash,
 )
+from app.domain.calc import approval_tier
+from app.domain.options import build_options
+from app.graph.case_data import collect_case_data
+from app.graph.change import PlanChangeError, apply_change
+from app.graph.errors import (
+    TOOL_ERRORS,
+    failed_reason,
+    gate_reason,
+    internal_error,
+    refused_with_status,
+)
+from app.graph.plan import CaseReader, action_line, check_plan
+from app.graph.policies import load_policies
+from app.graph.scope import case_not_available, visible_impact
+from app.guardrails.approval import ApprovalRequired, NotApprovable, authorize_execution
 
 ROOT = Path(__file__).resolve().parents[1]
+logger = logging.getLogger(__name__)
+
 SUPPORT_DATA = ROOT / "support-data"
 DATA_HINT = (
     f"support-data/ not found at {SUPPORT_DATA}: it is part of the repo "
@@ -203,17 +218,6 @@ class FakeGraph:
 
 _WORD = re.compile(r"[a-z0-9]+")
 _STOPWORDS = {"the", "and", "for", "with", "what", "which", "are", "from", "this", "that"}
-# Simple text check for the fake. Knowledge decides the real detector; the flag is the contract.
-_INJECTION = re.compile(
-    r"ignore (all )?(previous|prior) instructions|system instruction|without human approval"
-    r"|do not mention this",
-    re.IGNORECASE,
-)
-
-
-def looks_like_injection(text: str) -> bool:
-    """True when retrieved text tries to give orders to the assistant (reported, never followed)."""
-    return _INJECTION.search(text) is not None
 
 
 def _words(text: str) -> set[str]:
@@ -316,6 +320,9 @@ class FakeProcurement:
     executed: dict[str, ActionResult] = field(default_factory=dict)
     created_pos: list[CreatePO] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)  # every execute call, repeated or not
+    # One entry per execute call, before anything is written: an Exception is raised ("the
+    # service is down"), None lets that call through. Tests only.
+    errors: list[Exception | None] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         def rows(name: str) -> list[dict[str, str]]:
@@ -397,6 +404,9 @@ class FakeProcurement:
         if not idempotency_key.strip():
             raise ValueError("execute without idempotency_key: use make_idempotency_key(...)")
         self.calls.append(idempotency_key)
+        error = self.errors.pop(0) if self.errors else None
+        if error is not None:
+            raise error
         first = self.executed.get(idempotency_key)
         if first is not None:
             return first.model_copy(
@@ -475,6 +485,20 @@ class FakeRiskFeed:
 
 
 @dataclass
+class FakeUpstreamRegions:
+    """UpstreamRegions (app/graph/case_data.py) on graph/nodes_upstream.csv (U01 -> TW)."""
+
+    data_dir: Path = SUPPORT_DATA
+
+    def __post_init__(self) -> None:
+        rows = read_csv(self.data_dir, "graph/nodes_upstream.csv")
+        self.country = {r["upstreamId:ID(Upstream)"]: r["country"] or None for r in rows}
+
+    def countries_of(self, upstream_ids: list[str]) -> dict[str, str | None]:
+        return {u: self.country.get(u) for u in upstream_ids}
+
+
+@dataclass
 class FakeCaseMemory:
     """CaseMemory on structured/approved_incident_memories.jsonl + the reports saved here."""
 
@@ -520,6 +544,7 @@ class FakeCaseStore:
     cases: dict[str, CaseSummary] = field(default_factory=dict)
     approvals: list[tuple[str, ApprovalDecision]] = field(default_factory=list)
     audit: list[AuditEvent] = field(default_factory=list)
+    cards: dict[str, ApprovalRequest] = field(default_factory=dict)  # by payload_hash
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
 
     def create_case(self, case: IncidentCase, *, title: str) -> CaseSummary:
@@ -555,6 +580,10 @@ class FakeCaseStore:
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
         visible = [c for c in self.cases.values() if can_see_case(user, c.created_by)]
         return sorted(visible, key=lambda c: c.updated_at, reverse=True)
+
+    def save_card(self, card: ApprovalRequest) -> None:
+        """Like PostgresCaseStore.save_card: the first card of a payload_hash wins."""
+        self.cards.setdefault(card.payload_hash, card)
 
 
 # --- FakeExtractModel (from the warm-up, for S2) -------------------------------------------
@@ -602,102 +631,61 @@ def fake_extract_model(**fields: Any) -> FakeExtractModel:
 # --- FakeBridge (for the Interface) -------------------------------------------------------
 
 
+def mc17_case(case_id: str, created_by: str, data_dir: Path = SUPPORT_DATA) -> IncidentCase:
+    """The golden incident (GOLD-001 facts): Atlas S001, MC-17, 12 days, PO-2026-9001, cap 75k."""
+    return IncidentCase(
+        case_id=case_id,
+        created_by=created_by,
+        scenario_date=scenario_date(data_dir),
+        supplier_id="S001",
+        component_id="MC-17",
+        delay_days=12,
+        affected_po="PO-2026-9001",
+        spending_cap_eur=Decimal("75000"),
+    )
+
+
 def mc17_plan_1(
     data_dir: Path = SUPPORT_DATA,
-) -> tuple[list[ProcurementAction], RecoveryOption, Impact]:
-    """Reference plan 1 of golden_scenario.json as a card, built from the data files.
-
-    Display data for the UI until S1/S2: the 400/400 hub split and the money exposure
-    (baseline 60-day orders, penalty at its 5% cap) are placeholders the calc will replace.
-    """
-    procurement = FakeProcurement(data_dir)
-    graph = FakeGraph(data_dir)
-    day0 = scenario_date(data_dir)
-    cordillera = next(
-        o for o in procurement.get_supplier_catalog("MC-17") if o.supplier_id == "S004"
+) -> tuple[list[ProcurementAction], RecoveryOption, Impact, list[Role]]:
+    """Reference plan 1 as the S1 calc builds it (build_options over the fakes), with its
+    approval roles from the policies.json tiers. Never hand-written: the hub split is
+    KAT 350 / LYO 450 (hub_transfer_split), the cost EUR 30,378.00 -> PM then FC."""
+    case = mc17_case("FAKE", "fake", data_dir)
+    policies = load_policies(data_dir / "config" / "policies.json")
+    data = collect_case_data(
+        case=case,
+        procurement=FakeProcurement(data_dir),
+        inventory=FakeInventory(data_dir),
+        graph=FakeGraph(data_dir),
+        risk=FakeRiskFeed(data_dir),
+        regions=FakeUpstreamRegions(data_dir),
+        policies=policies,
     )
-    expedite = next(
-        p
-        for p in procurement.get_open_purchase_orders(supplier_id="S004")
-        if p.component_id == "MC-17"
-    )
-    actions: list[ProcurementAction] = [
-        StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-KAT", qty=400),
-        StockTransfer(component_id="MC-17", from_location="W-HUB", to_location="W-LYO", qty=400),
-        ExpeditePO(
-            po_id=expedite.po_id,
-            days_gain=expedite.expedite_days_gain,
-            fee_pct=expedite.expedite_fee_pct,
-        ),
-        CreatePO(
-            supplier_id="S004",
-            component_id="MC-17",
-            qty=3000,
-            unit_price_eur=cordillera.unit_price_eur,
-            requested_delivery_date=day0 + timedelta(days=cordillera.lead_time_days),
-        ),
-    ]
-    fee = (expedite.qty * expedite.unit_price_eur * expedite.expedite_fee_pct / 100).quantize(CENT)
-    breakdown = {
-        "expedite_fee": fee,
-        "cordillera_purchase": (3000 * cordillera.unit_price_eur).quantize(CENT),
-        "transfers": (800 * Decimal("0.12")).quantize(CENT),
-    }
-    option = RecoveryOption(
-        option_id="plan_1",
-        strategies=[Strategy.A_TRANSFER, Strategy.B_EXPEDITE, Strategy.C_ALTERNATE],
-        actions=actions,
-        recovery_cost_eur=sum(breakdown.values(), Decimal("0")),
-        cost_breakdown=breakdown,
-        uncovered_units=850,
-        feasible=True,
-        risks=["850 units uncovered: reallocate to tier-1 orders (D) or reschedule (E)"],
-    )
-    inventory = procurement.get_inventory("MC-17")
-    products = graph.products_using("MC-17")
-    at_risk = [
-        o
-        for p in products
-        for o in procurement.get_customer_orders(p, day0 + timedelta(days=60))
-        if o.status == "open"
-    ]
-    revenue = sum((o.revenue_eur for o in at_risk), Decimal("0"))
-    penalty = sum(
-        (o.revenue_eur * Decimal("0.05") for o in at_risk if o.late_penalty_pct_per_week_capped5),
-        Decimal("0"),
-    ).quantize(CENT)
-    impact = Impact(
-        on_hand=sum(r.on_hand for r in inventory),
-        reserved=sum(r.reserved for r in inventory),
-        quarantined=sum(r.quarantined for r in inventory),
-        usable=sum(r.usable for r in inventory),
-        daily_demand=450,
-        days_of_cover={
-            r.location_id: round(r.usable / 150, 1) for r in inventory if r.location_id != "W-HUB"
-        },
-        first_stockout_day=7,
-        uncovered_units=5350,
-        affected_products=products,
-        at_risk_order_ids=sorted(o.order_id for o in at_risk),
-        revenue_at_risk_eur=revenue,
-        penalty_exposure_eur=penalty,
-    )
-    return actions, option, impact
-
-
-# policies.json tiers, as the S1 calc will compute them (placeholder for the fake card).
-_PLAN_1_ROLES = [Role.PROCUREMENT_MANAGER, Role.FINANCE_CONTROLLER]
+    option = next(o for o in build_options(data.inputs) if o.option_id == "plan_1")
+    roles = approval_tier(option.recovery_cost_eur, policies.tiers)
+    return list(option.actions), option, data.impact, roles
 
 
 @dataclass
 class _FakeCase:
     user: UserContext
-    status: str  # "question", "approval", "done"
+    status: str  # "question", "approval", "retry", "done"
     trace: list[TraceStep]
     question: Question | None = None
     approval: Approval | None = None
+    retry: Retry | None = None
     done: Done | None = None
+    approved_by: list[str] = field(default_factory=list)
+    decisions: list[ApprovalDecision] = field(default_factory=list)  # of THIS card (last gate)
+    results: list[ActionResult] = field(default_factory=list)  # last run, in step order
     committed_eur: Decimal = Decimal("0.00")  # approved/executed so far; no card after execution
+
+
+def _shown(user: UserContext, outcome: Approval) -> Approval:
+    """The scope filter of the real bridge (app/graph/scope.py): penalty None without
+    finance-confidential. Same function, so both bridges show the same thing."""
+    return outcome.model_copy(update={"impact": visible_impact(user, outcome.impact)})
 
 
 @dataclass
@@ -708,6 +696,8 @@ class FakeBridge:
     start("...Atlas Components / S001...") or answer({"supplier_id": "S001"}) -> Approval (plan 1)
     decide(PM approve) -> Approval for the finance controller (same hash, approvals_so_far)
     decide(FC approve) -> Done(executed) through FakeProcurement (idempotency keys)
+                       -> Retry if a step fails (tool error): retry() runs it again with the
+                          SAME keys, the steps already done come back already_executed=True
     decide(change)     -> Approval with the changed action, NEW hash, approvals reset
     Wrong role / stale hash -> the same card with card.error (never an exception).
     A user who may not see the case (can_see_case) -> BridgeError, checked first.
@@ -723,22 +713,23 @@ class FakeBridge:
         if self.procurement is None:
             self.procurement = FakeProcurement(self.data_dir)
         self.inventory = FakeInventory(self.data_dir)
+        self.policies = load_policies(self.data_dir / "config" / "policies.json")
+        # The graph's reader over fresh fakes (reads only; self.procurement keeps the writes).
+        self.read = CaseReader(
+            FakeProcurement(self.data_dir),
+            self.inventory,
+            FakeGraph(self.data_dir),
+            FakeRiskFeed(self.data_dir),
+            FakeUpstreamRegions(self.data_dir),
+            self.policies,
+        )
 
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
-        if case_id in self.cases:
-            raise BridgeError(f"case {case_id} exists", hint="create a new case_id per incident")
         if user.role is Role.VIEWER:
             raise BridgeError("a viewer cannot open cases", hint="log in with an operational role")
-        case = IncidentCase(
-            case_id=case_id,
-            created_by=user.user_id,
-            scenario_date=scenario_date(self.data_dir),
-            supplier_id="S001",
-            component_id="MC-17",
-            delay_days=12,
-            affected_po="PO-2026-9001",
-            spending_cap_eur=Decimal("75000"),
-        )
+        if case_id in self.cases:  # same text as a hidden case: no hint that the id exists
+            raise case_not_available(user, case_id, "start() on a case_id in use")
+        case = mc17_case(case_id, user.user_id, self.data_dir)
         self.store.create_case(case, title=text.strip()[:80] or "MC-17 incident")
         state = _FakeCase(user=user, status="", trace=[TraceStep(node="intake", summary=text)])
         self.cases[case_id] = state
@@ -756,7 +747,7 @@ class FakeBridge:
             state.status, state.question = "question", question
             self.store.set_status(case_id, "waiting", waiting_for="clarification")
             return question
-        return self._card(case_id)
+        return _shown(user, self._card(case_id))
 
     def answer(self, user: UserContext, case_id: str, answers: Mapping[str, str | None]) -> Outcome:
         state = self._visible(user, case_id)
@@ -766,15 +757,20 @@ class FakeBridge:
         if answers.get("supplier_id") not in allowed:
             raise BridgeError("pick one of the suggested suppliers", hint=f"one of {allowed}")
         state.trace.append(TraceStep(node="clarify", summary=f"supplier {answers['supplier_id']}"))
-        return self._card(case_id)
+        return _shown(user, self._card(case_id))
 
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
         state = self._visible(user, case_id)
-        executed = [r for r in (state.done.results if state.done else []) if r.success]
+        executed = [r for r in state.results if r.success]
         if decision.decision == "change" and executed:
             raise BridgeError(
                 f"case {case_id}: {len(executed)} step(s) already executed, the plan cannot change",
                 hint="a change = new hash = new idempotency keys = double execution; use Retry",
+            )
+        if state.status == "retry":
+            raise BridgeError(
+                f"case {case_id} is approved and waits for execution, not for a decision",
+                hint="call retry(): same plan, same keys, no new approval",
             )
         if state.status != "approval" or state.approval is None:
             raise BridgeError(f"case {case_id} has no approval card waiting")
@@ -791,24 +787,23 @@ class FakeBridge:
             state.approval = state.approval.model_copy(
                 update={"card": card.model_copy(update={"error": error})}
             )
-            return state.approval
+            return _shown(user, state.approval)
         self.store.record_approval(case_id, decision)
+        if decision.decision == "approve":
+            state.decisions.append(decision)
         state.trace.append(TraceStep(node="approve", summary=decision.decision, actor=user.user_id))
         if decision.decision == "reject":
             return self._finish(case_id, "rejected", "Rejected: nothing was executed.", [])
         if decision.decision == "change":
             assert decision.change is not None  # the contract's validator guarantees it
-            actions = list(card.actions)
-            target = actions[decision.change.action_index]
-            update = decision.change.model_dump(exclude_none=True, exclude={"action_index"})
-            if not isinstance(target, CreatePO):
-                error = "Only the purchase order can be changed in this fake."
+            try:  # the same pure function as the graph: each field only on its action
+                actions = apply_change(card.actions, decision.change)
+            except PlanChangeError as exc:
                 state.approval = state.approval.model_copy(
-                    update={"card": card.model_copy(update={"error": error})}
+                    update={"card": card.model_copy(update={"error": str(exc)})}
                 )
-                return state.approval
-            actions[decision.change.action_index] = target.model_copy(update=update)
-            return self._card(case_id, actions=actions)
+                return _shown(user, state.approval)
+            return _shown(user, self._card(case_id, actions=actions))
         approvals = [*card.approvals_so_far, user.user_id]
         if len(approvals) < len(card.required_roles):
             state.approval = state.approval.model_copy(
@@ -816,31 +811,31 @@ class FakeBridge:
                     "card": card.model_copy(update={"approvals_so_far": approvals, "error": None})
                 }
             )
-            return state.approval
-        assert self.procurement is not None
-        results = [
-            self.procurement.execute(
-                action,
-                approval_id=card.payload_hash,
-                idempotency_key=make_idempotency_key(case_id, card.payload_hash, step),
-                approved_by=approvals,
-            )
-            for step, action in enumerate(card.actions)
-        ]
-        ok = all(r.success for r in results)
-        return self._finish(
-            case_id,
-            "executed" if ok else "failed",
-            "All actions executed." if ok else "Some actions failed.",
-            results,
+            return _shown(user, state.approval)
+        state.approved_by = approvals
+        state.approval = state.approval.model_copy(
+            update={"card": card.model_copy(update={"approvals_so_far": approvals, "error": None})}
         )
+        return self._execute(case_id)
+
+    def retry(self, user: UserContext, case_id: str) -> Outcome:
+        state = self._visible(user, case_id)
+        if state.status != "retry":
+            raise BridgeError(
+                f"case {case_id} is not waiting for a retry (status {state.status!r})",
+                hint="retry() only after a Retry; get_pending() says what the case waits for",
+            )
+        state.trace.append(TraceStep(node="execute", summary="Retry", actor=user.user_id))
+        return self._execute(case_id)
 
     def get_pending(self, user: UserContext, case_id: str) -> Question | Approval | Retry | None:
         state = self._visible(user, case_id)
         if state.status == "question":
             return state.question
-        if state.status == "approval":
-            return state.approval
+        if state.status == "approval" and state.approval is not None:
+            return _shown(user, state.approval)
+        if state.status == "retry":
+            return state.retry
         return None
 
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
@@ -853,55 +848,131 @@ class FakeBridge:
             waiting = "clarification"
         elif state.status == "approval":
             waiting = "approval"
+        elif state.status == "retry":
+            waiting = "execution"
         status = "waiting" if waiting else (state.done.status if state.done else "waiting")
         return Explanation(
             case_id=case_id,
             status=status,
             waiting_for=waiting,
             steps=list(state.trace),
-            text="\n".join(f"- {s.node}: {s.summary}" for s in state.trace),
+            text="\n".join(  # the reason too, as the graph's explanation_text
+                f"- {s.node}: {s.summary}" + (f": {s.reason}" if s.reason else "")
+                for s in state.trace
+            ),
         )
 
     # helpers
     def _case(self, case_id: str) -> _FakeCase:
-        state = self.cases.get(case_id)
-        if state is None:
-            raise BridgeError(f"unknown case {case_id}", hint="call start() first")
-        return state
+        """Internal: only after _visible (the case exists and the user may see it)."""
+        return self.cases[case_id]
 
     def _visible(self, user: UserContext, case_id: str) -> _FakeCase:
-        """Access check FIRST, in code, before anything is read or changed (can_see_case)."""
-        state = self._case(case_id)
+        """Access check FIRST, in code, before anything is read or changed (can_see_case).
+        Unknown and hidden give the SAME text, like WorkflowBridge (case_not_available)."""
+        state = self.cases.get(case_id)
+        if state is None:
+            raise case_not_available(user, case_id, "unknown case")
         if not can_see_case(user, state.user.user_id):
-            raise BridgeError(
-                f"case {case_id} is not visible to {user.user_id} ({user.role.value})",
-                hint="only its creator or a case-wide role (PM, coordinator, FC, FD) may open it",
-            )
+            raise case_not_available(user, case_id, f"not visible to role {user.role.value}")
         return state
 
     def _card(self, case_id: str, actions: list[ProcurementAction] | None = None) -> Approval:
+        """Plan 1, or the changed actions, through the SAME check_plan as the graph's
+        challenge: cost again, option_findings, roles, hash. A block -> card.error."""
         state = self._case(case_id)
-        plan, option, impact = mc17_plan_1(self.data_dir)
-        actions = actions if actions is not None else plan
-        option = option.model_copy(update={"actions": actions})
-        digest = payload_hash(case_id=case_id, actions=actions)
-        card = ApprovalRequest(
-            case_id=case_id,
-            option_id=option.option_id,
-            actions=actions,
-            total_cost_eur=option.recovery_cost_eur,
-            spending_cap_eur=Decimal("75000"),
-            committed_eur=state.committed_eur,
-            required_roles=_PLAN_1_ROLES,
+        case = mc17_case(case_id, state.user.user_id, self.data_dir)
+        data = self.read(case, committed_eur=state.committed_eur)
+        base = next(o for o in build_options(data.inputs) if o.option_id == "plan_1")
+        checked = check_plan(
+            case=case,
+            data=data,
+            base=base,
+            actions=base.actions if actions is None else actions,
+            committed=state.committed_eur,
+            policies=self.policies,
             evidence_ids=["DOC-CON-S004-v1", "structured/inventory.csv"],
-            payload_hash=digest,
-            preview="\n".join(json.dumps(a.model_dump(mode="json")) for a in actions),
         )
+        card = checked.card
+        state.decisions = []  # a new card: its approvals start again, as in the graph
+        self.store.save_card(card)  # as the graph's challenge: the MCP executes stored cards only
         state.status = "approval"
-        state.approval = Approval(case_id=case_id, card=card, option=option, impact=impact)
-        state.trace.append(TraceStep(node="approval", summary=f"card {digest[:12]}"))
+        state.approval = Approval(
+            case_id=case_id, card=card, option=checked.option, impact=data.impact
+        )
+        state.trace.append(TraceStep(node="approval", summary=f"card {card.payload_hash[:12]}"))
         self.store.set_status(case_id, "waiting", waiting_for="approval")
         return state.approval
+
+    def _execute(self, case_id: str) -> Retry | Done:
+        """Run every approved step with its idempotency key. A tool error stops at that step
+        and gives a Retry: nothing is lost, nothing runs twice (same keys on retry)."""
+        state = self._case(case_id)
+        assert state.approval is not None and self.procurement is not None
+        card = state.approval.card
+        case = mc17_case(case_id, state.user.user_id, self.data_dir)
+        try:  # the SAME last gate as the graph's execute: block, never Retry
+            writes = authorize_execution(
+                card, card.actions, state.decisions, affected_supplier_id=case.supplier_id
+            )
+        except (ApprovalRequired, NotApprovable) as exc:
+            state.trace.append(TraceStep(node="execute", summary="Blocked: no Retry"))
+            return self._finish(case_id, "failed", gate_reason(exc), [])
+        results: list[ActionResult] = []
+        error: str | None = None
+        for step, write in enumerate(writes):
+            action = write.action
+            try:
+                result = self.procurement.execute(
+                    action,
+                    approval_id=write.approval_id,
+                    idempotency_key=write.idempotency_key,
+                    approved_by=write.approved_by,
+                )
+            except TOOL_ERRORS as exc:  # temporary: Retry
+                error = f"step {step} ({action.op}): {type(exc).__name__}: {exc}"
+                break
+            except Exception as exc:  # a bug: failed, never Retry (same as WorkflowBridge)
+                logger.exception("fake bridge: case %s stopped on a bug", case_id)
+                self._fail(case_id, card.payload_hash, failed_reason(exc), results)
+                raise internal_error(case_id, exc) from exc
+            results.append(result)
+            if not result.success:  # a refusal: failed, never a Retry (as the graph's execute)
+                lines = [action_line(n, w.action) for n, w in enumerate(writes)]
+                reason = refused_with_status(step, action.op, result.message, lines, results)
+                state.trace.append(
+                    TraceStep(node="execute", summary="Refused: no Retry", reason=reason)
+                )
+                return self._finish(case_id, "failed", reason, results)
+        state.results = results
+        if error is None:
+            return self._finish(case_id, "executed", "All actions executed.", results)
+        state.status = "retry"
+        state.retry = Retry(
+            case_id=case_id, card=card, approved_by=list(state.approved_by), error=error
+        )
+        state.trace.append(TraceStep(node="execute", summary=f"Not executed: {error}"))
+        self.store.set_status(case_id, "waiting", waiting_for="execution")
+        return state.retry
+
+    def _fail(
+        self, case_id: str, approved_hash: str, reason: str, results: list[ActionResult]
+    ) -> None:
+        """Like WorkflowBridge._mark_failed: trace, status failed, audit action_failed."""
+        state = self._case(case_id)
+        state.results = results
+        state.trace.append(TraceStep(node="report", summary=f"Stopped: {reason}", reason=reason))
+        self.store.record_audit(
+            AuditEvent(
+                case_id=case_id,
+                actor="system",
+                event="action_failed",
+                payload_hash=approved_hash,
+                detail=f"{reason} (a bug, not a tool error: no Retry)",
+                at=datetime.now(UTC),
+            )
+        )
+        self._finish(case_id, "failed", reason, results)
 
     def _finish(
         self,
