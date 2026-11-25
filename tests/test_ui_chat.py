@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -22,13 +23,13 @@ class FakeUserSession(dict[str, object]):
 
 
 class Chat:
-    """One chat session on a FakeBridge: the messages and buttons the UI sent."""
+    """One chat session on a bridge (FakeBridge unless given): the messages and buttons sent."""
 
-    def __init__(self) -> None:
+    def __init__(self, bridge: Any = None) -> None:
         self.session = FakeUserSession()
         self.sent: list[dict[str, Any]] = []
         self.user: UserContext = PM
-        self.bridge = FakeBridge()
+        self.bridge: Any = bridge if bridge is not None else FakeBridge()
 
     def message(self, **kwargs: Any) -> Mock:
         self.sent.append(kwargs)
@@ -59,15 +60,20 @@ class Chat:
         return list(self.last.get("actions", []))
 
 
-@pytest.fixture
-def chat() -> Iterator[Chat]:
-    state = Chat()
+@contextmanager
+def chat_on(state: Chat) -> Iterator[Chat]:
     with (
         patch.object(main.cl, "Message", side_effect=state.message),
         patch.object(main.cl, "user_session", state.session),
         patch.object(main, "get_bridge", return_value=state.bridge),
         patch.object(main, "get_authenticated_user_context", side_effect=lambda: state.user),
     ):
+        yield state
+
+
+@pytest.fixture
+def chat() -> Iterator[Chat]:
+    with chat_on(Chat()) as state:
         yield state
 
 
@@ -158,7 +164,7 @@ def test_what_did_you_do_shows_the_explanation(chat: Chat) -> None:
 
     chat.press("explain_case", case_id=case_id)
 
-    assert chat.last["content"].startswith("**What happened in this case**")
+    assert chat.last["content"].startswith("- intake:")
 
 
 def test_cases_command_lists_every_case_with_buttons(chat: Chat) -> None:
