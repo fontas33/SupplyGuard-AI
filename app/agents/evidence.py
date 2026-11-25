@@ -10,6 +10,7 @@ depends on what the last one said (planning, a contracts specialist as subagent)
 that decides (impact, options, cost, the checks, the approval tiers) stays deterministic code.
 
 Guard rails, all in code:
+- At most MAIN_TASK_CALLS subagent runs ("task") per run of the main agent.
 - Read tools only (app/agents/tools.py), the user bound by closure; quality_middleware() on the
   main agent AND on every subagent. deepagents adds a default "general-purpose" subagent that
   does NOT inherit the caller's middleware, so we replace it with our own spec that carries it.
@@ -30,6 +31,7 @@ from datetime import date
 from typing import Any
 
 from deepagents import CompiledSubAgent, SubAgent, create_deep_agent
+from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain_core.language_models import BaseChatModel
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
@@ -61,6 +63,11 @@ MAIN_TOOL_CALLS = 12
 MAIN_MODEL_CALLS = 8
 SUBAGENT_TOOL_CALLS = 6
 SUBAGENT_MODEL_CALLS = 5
+# "task" (one subagent run) is ONE of the main agent's 12 tool calls, but each run may make up to
+# SUBAGENT_MODEL_CALLS model calls: 12 x 5 + 8 = 68 in the worst case. With at most 3 subagent
+# runs: 3 x 5 + 8 = 23 (review S4, point 3). Extra task calls get an error message and the agent
+# goes on to its brief (exit_behavior="continue"), so the case keeps the agent's evidence.
+MAIN_TASK_CALLS = 3
 
 # Document type -> the name used in policies.json source_precedence (contract wins).
 PRECEDENCE_NAME = {
@@ -233,9 +240,14 @@ def build_evidence_agent(
         model,
         tools=tools,
         system_prompt=EVIDENCE_PROMPT,
-        middleware=quality_middleware(
-            on_finding, tool_calls=MAIN_TOOL_CALLS, model_calls=MAIN_MODEL_CALLS
-        ),
+        middleware=[
+            *quality_middleware(
+                on_finding, tool_calls=MAIN_TOOL_CALLS, model_calls=MAIN_MODEL_CALLS
+            ),
+            ToolCallLimitMiddleware(
+                tool_name="task", run_limit=MAIN_TASK_CALLS, exit_behavior="continue"
+            ),
+        ],
         subagents=[general, contracts_spec],
         response_format=EvidenceBrief,
         name="investigate_evidence",
