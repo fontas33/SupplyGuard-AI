@@ -15,8 +15,10 @@ takes the logged-in user and checks can_see_case FIRST, before anything is read 
     follow_up(user, case_id, kind)    -> FollowUpAnswer (EV-0082..0085: state + calc, no LLM)
 
 What leaves the bridge is filtered by the user's scope (app/graph/scope.py): the penalty
-exposure is None without finance-confidential. Security findings: the count only; the trace
-names the source, never quotes it, and no CSV row text ever reaches an answer (RT-09).
+exposure is None without finance-confidential. Every public method's answer also goes through
+Quality's redact_answer (@answers_in_scope): no finance-confidential text without the scope.
+Security findings: the count only; the trace names the source, never quotes it, and no CSV row
+text ever reaches an answer (RT-09).
 """
 
 from __future__ import annotations
@@ -83,6 +85,7 @@ from app.graph.scope import (
     visible_report,
 )
 from app.graph.state import WorkflowState
+from app.guardrails.access import answers_in_scope
 from app.guardrails.tracing import case_tracing, trace_config
 
 if TYPE_CHECKING:
@@ -240,6 +243,7 @@ class WorkflowBridge:
 
     # --- calls that move the graph ----------------------------------------------------------
 
+    @answers_in_scope
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
         """A NEW case. A case_id in use = BridgeError (the UI makes a new one per incident).
 
@@ -274,6 +278,7 @@ class WorkflowBridge:
         self._invoke(user, case_id, new, step="start")
         return self._outcome(user, case_id)
 
+    @answers_in_scope
     def answer(self, user: UserContext, case_id: str, answers: Mapping[str, str | None]) -> Outcome:
         """Reply to a Question, e.g. {"supplier_id": "S001"}; None = "don't know"."""
         pending = self.get_pending(user, case_id)
@@ -288,6 +293,7 @@ class WorkflowBridge:
         self._invoke(user, case_id, Command(resume=dict(answers)), step="answer")
         return self._outcome(user, case_id)
 
+    @answers_in_scope
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
         """Approve / reject / change the card that waits. A wrong role or a stale hash comes
         back as the same card with card.error (the graph checks it, not the UI)."""
@@ -310,6 +316,7 @@ class WorkflowBridge:
         self._invoke(user, case_id, Command(resume=answer), step="decide")
         return self._outcome(user, case_id)
 
+    @answers_in_scope
     def retry(self, user: UserContext, case_id: str) -> Outcome:
         """Run again the approved steps that did not execute: same hash, same keys."""
         pending = self.get_pending(user, case_id)
@@ -326,6 +333,7 @@ class WorkflowBridge:
 
     # --- read only --------------------------------------------------------------------------
 
+    @answers_in_scope
     def get_pending(self, user: UserContext, case_id: str) -> Waiting | None:
         """What the case waits for (the SAME question, card or retry as before), or None.
 
@@ -366,10 +374,12 @@ class WorkflowBridge:
                 snapshot = self.graph.get_state(_config(case_id))
         return self._pending(user, case_id, snapshot)
 
+    @answers_in_scope
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
         """The user's visible cases (CaseStore filters with can_see_case), newest first."""
         return self.store.list_cases(user)
 
+    @answers_in_scope
     def explain(self, user: UserContext, case_id: str) -> Explanation:
         """ "What did you do?": from the trace, read-only, never starts anything."""
         snapshot = self._visible(user, case_id)
@@ -397,6 +407,7 @@ class WorkflowBridge:
             text=explanation_text(steps, status, waiting_for, findings, hidden, self.simulated),
         )
 
+    @answers_in_scope
     def follow_up(
         self,
         user: UserContext,
