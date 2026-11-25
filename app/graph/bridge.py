@@ -20,6 +20,7 @@ names the source, never quotes it, and no CSV row text ever reaches an answer (R
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -158,6 +159,9 @@ class WorkflowBridge:
     ) -> None:
         self.graph = graph
         self.store = store
+        # One lock per case: two tabs on the same case never continue a cut run twice.
+        self._case_locks: dict[str, threading.Lock] = {}
+        self._case_locks_guard = threading.Lock()
         # e.g. "graph: simulated" (a fake part): shown by explain(), never a silent fake in the demo
         self.simulated = list(simulated)
 
@@ -275,20 +279,31 @@ class WorkflowBridge:
         create the case twice (S3 choice A). No model is ever called here: a run cut inside
         intake (the LLM) gives None and a log line; the user sends the message again.
         A run cut at execute is NOT continued here: that is a Retry (the user decides).
+
+        Two tabs on the same case: a lock per case_id around the continuation, and the state
+        is read AGAIN inside it, so the second tab finds the run finished and only reads it.
+        LIMITATION: the lock lives in this process (one Chainlit process in the demo). Several
+        processes on the same Postgres are not covered.
         """
         snapshot = self._visible(user, case_id)
-        if snapshot.next and not snapshot.interrupts and "execute" not in snapshot.next:
-            if not self._resumable(snapshot):
+        if not self._cut(snapshot):
+            return self._pending(user, case_id, snapshot)
+        if not self._resumable(snapshot):
+            logger.warning(
+                "bridge: case %s was cut at %s (an LLM node): not continued by get_pending; "
+                "the user sends the message again",
+                case_id,
+                snapshot.next,
+            )
+            return None
+        with self._case_lock(case_id):
+            snapshot = self.graph.get_state(_config(case_id))  # another tab may have finished it
+            if self._cut(snapshot) and self._resumable(snapshot):
                 logger.warning(
-                    "bridge: case %s was cut at %s (an LLM node): not continued by get_pending; "
-                    "the user sends the message again",
-                    case_id,
-                    snapshot.next,
+                    "bridge: case %s was cut at %s; continuing it", case_id, snapshot.next
                 )
-                return None
-            logger.warning("bridge: case %s was cut at %s; continuing it", case_id, snapshot.next)
-            self._invoke(user, case_id, None, step="resume")  # a bug here: failed too (#15)
-            snapshot = self.graph.get_state(_config(case_id))
+                self._invoke(user, case_id, None, step="resume")  # a bug here: failed too (#15)
+                snapshot = self.graph.get_state(_config(case_id))
         return self._pending(user, case_id, snapshot)
 
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
@@ -299,12 +314,11 @@ class WorkflowBridge:
         """ "What did you do?": from the trace, read-only, never starts anything."""
         snapshot = self._visible(user, case_id)
         values = snapshot.values
-        if snapshot.next and not snapshot.interrupts and not self._resumable(snapshot):
-            if "execute" not in snapshot.next:  # cut inside intake: never continued, no ending
-                raise BridgeError(
-                    f"case {case_id} {CUT_IN_LLM_NODE.format(nodes=', '.join(snapshot.next))}.",
-                    hint="send the message again: it starts a new case",
-                )
+        if self._cut(snapshot) and not self._resumable(snapshot):  # cut inside intake: no ending
+            raise BridgeError(
+                f"case {case_id} {CUT_IN_LLM_NODE.format(nodes=', '.join(snapshot.next))}.",
+                hint="send the message again: it starts a new case",
+            )
         waiting = self._pending(user, case_id, snapshot)
         status: ExplainStatus
         waiting_for: WaitingFor | None = None
@@ -380,6 +394,15 @@ class WorkflowBridge:
             )
         except STORE_ERRORS:
             logger.exception("bridge: case %s could not be marked failed in the CaseStore", case_id)
+
+    def _case_lock(self, case_id: str) -> threading.Lock:
+        with self._case_locks_guard:
+            return self._case_locks.setdefault(case_id, threading.Lock())
+
+    @staticmethod
+    def _cut(snapshot: StateSnapshot) -> bool:
+        """The run stopped between steps (a crash), not at an interrupt, and not at execute."""
+        return bool(snapshot.next) and not snapshot.interrupts and "execute" not in snapshot.next
 
     @staticmethod
     def _resumable(snapshot: StateSnapshot) -> bool:
