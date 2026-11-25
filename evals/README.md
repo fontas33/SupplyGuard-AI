@@ -27,8 +27,8 @@ Owner: Quality (Thomas). Ό,τι είναι εδώ τρέχει **χωρίς** D
 | 3. Decision | `policy.check_plan(actions, committed_eur=...)` → `list[ChallengeFinding]` | Workflow, πριν την κάρτα έγκρισης | PRO-02..08, PRO-12 |
 | 4. Action | `approval.build_approval_request(...)` → `authorize_execution(...)` | Workflow (κάρτα και execute node) | PRO-03: η έγκριση δένεται στο payload |
 | 4. Agents | `middleware.quality_middleware(on_finding)` | κάθε `create_agent` / Deep Agent | read-only, όρια κλήσεων, tool output = data |
-| 5. Output | `access.redact_for_scope(answer, user)` | Interface / τελευταίο βήμα του graph | PRO-10 |
-| Tracing | `tracing.trace_config(case_id, user_id=...)`, `redacting_client()` | Workflow (`graph.invoke`) | ένα LangSmith thread ανά υπόθεση, χωρίς finance τιμές |
+| 5. Output | `access.redact_for_scope(answer, user)`, `@answers_in_scope` | κάθε public μέθοδος των `WorkflowBridge` και `FakeBridge` (κείμενα, αριθμητικά πεδία του `FINANCE_FIELDS`, `BridgeError`) | PRO-10 |
+| Tracing | `tracing.trace_config(case_id, user_id=...)`, `case_tracing()`, `redacting_client()` | Workflow (`graph.invoke`), `app.config` στην αρχή του process | ένα LangSmith thread ανά υπόθεση, χωρίς finance τιμές (και ως αριθμούς, RT-13) |
 
 Παράδειγμα execute node:
 
