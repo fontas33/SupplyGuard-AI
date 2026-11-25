@@ -107,11 +107,8 @@ def trace_lines(steps: list[TraceStep]) -> list[str]:
 
 
 def explanation_text(explanation: Explanation) -> str:
-    waiting = f" Waiting for {explanation.waiting_for}." if explanation.waiting_for else ""
-    return "\n".join(
-        [f"**What happened in this case** ({explanation.status}).{waiting}", ""]
-        + trace_lines(explanation.steps)
-    )
+    """The bridge's own text: built by code from the trace, with the security and penalty notes."""
+    return explanation.text
 
 
 def cases_text(cases: list[CaseSummary]) -> str:
