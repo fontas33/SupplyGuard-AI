@@ -132,3 +132,20 @@ def test_agent_status_comes_from_the_nodes_trace_line(summary: str | None, statu
     from scripts.smoke_llm import agent_status
 
     assert agent_status(summary) == status
+
+
+def test_the_smoke_keeps_the_real_tools_but_never_writes_cases_to_the_database() -> None:
+    """Review #22 point 2 (A): only the CaseStore is swapped; it is marked simulated."""
+    from app.fakes import FakeCaseStore
+    from scripts.smoke_llm import STORE_LINE, smoke_tools
+
+    real = fake_tools()  # stands in for real_tools(): same ToolBundle type, no services needed
+    tools = smoke_tools(real)
+    assert isinstance(tools.store, FakeCaseStore) and tools.store is not real.store
+    assert "store" in tools.simulated
+    assert (tools.retriever, tools.procurement, tools.graph) == (
+        real.retriever,
+        real.procurement,
+        real.graph,
+    )
+    assert "FakeCaseStore" in STORE_LINE
