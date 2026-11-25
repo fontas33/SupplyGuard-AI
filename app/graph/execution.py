@@ -35,7 +35,7 @@ from app.contracts import (
     TraceStep,
     UserContext,
 )
-from app.graph.errors import TOOL_ERRORS, gate_reason, refusal_reason
+from app.graph.errors import TOOL_ERRORS, gate_reason, refused_with_status
 from app.graph.plan import action_line
 from app.graph.routes import approval_complete
 from app.guardrails.approval import (
@@ -119,7 +119,8 @@ class ExecuteNode:
                     )
                 )
             if not result.success:  # a refusal: failed, never a Retry (S3b choice A)
-                reason = refusal_reason(step, action.op, result.message)
+                lines = [action_line(n, w.action) for n, w in enumerate(writes)]
+                reason = refused_with_status(step, action.op, result.message, lines, results)
                 logger.warning(
                     "execute: %s step %s refused by the procurement system", case_id, step
                 )

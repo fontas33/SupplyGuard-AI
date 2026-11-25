@@ -25,11 +25,13 @@ it is down), or an alert does not validate as RiskAlert. Anything else is a bug.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import psycopg
 from neo4j.exceptions import ServiceUnavailable
 from pydantic import ValidationError
 
-from app.contracts import BridgeError
+from app.contracts import ActionResult, BridgeError
 from app.platform.mcp_clients import McpToolError, McpUnavailable
 
 TOOL_ERRORS: tuple[type[Exception], ...] = (
@@ -74,6 +76,40 @@ def refusal_reason(step: int, op: str, message: str) -> str:
         f"Refused by the procurement system at step {step + 1} ({op}): {message}. "
         "Not a Retry: the same request gets the same refusal; the case needs a new plan."
     )
+
+
+def execution_status(lines: Sequence[str], results: Sequence[ActionResult]) -> str:
+    """Which approved steps ran and which did not, for the report, Done.message and explain:
+    after a partial execution the user must see exactly what was written (review PR #19).
+
+    lines = action_line of EVERY approved step, in order; results = the procurement system's
+    answers in the same order (shorter when it stopped: the later steps were never sent).
+    An executed step names its idempotency key (the proof query finds it in mcp_executions).
+    """
+    executed: list[str] = []
+    not_executed: list[str] = []
+    for step, line in enumerate(lines):
+        if step >= len(results):
+            not_executed.append(f"{line} (not sent)")
+            continue
+        result = results[step]
+        if not result.success:
+            not_executed.append(f"{line} (refused: {result.message})")
+        elif result.already_executed:
+            executed.append(f"{line} (key {result.idempotency_key}, before a restart)")
+        else:
+            executed.append(f"{line} (key {result.idempotency_key})")
+    return (
+        f"Executed: {'; '.join(executed) or 'none'}. "
+        f"Not executed: {'; '.join(not_executed) or 'none'}."
+    )
+
+
+def refused_with_status(
+    step: int, op: str, message: str, lines: Sequence[str], results: Sequence[ActionResult]
+) -> str:
+    """The ending reason of a refused case: the refusal, then what ran and what did not."""
+    return f"{refusal_reason(step, op, message)} {execution_status(lines, results)}"
 
 
 def gate_reason(exc: Exception) -> str:
