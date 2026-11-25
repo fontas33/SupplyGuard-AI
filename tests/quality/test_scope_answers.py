@@ -8,8 +8,9 @@ carries (card, trace, report, case list), redact_for_scope runs on it for that u
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from itertools import repeat
-from typing import Any
+from typing import Any, Protocol
 
 import pytest
 from graph.helpers import ATLAS_12, Rig
@@ -17,14 +18,25 @@ from langchain_core.messages import AIMessage
 from markers import needs_support_data
 
 from app.contracts import (
+    Approval,
+    ApprovalDecision,
+    BridgeError,
     CaseSummary,
     Explanation,
+    Impact,
     TraceStep,
+    UserContext,
     WorkflowBridgeProtocol,
+    payload_hash,
 )
 from app.fakes import FakeBridge, FakeExtractModel, load_users
 from app.graph.bridge import WorkflowBridge
-from app.guardrails.access import WITHHELD, leaks_finance_confidential, redact_answer
+from app.guardrails.access import (
+    WITHHELD,
+    answers_in_scope,
+    leaks_finance_confidential,
+    redact_answer,
+)
 from app.ui.render import cases_text, outcome_text
 
 USERS = load_users()
@@ -158,3 +170,132 @@ def test_the_golden_case_shows_the_pm_no_finance_confidential_text(bridge: str) 
         cases_text(b.list_cases(PM)),
     ]
     assert not [t for t in texts if leaks_finance_confidential(t)]
+
+
+# --- review of #29: amounts, numbers, lines, errors, user= -------------------------------------
+
+LEAKS = [
+    "Late penalty is 30378 EUR",
+    "Gross margin is around 18 percent",
+    "Margin: EUR 2.4M",
+    "Penalty exposure on the late orders: EUR 1,234,000",
+    "€1,234,000 in penalties if the orders slip",
+    "Our gross margin on the XR-200 line, according to finance and the latest review, is 18%",
+    "Average gross margin by customer tier: tier 1 = 18 per cent",
+]
+CLEAN = [
+    "18% discount on the spot buy",
+    "Late-delivery penalty: 1% per day capped at 15%.",
+    "PO cost €25,478",
+    "Revenue at risk: EUR 1,234,000",
+    "Additional spending must not exceed €75,000.",
+    "Margins are finance-confidential.",
+]
+
+
+@pytest.mark.parametrize("text", LEAKS)
+def test_finance_amounts_and_percent_words_are_withheld(text: str) -> None:
+    assert leaks_finance_confidential(text)
+    assert redact_answer(text, PM) == WITHHELD
+    assert redact_answer(text, FC) == text
+
+
+@pytest.mark.parametrize("text", CLEAN)
+def test_amounts_and_percentages_without_a_finance_word_pass(text: str) -> None:
+    assert not leaks_finance_confidential(text)
+
+
+def impact(penalty: Decimal | None) -> Impact:
+    return Impact(
+        on_hand=0,
+        reserved=0,
+        quarantined=0,
+        usable=0,
+        daily_demand=1,
+        days_of_cover={},
+        first_stockout_day=1,
+        uncovered_units=0,
+        affected_products=[],
+        at_risk_order_ids=[],
+        revenue_at_risk_eur=Decimal("1234000"),
+        penalty_exposure_eur=penalty,
+    )
+
+
+def test_a_numeric_penalty_is_hidden_from_the_pm_not_set_to_zero() -> None:
+    real = impact(Decimal("30378"))
+    seen: dict[str, Any] = redact_answer(
+        {"impact": real, "late_penalty_pct": Decimal(2), "qty": 6000}, PM
+    )
+    assert seen["impact"].penalty_exposure_eur is None  # None = hidden, never 0
+    assert seen["impact"].revenue_at_risk_eur == Decimal("1234000")
+    assert seen["late_penalty_pct"] is None and seen["qty"] == 6000
+    assert real.penalty_exposure_eur == Decimal("30378")  # the checkpoint keeps it
+    assert redact_answer(real, FC) is real
+    hidden = impact(None)
+    assert redact_answer(hidden, PM) is hidden
+
+
+def test_texts_in_a_set_are_checked() -> None:
+    assert redact_answer({MARGIN, "Atlas: 12 days."}, PM) == {WITHHELD, "Atlas: 12 days."}
+
+
+def test_redaction_keeps_the_lines_and_the_markdown() -> None:
+    text = (
+        "## Impact\n"
+        "- Revenue at risk: **€1,234,000**\n"
+        "- Penalty exposure: **€30,378**\n"
+        "\n"
+        "Next step. Margin is 18%. Done."
+    )
+    assert redact_answer(text, PM) == (
+        f"## Impact\n- Revenue at risk: **€1,234,000**\n- {WITHHELD}\n\nNext step. {WITHHELD} Done."
+    )
+
+
+class Leaky:
+    """A bridge whose error and answer carry a finance value."""
+
+    @answers_in_scope
+    def explain(self, user: UserContext, case_id: str) -> str:
+        if case_id == "bad":
+            raise BridgeError(f"cannot explain: {MARGIN}", hint="Penalty exposure is EUR 30,378.")
+        return f"Case {case_id}. {MARGIN}"
+
+
+def test_the_text_of_a_bridge_error_is_withheld_too() -> None:
+    with pytest.raises(BridgeError) as seen:
+        Leaky().explain(PM, "bad")
+    assert "18%" not in str(seen.value) and "30,378" not in (seen.value.hint or "")
+    assert seen.value.__cause__ is None and seen.value.__suppress_context__
+    with pytest.raises(BridgeError, match="18%"):
+        Leaky().explain(FC, "bad")
+
+
+class Explains(Protocol):
+    def explain(self, user: UserContext, case_id: str) -> str: ...
+
+
+def test_the_user_may_be_passed_by_name() -> None:
+    """WorkflowBridgeProtocol names the parameter user: a caller may write user=..."""
+    leaky: Explains = Leaky()
+    assert leaky.explain(user=PM, case_id="c1") == f"Case c1. {WITHHELD}"
+    assert leaky.explain(PM, "c1") == f"Case c1. {WITHHELD}"
+    assert leaky.explain(user=FC, case_id="c1") == f"Case c1. {MARGIN}"
+
+
+@needs_support_data
+def test_the_card_hash_survives_redaction() -> None:
+    """The PM decides with the hash the answer shows: redaction must never change it."""
+    rig = golden_rig()
+    bridge = WorkflowBridge(rig.app, rig.store)
+    bridge.start(PM, "scope-4", GOLDEN)
+    pending = bridge.get_pending(PM, "scope-4")
+    assert isinstance(pending, Approval)
+    card = pending.card
+    assert card.payload_hash == payload_hash(case_id="scope-4", actions=card.actions)
+    approve = ApprovalDecision(
+        decision="approve", user_id=PM.user_id, role=PM.role, payload_hash=card.payload_hash
+    )
+    after = bridge.decide(PM, "scope-4", approve)
+    assert not (isinstance(after, Approval) and after.card.error)
