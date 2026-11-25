@@ -9,6 +9,7 @@ import pytest
 from app.contracts import ApprovalRequest, ExtractedIncident, Role, StockTransfer
 from app.fakes import mc17_case
 from app.graph.routes import (
+    approval_complete,
     route_after_approve,
     route_after_challenge,
     route_after_clarify,
@@ -20,7 +21,7 @@ from app.graph.state import WorkflowState
 HASH = "a" * 64
 
 
-def card(approvals: list[str]) -> ApprovalRequest:
+def card(approvals: list[str], roles: list[Role] | None = None) -> ApprovalRequest:
     return ApprovalRequest(
         case_id="C1",
         option_id="plan_1",
@@ -29,7 +30,9 @@ def card(approvals: list[str]) -> ApprovalRequest:
         ],
         total_cost_eur=Decimal("30378"),
         spending_cap_eur=Decimal("75000"),
-        required_roles=[Role.PROCUREMENT_MANAGER, Role.FINANCE_CONTROLLER],
+        required_roles=[Role.PROCUREMENT_MANAGER, Role.FINANCE_CONTROLLER]
+        if roles is None
+        else roles,
         approvals_so_far=approvals,
         payload_hash=HASH,
         preview="",
@@ -112,3 +115,15 @@ def test_route_after_investigate_and_options() -> None:
     assert route_after_investigate({"impact": impact}) == "investigate_evidence"  # type: ignore[typeddict-item]
     assert route_after_options({"plan": []}) == "report"  # no feasible option
     assert route_after_options({}) == "report"
+
+
+def test_a_card_without_roles_is_never_complete() -> None:
+    # 0 approvals == 0 roles must NOT mean "every role approved" (second gate after check_answer)
+    state: WorkflowState = {
+        "approval": card([], roles=[]),
+        "last_decision": "approve",
+        "approved_hash": HASH,
+        "approvers": [],
+    }
+    assert approval_complete(state) is False
+    assert route_after_approve(state) != "execute"
