@@ -29,6 +29,7 @@ from app.contracts import (
     Role,
     UserContext,
 )
+from app.graph.approval import card_deciders
 from app.ui.auth import get_authenticated_user_context
 from app.ui.bridge import WorkflowUnavailable, get_bridge
 from app.ui.change import FIELD_LABELS, action_label, editable_fields, parse_change
@@ -85,9 +86,17 @@ def awaiting_role(approval: Approval) -> Role | None:
     return None
 
 
-def next_approver_may_act(user: UserContext, approval: Approval) -> bool:
+def is_blocked(approval: Approval) -> bool:
+    """No one can approve: no role left, or the next role has no user (see card_deciders)."""
     role = awaiting_role(approval)
-    return role is None or user.role == role
+    return role is None or role not in card_deciders(approval.card)
+
+
+def next_approver_may_act(user: UserContext, approval: Approval) -> bool:
+    """Same rule as the workflow: the next approver, or on a blocked card a card decider."""
+    if is_blocked(approval):
+        return user.role in card_deciders(approval.card)
+    return user.role == awaiting_role(approval)
 
 
 def typed_answer_field(question: Question) -> str | None:
@@ -126,8 +135,11 @@ def actions_for(user: UserContext, outcome: Outcome) -> list[cl.Action]:
     )
     if isinstance(outcome, Approval) and next_approver_may_act(user, outcome):
         payload = {"case_id": outcome.case_id, "payload_hash": outcome.card.payload_hash}
-        blocked = awaiting_role(outcome) is None
-        buttons = [] if blocked else [cl.Action(name="approve", label="Approve", payload=payload)]
+        buttons = (
+            []
+            if is_blocked(outcome)
+            else [cl.Action(name="approve", label="Approve", payload=payload)]
+        )
         buttons.append(cl.Action(name="reject", label="Reject", payload=payload))
         if any(editable_fields(action) for action in outcome.card.actions):
             buttons.append(
