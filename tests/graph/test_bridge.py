@@ -220,6 +220,62 @@ def test_change_qty_4000_is_checked_again(make: Make) -> None:
     assert changed.card.approvals_so_far == []
 
 
+def unapprovable(s: Setup, case_id: str, qty: int) -> Approval:
+    """A card nobody can approve: qty 8,000 needs only finance_director (no such user);
+    qty 1,000,000 is above every approval tier (no roles at all)."""
+    card = to_card(s, case_id)
+    stuck = s.bridge.decide(PM, case_id, qty_change(card, qty))
+    assert isinstance(stuck, Approval) and stuck.card.payload_hash != card.card.payload_hash
+    return stuck
+
+
+@BRIDGES
+@pytest.mark.parametrize(
+    ("qty", "roles"), [(8000, ["finance_director"]), (1_000_000, [])], ids=["fd-only", "no-tier"]
+)
+def test_the_pm_can_reject_a_card_nobody_can_approve(
+    make: Make, qty: int, roles: list[str]
+) -> None:
+    s = make([])
+    stuck = unapprovable(s, "B-NOAPP-REJ", qty)
+    assert [r.value for r in stuck.card.required_roles] == roles
+    done = s.bridge.decide(PM, "B-NOAPP-REJ", decision(stuck, PM, "reject"))
+    assert isinstance(done, Done) and done.status == "rejected"
+    assert not s.procurement.executed
+
+
+@BRIDGES
+@pytest.mark.parametrize("qty", [8000, 1_000_000], ids=["fd-only", "no-tier"])
+def test_the_pm_can_change_a_card_nobody_can_approve_back(make: Make, qty: int) -> None:
+    s = make([])
+    stuck = unapprovable(s, "B-NOAPP-CHG", qty)
+    back = qty_change(stuck, 2500)
+    new = s.bridge.decide(PM, "B-NOAPP-CHG", back)
+    assert isinstance(new, Approval) and new.card.error is None
+    assert new.card.payload_hash != stuck.card.payload_hash
+    assert [r.value for r in new.card.required_roles] == [
+        "procurement_manager",
+        "finance_controller",
+    ]
+
+
+@BRIDGES
+@pytest.mark.parametrize("qty", [8000, 1_000_000], ids=["fd-only", "no-tier"])
+def test_a_card_nobody_can_approve_stays_unapprovable_and_closed_to_the_fc(
+    make: Make, qty: int
+) -> None:
+    s = make([])
+    stuck = unapprovable(s, "B-NOAPP-NO", qty)
+    by_pm = s.bridge.decide(PM, "B-NOAPP-NO", decision(stuck, PM))
+    assert isinstance(by_pm, Approval) and by_pm.card.error is not None
+    assert by_pm.card.approvals_so_far == []
+    by_fc = s.bridge.decide(FC, "B-NOAPP-NO", decision(stuck, FC, "reject"))
+    assert isinstance(by_fc, Approval) and "finance_controller cannot decide" in str(
+        by_fc.card.error
+    )
+    assert not s.procurement.executed
+
+
 @BRIDGES
 @pytest.mark.parametrize(("fee", "blocked"), [("10", True), ("6", False)])
 def test_change_of_expedite_fee_is_checked_against_the_contract(
