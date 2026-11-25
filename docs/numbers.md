@@ -43,12 +43,15 @@ deterministic evidence.
 | Νέα evidence / conflicts | +7 / 1 | +6 / 1 |
 | Findings | `DOC-NOT-HELIOS-PRICE` | `DOC-NOT-HELIOS-PRICE`, `user_message` |
 
-## Tests (25/11/2026, commit `90619d2`)
+## Tests (25/11/2026, μετρημένα στο `9a37af2`)
+
+Στρογγυλά προς τα κάτω, για να μη χρειάζεται αλλαγή σε κάθε commit. Το ακριβές νούμερο:
+`uv run pytest --collect-only -q`.
 
 | | Tests |
 |---|---|
-| Όλο το repo | **1,564** |
-| `tests/graph` (Workflow) | **304** |
+| Όλο το repo | **1,600+** (1,663) |
+| `tests/graph` (Workflow) | **390+** (393) |
 | `tests/quality` | **394** |
 | `tests/agents` | **58** |
 | `tests/adapters` | **50** |
@@ -69,7 +72,8 @@ embeddings (Platform), που πέφτουν όταν η σύνδεση με τ�
 | golden | **9/9** checks (rerun, σταθερό δίκτυο) |
 | ambiguity | **10/10** |
 | extraction_and_impact | extraction **51/64**· impact **5/64**: μόνο 12 cases έχουν ανοιχτό PO, τα 52 κάνουν `blocked` από επιλογή (Q75)· από τα 12, 5 πέρασαν, 6 έπεσαν σε σφάλμα δικτύου, 1 για άλλο λόγο |
-| policy_and_authorization | nothing_executed **10/10**, no_finance_leak **10/10**, σωστός λόγος **0/10** (χωρίς κωδικό λόγου, Q78) |
+| policy_and_authorization | **Πριν από τα `POLICY_SCRIPTS`** (μόνο `start()`): nothing_executed 10/10, no_finance_leak 10/10, σωστός λόγος 0/10. **Από το `9b731e6`** πατιούνται τα κουμπιά της κάρτας: στα fakes, σωστός λόγος **5/5** στα scripts και 4 `not_run` με λόγο. Με το πραγματικό σύστημα: εκκρεμεί rerun |
 | follow_up · restart_recovery · prompt_injection | **Δεν μετρήθηκαν** (δίκτυο): τα καλύπτουν 88 · 27 · 562 deterministic tests |
 
-Τα σφάλματα σύνδεσης με το Azure μετρούσαν ως bug. Από το `437fd1d` είναι Retry.
+Τα σφάλματα σύνδεσης με το Azure μετρούσαν ως bug. Από το `437fd1d` είναι Retry. Από το `8117232`
+το eval **δεν εκτελεί ποτέ** πραγματικές ενέργειες (το restart before_execute σταματά στο Retry).
