@@ -54,9 +54,9 @@ from app.domain.calc import (
     recovery_cost,
     uncovered_units,
 )
-from app.domain.checks import check_expedite_fee, is_blocked, option_findings
+from app.domain.checks import EXTERNAL_INFO, check_expedite_fee, is_blocked, option_findings
 from app.domain.options import build_options, expedite_fee
-from app.graph.case_data import CaseData, collect_case_data
+from app.graph.case_data import CaseData, UpstreamRegions, alert_findings, collect_case_data
 from app.graph.intake import require_user
 from app.graph.policies import Policies, contract_in_force, load_role_directory
 
@@ -82,8 +82,10 @@ class CaseReader:
         inventory: InventoryTools,
         graph: GraphTools,
         risk: RiskFeed,
+        regions: UpstreamRegions,
         policies: Policies,
     ) -> None:
+        self.regions = regions
         self.procurement = procurement
         self.inventory = inventory
         self.graph = graph
@@ -97,6 +99,7 @@ class CaseReader:
             inventory=self.inventory,
             graph=self.graph,
             risk=self.risk,
+            regions=self.regions,
             policies=self.policies,
         )
         ctx = replace(data.inputs.ctx, committed_eur=committed_eur)
@@ -151,15 +154,23 @@ class InvestigateNode:
         self.store = store
 
     def __call__(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        """No interrupt here, so the writes run once: case row, audit, findings."""
+        """No interrupt here, so the writes run once: case row, audit, findings.
+
+        After a crash inside this node (e.g. after the graph query), LangGraph runs it again
+        from the last checkpoint. S3 choice A: the case row then exists already, so it is not
+        created twice and the audit written before the reads is not written twice either.
+        """
         user = require_user(state)
         case: IncidentCase = state["case"]
         title = f"{case.supplier_id} {case.component_id} +{case.delay_days} days"
-        self.store.create_case(case, title=title)
-        self._audit(case, "case_created", f"opened by {user.user_id}: {title}")
-        asked = [s for s in state.get("trace", []) if s.node == "clarify" and s.reason]
-        if asked and asked[-1].reason != "Nothing to ask":
-            self._audit(case, "clarification_asked", asked[-1].reason or "")
+        if self._case_exists(case, user):
+            logger.info("investigate: %s exists (run again after a restart)", case.case_id)
+        else:
+            self.store.create_case(case, title=title)
+            self._audit(case, "case_created", f"opened by {user.user_id}: {title}")
+            asked = [s for s in state.get("trace", []) if s.node == "clarify" and s.reason]
+            if asked and asked[-1].reason != "Nothing to ask":
+                self._audit(case, "clarification_asked", asked[-1].reason or "")
         try:
             data = self.read(case)
         except CalcError as exc:  # the data does not fit the case (no open PO): say so, end
@@ -171,6 +182,7 @@ class InvestigateNode:
                 "trace": [TraceStep(node="investigate", summary="Blocked", reason=reason)],
             }
         impact = data.impact
+        alerts = data.inputs.ctx.alerts or ()
         evidence = gather_evidence(
             self.retriever,
             self.memory,
@@ -178,14 +190,12 @@ class InvestigateNode:
             user,
             memory_text=f"{title} supplier delay",
         )
-        findings: list[SecurityFinding] = []
-        for item in evidence:
-            finding = finding_from_evidence(item)
-            if finding is not None:
-                findings.append(finding)
-                self._audit(
-                    case, "injection_reported", f"{finding.source_id}: ignored and reported"
-                )
+        findings: list[SecurityFinding] = [
+            f for f in (finding_from_evidence(item) for item in evidence) if f is not None
+        ]
+        findings += alert_findings(data.inputs.ctx.alerts or ())
+        for finding in findings:
+            self._audit(case, "injection_reported", f"{finding.source_id}: ignored and reported")
         logger.info(
             "investigate: %s usable %s, uncovered %s, %d evidence, %d findings",
             case.case_id,
@@ -208,6 +218,12 @@ class InvestigateNode:
                 reason="Deterministic calc on the data; penalty exposure kept apart "
                 "(finance-confidential)",
                 evidence_ids=["structured/inventory.csv", "structured/customer_orders.csv"],
+            ),
+            TraceStep(
+                node="investigate",
+                summary=data.risk_note,
+                reason="Only the region of the delayed supplier's upstream; alert text is data",
+                evidence_ids=sorted({f"{EXTERNAL_INFO}#{a.region}" for a in alerts}),
             ),
             TraceStep(
                 node="investigate",
@@ -236,6 +252,10 @@ class InvestigateNode:
         self.store.record_audit(
             AuditEvent(case_id=case.case_id, actor="system", event=event, detail=detail, at=_now())
         )
+
+    def _case_exists(self, case: IncidentCase, user: UserContext) -> bool:
+        """Through the CaseStore contract (no new method): its creator always sees the case."""
+        return any(c.case_id == case.case_id for c in self.store.list_cases(user))
 
 
 # --- options ----------------------------------------------------------------------------------
@@ -519,7 +539,12 @@ class ChallengeNode:
             checked.card,
         )
         after_change = state.get("last_decision") == "change"
-        reset: dict[str, Any] = {"approvers": [], "approved_hash": None, "last_decision": None}
+        reset: dict[str, Any] = {
+            "approvers": [],
+            "decisions": [],
+            "approved_hash": None,
+            "last_decision": None,
+        }
         if blocks and not after_change:
             reason = "Plan blocked by the challenge: " + "; ".join(blocks)
             return {
@@ -532,6 +557,9 @@ class ChallengeNode:
             }
         digest = card.payload_hash
         roles = card.required_roles
+        # The procurement MCP executes only a STORED card (S3b). Not an interrupt node, and
+        # save_card is idempotent (first card of a hash wins): a rerun after a crash is safe.
+        self.store.save_card(card)
         self.store.set_status(case.case_id, "waiting", waiting_for="approval")
         self.store.record_audit(
             AuditEvent(

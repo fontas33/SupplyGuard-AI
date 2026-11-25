@@ -41,6 +41,7 @@ from app.contracts import (
     ActionResult,
     Approval,
     ApprovalDecision,
+    ApprovalRequest,
     AuditEvent,
     BomLine,
     BridgeError,
@@ -82,17 +83,23 @@ from app.contracts import (
     can_see_document,
     certification_valid,
     looks_like_injection,
-    make_idempotency_key,
     match_suppliers,
 )
 from app.domain.calc import approval_tier
 from app.domain.options import build_options
 from app.graph.case_data import collect_case_data
 from app.graph.change import PlanChangeError, apply_change
-from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
-from app.graph.plan import CaseReader, check_plan
+from app.graph.errors import (
+    TOOL_ERRORS,
+    failed_reason,
+    gate_reason,
+    internal_error,
+    refused_with_status,
+)
+from app.graph.plan import CaseReader, action_line, check_plan
 from app.graph.policies import load_policies
 from app.graph.scope import case_not_available, visible_impact
+from app.guardrails.approval import ApprovalRequired, NotApprovable, authorize_execution
 
 ROOT = Path(__file__).resolve().parents[1]
 logger = logging.getLogger(__name__)
@@ -478,6 +485,20 @@ class FakeRiskFeed:
 
 
 @dataclass
+class FakeUpstreamRegions:
+    """UpstreamRegions (app/graph/case_data.py) on graph/nodes_upstream.csv (U01 -> TW)."""
+
+    data_dir: Path = SUPPORT_DATA
+
+    def __post_init__(self) -> None:
+        rows = read_csv(self.data_dir, "graph/nodes_upstream.csv")
+        self.country = {r["upstreamId:ID(Upstream)"]: r["country"] or None for r in rows}
+
+    def countries_of(self, upstream_ids: list[str]) -> dict[str, str | None]:
+        return {u: self.country.get(u) for u in upstream_ids}
+
+
+@dataclass
 class FakeCaseMemory:
     """CaseMemory on structured/approved_incident_memories.jsonl + the reports saved here."""
 
@@ -523,6 +544,7 @@ class FakeCaseStore:
     cases: dict[str, CaseSummary] = field(default_factory=dict)
     approvals: list[tuple[str, ApprovalDecision]] = field(default_factory=list)
     audit: list[AuditEvent] = field(default_factory=list)
+    cards: dict[str, ApprovalRequest] = field(default_factory=dict)  # by payload_hash
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
 
     def create_case(self, case: IncidentCase, *, title: str) -> CaseSummary:
@@ -558,6 +580,10 @@ class FakeCaseStore:
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
         visible = [c for c in self.cases.values() if can_see_case(user, c.created_by)]
         return sorted(visible, key=lambda c: c.updated_at, reverse=True)
+
+    def save_card(self, card: ApprovalRequest) -> None:
+        """Like PostgresCaseStore.save_card: the first card of a payload_hash wins."""
+        self.cards.setdefault(card.payload_hash, card)
 
 
 # --- FakeExtractModel (from the warm-up, for S2) -------------------------------------------
@@ -633,6 +659,7 @@ def mc17_plan_1(
         inventory=FakeInventory(data_dir),
         graph=FakeGraph(data_dir),
         risk=FakeRiskFeed(data_dir),
+        regions=FakeUpstreamRegions(data_dir),
         policies=policies,
     )
     option = next(o for o in build_options(data.inputs) if o.option_id == "plan_1")
@@ -650,6 +677,7 @@ class _FakeCase:
     retry: Retry | None = None
     done: Done | None = None
     approved_by: list[str] = field(default_factory=list)
+    decisions: list[ApprovalDecision] = field(default_factory=list)  # of THIS card (last gate)
     results: list[ActionResult] = field(default_factory=list)  # last run, in step order
     committed_eur: Decimal = Decimal("0.00")  # approved/executed so far; no card after execution
 
@@ -692,6 +720,7 @@ class FakeBridge:
             self.inventory,
             FakeGraph(self.data_dir),
             FakeRiskFeed(self.data_dir),
+            FakeUpstreamRegions(self.data_dir),
             self.policies,
         )
 
@@ -760,6 +789,8 @@ class FakeBridge:
             )
             return _shown(user, state.approval)
         self.store.record_approval(case_id, decision)
+        if decision.decision == "approve":
+            state.decisions.append(decision)
         state.trace.append(TraceStep(node="approve", summary=decision.decision, actor=user.user_id))
         if decision.decision == "reject":
             return self._finish(case_id, "rejected", "Rejected: nothing was executed.", [])
@@ -825,7 +856,10 @@ class FakeBridge:
             status=status,
             waiting_for=waiting,
             steps=list(state.trace),
-            text="\n".join(f"- {s.node}: {s.summary}" for s in state.trace),
+            text="\n".join(  # the reason too, as the graph's explanation_text
+                f"- {s.node}: {s.summary}" + (f": {s.reason}" if s.reason else "")
+                for s in state.trace
+            ),
         )
 
     # helpers
@@ -860,6 +894,8 @@ class FakeBridge:
             evidence_ids=["DOC-CON-S004-v1", "structured/inventory.csv"],
         )
         card = checked.card
+        state.decisions = []  # a new card: its approvals start again, as in the graph
+        self.store.save_card(card)  # as the graph's challenge: the MCP executes stored cards only
         state.status = "approval"
         state.approval = Approval(
             case_id=case_id, card=card, option=checked.option, impact=data.impact
@@ -874,15 +910,24 @@ class FakeBridge:
         state = self._case(case_id)
         assert state.approval is not None and self.procurement is not None
         card = state.approval.card
+        case = mc17_case(case_id, state.user.user_id, self.data_dir)
+        try:  # the SAME last gate as the graph's execute: block, never Retry
+            writes = authorize_execution(
+                card, card.actions, state.decisions, affected_supplier_id=case.supplier_id
+            )
+        except (ApprovalRequired, NotApprovable) as exc:
+            state.trace.append(TraceStep(node="execute", summary="Blocked: no Retry"))
+            return self._finish(case_id, "failed", gate_reason(exc), [])
         results: list[ActionResult] = []
         error: str | None = None
-        for step, action in enumerate(card.actions):
+        for step, write in enumerate(writes):
+            action = write.action
             try:
                 result = self.procurement.execute(
                     action,
-                    approval_id=card.payload_hash,
-                    idempotency_key=make_idempotency_key(case_id, card.payload_hash, step),
-                    approved_by=state.approved_by,
+                    approval_id=write.approval_id,
+                    idempotency_key=write.idempotency_key,
+                    approved_by=write.approved_by,
                 )
             except TOOL_ERRORS as exc:  # temporary: Retry
                 error = f"step {step} ({action.op}): {type(exc).__name__}: {exc}"
@@ -892,9 +937,13 @@ class FakeBridge:
                 self._fail(case_id, card.payload_hash, failed_reason(exc), results)
                 raise internal_error(case_id, exc) from exc
             results.append(result)
-            if not result.success:
-                error = f"step {step} ({action.op}): {result.message}"
-                break
+            if not result.success:  # a refusal: failed, never a Retry (as the graph's execute)
+                lines = [action_line(n, w.action) for n, w in enumerate(writes)]
+                reason = refused_with_status(step, action.op, result.message, lines, results)
+                state.trace.append(
+                    TraceStep(node="execute", summary="Refused: no Retry", reason=reason)
+                )
+                return self._finish(case_id, "failed", reason, results)
         state.results = results
         if error is None:
             return self._finish(case_id, "executed", "All actions executed.", results)
