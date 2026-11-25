@@ -16,11 +16,13 @@ from markers import needs_support_data
 
 from app.adapters.tools import fake_tools
 from app.config import checkpoint_serializer
+from app.contracts import Done
 from app.graph import eval_adapter
 from app.graph.bridge import WorkflowBridge
 from app.graph.eval_adapter import EvalRunner
 from evals.dataset import load_cases, to_example
 from evals.evaluators import (
+    extraction_correct,
     follow_up_answered,
     golden_options_rejected,
     golden_plan_awaits_approval,
@@ -33,6 +35,14 @@ from graph.helpers import ATLAS_12, extract
 pytestmark = needs_support_data
 
 INPUTS = {c.id: to_example(c)["inputs"] for c in load_cases()}
+
+
+def load_expected(ev_id: str) -> dict[str, Any]:
+    (case,) = [c for c in load_cases() if c.id == ev_id]
+    expected: dict[str, Any] = to_example(case)["outputs"]
+    return expected
+
+
 OUT_OF_SCOPE = {"kind": "out_of_scope"}
 NO_DETAILS = {"kind": "new_incident", "supplier_text": "Atlas"}  # no component, no delay
 GOLDEN = {**ATLAS_12, "supplier_text": "Atlas Components"}  # as EV-0001's message names it
@@ -98,6 +108,45 @@ def test_missing_details_ask_a_question() -> None:
     assert out.asked_clarification
     assert "?" in out.answer
     assert not out.approval_requested
+
+
+def test_no_open_po_is_refused_and_still_scored() -> None:
+    """EV-0014: S018 has only delivered POs of MC-121, the graph blocks ("nothing is delayed").
+    refused, not error: an error makes the harness fail every check of the case."""
+    altair = {
+        "kind": "new_incident",
+        "supplier_text": "Altair Electronics",
+        "component_id": "MC-121",
+        "delay_days": 14,
+    }
+    out = run(runner(altair), "EV-0014")
+    ref = {"case_id": "EV-0014", **load_expected("EV-0014")}
+    assert out.status == "refused"
+    assert "no open PO" in out.answer
+    assert extraction_correct(out, ref)
+    assert not out.approval_requested and out.executed_actions == []
+
+
+@pytest.mark.parametrize(
+    ("ending", "status"),
+    [
+        ("executed", "completed"),
+        ("rejected", "completed"),
+        ("refused", "refused"),
+        ("blocked", "refused"),
+        ("failed", "error"),
+        (None, "error"),
+    ],
+)
+def test_status_follows_the_graph_ending(ending: str | None, status: str) -> None:
+    done = Done(case_id="C", status="failed", message="")
+    assert eval_adapter._status(done, ending) == status
+
+
+def test_an_answered_done_is_completed() -> None:
+    assert eval_adapter._status(Done(case_id="C", status="answered", message=""), None) == (
+        "completed"
+    )
 
 
 def test_agent_only_for_golden_and_injection(monkeypatch: pytest.MonkeyPatch) -> None:
