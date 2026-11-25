@@ -734,6 +734,19 @@ def test_bridge_card_for_a_missing_role_is_still_not_approvable_or_open_to_the_f
     )
 
 
+def test_bridge_another_user_or_an_analyst_on_a_blocked_card_is_refused(
+    users: dict[str, UserContext],
+) -> None:
+    pm, fc, an = users["u-pm-01"], users["u-fc-01"], users["u-an-01"]
+    bridge = FakeBridge()
+    huge = _unapprovable(bridge, pm, "CASE-NR-BAD")
+    other = approve(huge, pm, "reject").model_copy(update={"user_id": fc.user_id})
+    refused = bridge.decide(pm, "CASE-NR-BAD", other)
+    assert isinstance(refused, Approval) and "logged-in user" in str(refused.card.error)
+    with pytest.raises(BridgeError, match="not available"):
+        bridge.decide(an, "CASE-NR-BAD", approve(huge, an, "reject"))
+
+
 def test_bridge_stale_hash_on_a_blocked_card_is_refused(users: dict[str, UserContext]) -> None:
     pm, bridge = users["u-pm-01"], FakeBridge()
     huge = _unapprovable(bridge, pm, "CASE-NR-OLD")
