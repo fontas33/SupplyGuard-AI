@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
     from langgraph.types import Checkpointer
 
+    from app.graph.plan import CaseReader
     from app.graph.state import WorkflowState
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,16 @@ class ToolBundle:
             model=model,
             checkpointer=checkpointer,
             agent_model=agent_model,
+        )
+
+    def case_reader(self) -> CaseReader:
+        """The graph's reader over this bundle's tools (reads only): the bridge's follow-ups
+        recompute with it, the same reads the graph's nodes make."""
+        from app.graph.plan import CaseReader
+        from app.graph.policies import load_policies
+
+        return CaseReader(
+            self.procurement, self.inventory, self.graph, self.risk, self.regions, load_policies()
         )
 
     def simulated_notice(self) -> list[str]:

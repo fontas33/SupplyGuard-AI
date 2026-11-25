@@ -30,6 +30,7 @@ from app.contracts import (
     RiskAlert,
     RiskFeed,
     SecurityFinding,
+    TopCustomerCover,
     looks_like_injection,
     short_excerpt,
 )
@@ -44,7 +45,7 @@ from app.domain.calc import (
     usable_by_location,
 )
 from app.domain.checks import EXTERNAL_INFO, ChallengeContext
-from app.domain.options import OptionInputs, TopCustomerCover, protect_top_customers
+from app.domain.options import OptionInputs, protect_top_customers
 from app.graph.errors import RISK_FEED_ERRORS
 from app.graph.policies import Policies
 
