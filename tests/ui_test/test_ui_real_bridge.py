@@ -9,11 +9,11 @@ from unittest.mock import patch
 import pytest
 from graph.helpers import ATLAS_12, Rig, extract
 from markers import needs_support_data
-from test_ui_chat import FC, PM, Chat, chat_on
 
 from app.graph.bridge import WorkflowBridge
 from app.ui import bridge as ui_bridge
 from app.ui import main
+from ui_test.test_ui_chat import FC, PM, Chat, chat_on
 
 pytestmark = needs_support_data
 
