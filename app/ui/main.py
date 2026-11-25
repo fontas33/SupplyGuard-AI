@@ -29,10 +29,13 @@ from app.contracts import (
 )
 from app.ui.auth import get_authenticated_user_context
 from app.ui.bridge import get_bridge
+from app.ui.change import FIELD_LABELS, action_label, editable_fields, parse_change
 from app.ui.quick_replies import quick_reply
-from app.ui.render import outcome_text
+from app.ui.render import cases_text, explanation_text, outcome_text
 
 logger = logging.getLogger(__name__)
+
+CASES_COMMANDS = {"/cases", "my cases"}
 
 CASE_ID_KEY = "supplyguard_case_id"
 
@@ -84,15 +87,24 @@ def actions_for(user: UserContext, outcome: Outcome) -> list[cl.Action]:
             )
             for candidate in outcome.clarification.supplier_candidates
         ]
+    explain = cl.Action(
+        name="explain_case", label="What did you do?", payload={"case_id": outcome.case_id}
+    )
     if isinstance(outcome, Approval) and next_approver_may_act(user, outcome):
         payload = {"case_id": outcome.case_id, "payload_hash": outcome.card.payload_hash}
-        return [
+        buttons = [
             cl.Action(name="approve", label="Approve", payload=payload),
             cl.Action(name="reject", label="Reject", payload=payload),
         ]
+        if any(editable_fields(action) for action in outcome.card.actions):
+            buttons.append(
+                cl.Action(name="request_change", label="Request change", payload=payload)
+            )
+        return [*buttons, explain]
     if isinstance(outcome, Retry):
-        return [cl.Action(name="retry", label="Retry", payload={"case_id": outcome.case_id})]
-    return []
+        retry = cl.Action(name="retry", label="Retry", payload={"case_id": outcome.case_id})
+        return [retry, explain]
+    return [explain]
 
 
 async def show(user: UserContext, outcome: Outcome) -> None:
@@ -103,6 +115,24 @@ async def show(user: UserContext, outcome: Outcome) -> None:
         waiting = outcome.card.required_roles[len(outcome.card.approvals_so_far)]
         text += f"\n\nWaiting for approval by **{waiting.value}**."
     await cl.Message(content=text, actions=actions_for(user, outcome)).send()
+
+
+async def show_cases(user: UserContext) -> None:
+    """All the user's cases; waiting ones can be resumed, every one can be explained."""
+    cases = await call_bridge(user, lambda: get_bridge().list_cases(user))
+    if cases is None:
+        return
+    buttons = []
+    for case in cases:
+        payload = {"case_id": case.case_id}
+        if case.waiting_for is not None:
+            buttons.append(
+                cl.Action(name="resume_case", label=f"Resume: {case.title}", payload=payload)
+            )
+        buttons.append(
+            cl.Action(name="explain_case", label=f"What happened: {case.title}", payload=payload)
+        )
+    await cl.Message(content=cases_text(cases), actions=buttons).send()
 
 
 @cl.on_chat_start
@@ -128,6 +158,9 @@ async def start() -> None:
 @cl.on_message
 async def on_message(message: cl.Message) -> None:
     user = get_authenticated_user_context()
+    if message.content.strip().lower() in CASES_COMMANDS:
+        await show_cases(user)
+        return
     reply = quick_reply(message.content)
     if reply is not None:
         await cl.Message(content=reply).send()
@@ -196,6 +229,76 @@ async def on_retry(action: cl.Action) -> None:
     case_id = _case_id(action)
     await action.remove()
     outcome = await call_bridge(user, lambda: get_bridge().retry(user, case_id))
+    if outcome is not None:
+        await show(user, outcome)
+
+
+@cl.action_callback("explain_case")
+async def on_explain_case(action: cl.Action) -> None:
+    user = get_authenticated_user_context()
+    case_id = _case_id(action)
+    explanation = await call_bridge(user, lambda: get_bridge().explain(user, case_id))
+    if explanation is not None:
+        await cl.Message(content=explanation_text(explanation)).send()
+
+
+async def _ask_choice(question: str, options: list[tuple[str, str]]) -> str | None:
+    reply = await cl.AskActionMessage(
+        content=question,
+        actions=[
+            cl.Action(name="choice", label=label, payload={"value": value})
+            for value, label in options
+        ],
+    ).send()
+    return str(reply["payload"]["value"]) if reply else None
+
+
+@cl.action_callback("request_change")
+async def on_request_change(action: cl.Action) -> None:
+    user = get_authenticated_user_context()
+    case_id, payload_hash = _case_id(action), str(action.payload["payload_hash"])
+    pending = await call_bridge(user, lambda: get_bridge().get_pending(user, case_id))
+    if not isinstance(pending, Approval) or pending.card.payload_hash != payload_hash:
+        await cl.Message(content="This card is out of date. Open the case again.").send()
+        return
+    await action.remove()
+
+    actions = pending.card.actions
+    editable = [i for i, item in enumerate(actions) if editable_fields(item)]
+    index = editable[0]
+    if len(editable) > 1:
+        chosen = await _ask_choice(
+            "Which action do you want to change?",
+            [(str(i), action_label(i, actions[i])) for i in editable],
+        )
+        if chosen is None:
+            return
+        index = int(chosen)
+    field = await _ask_choice(
+        "What do you want to change?",
+        [(name, FIELD_LABELS[name]) for name in editable_fields(actions[index])],
+    )
+    if field is None:
+        return
+    reply = await cl.AskUserMessage(
+        content=f"New value for {FIELD_LABELS[field]}:", timeout=120
+    ).send()
+    if not reply:
+        return
+    try:
+        change = parse_change(index, field, str(reply["output"]))
+    except ValueError as exc:
+        await cl.Message(content=str(exc)).send()
+        await show(user, pending)
+        return
+    decision = ApprovalDecision(
+        decision="change",
+        user_id=user.user_id,
+        role=user.role,
+        payload_hash=payload_hash,
+        change=change,
+    )
+    outcome = await call_bridge(user, lambda: get_bridge().decide(user, case_id, decision))
     if outcome is not None:
         await show(user, outcome)
 
