@@ -10,9 +10,11 @@ each agent (main and subagents, to compare with their limits), the seconds of ea
 payload_hash of both cards, which must be the same (the agent never changes the numbers).
 
 What is real: get_chat_model() (Azure, from .env) for intake AND the agents, real_tools().
-What is not: the checkpointer is in memory (no thread left behind). The CaseStore is the real
-Postgres one: each run adds a case row "smoke-..." and its audit lines (no purchase order).
-It stops at the card (rule 58): nothing is approved, nothing is executed.
+What is not: the checkpointer is in memory (no thread left behind) and the CaseStore is a
+FakeCaseStore (review #22, point 2, choice A): no "smoke-..." row in Platform's cases,
+audit_events or approval_cards, so the demo's case list stays clean. It stops at the card
+(rule 58): nothing is approved, nothing is executed, so the procurement MCP never needs a stored
+card.
 
 Prints ONLY ids, numbers and endings: never the message, a document's text or the environment.
 LangSmith tracing is OFF inside this script (S4 step 5, choice A), whatever .env says, and the
@@ -35,7 +37,7 @@ import time  # noqa: E402
 import uuid  # noqa: E402
 from collections import Counter  # noqa: E402
 from collections.abc import Sequence  # noqa: E402
-from dataclasses import dataclass, field  # noqa: E402
+from dataclasses import dataclass, field, replace  # noqa: E402
 from pathlib import Path  # noqa: E402
 from typing import Any  # noqa: E402
 from uuid import UUID  # noqa: E402
@@ -44,9 +46,11 @@ from langchain_core.callbacks import BaseCallbackHandler  # noqa: E402
 from langchain_core.language_models import BaseChatModel  # noqa: E402
 from langchain_core.outputs import LLMResult  # noqa: E402
 
+from app.adapters.tools import ToolBundle  # noqa: E402
 from app.agents.contracts import ContractTerms  # noqa: E402
 from app.agents.evidence import EvidenceBrief  # noqa: E402
 from app.contracts import Approval, ProcurementAction, UserContext, payload_hash  # noqa: E402
+from app.fakes import FakeCaseStore  # noqa: E402
 from app.graph.agent_evidence import NODE  # noqa: E402
 from app.graph.bridge import WorkflowBridge  # noqa: E402
 
@@ -234,6 +238,14 @@ def format_result(result: SmokeResult) -> str:
     return "\n".join(lines)
 
 
+STORE_LINE = "case store: FakeCaseStore (in memory): nothing written to the database's cases"
+
+
+def smoke_tools(tools: ToolBundle) -> ToolBundle:
+    """The real tools, but cases, cards and audit lines go to a FakeCaseStore (in memory)."""
+    return replace(tools, store=FakeCaseStore(), simulated=tools.simulated | {"store"})
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from langgraph.checkpoint.memory import InMemorySaver
 
@@ -245,7 +257,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     from app.config import get_chat_model
 
     ids = list(argv if argv is not None else sys.argv[1:]) or list(DEFAULT_CASES)
-    tools = real_tools()
+    tools = smoke_tools(real_tools())
+    print(STORE_LINE, flush=True)
     counter = CallCounter()
     model = get_chat_model()
 
