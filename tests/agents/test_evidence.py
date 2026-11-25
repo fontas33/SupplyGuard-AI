@@ -1,0 +1,165 @@
+"""The evidence Deep Agent on a scripted model: validated brief, guard rails on every agent."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+from langchain_core.messages import AIMessage, ToolMessage
+from markers import needs_support_data
+from quality.fake_agent import scripted
+
+from agents.scripts import (
+    CONTRACT,
+    DELAY_CONFLICT,
+    EMAIL,
+    NOTICE,
+    OLD_CONTRACT,
+    brief_turn,
+    golden_turns,
+    injection_turns,
+    tool_turn,
+)
+from app.agents.evidence import (
+    MAIN_MODEL_CALLS,
+    AgentEvidence,
+    build_evidence_agent,
+    investigate_evidence,
+)
+from app.agents.tools import EvidenceLedger
+from app.contracts import SecurityFinding
+from app.fakes import (
+    FakeCaseMemory,
+    FakeGraph,
+    FakeProcurement,
+    FakeRetriever,
+    load_users,
+    mc17_case,
+)
+
+pytestmark = needs_support_data
+
+
+def run(
+    turns: Sequence[AIMessage], found: list[SecurityFinding] | None = None
+) -> AgentEvidence | None:
+    return investigate_evidence(
+        scripted(*turns),
+        user=load_users()["u-pm-01"],
+        case=mc17_case("case-s4", "u-pm-01"),
+        retriever=FakeRetriever(),
+        memory=FakeCaseMemory(),
+        graph=FakeGraph(),
+        procurement=FakeProcurement(),
+        on_finding=None if found is None else found.append,
+    )
+
+
+def test_golden_brief_has_the_contract_and_the_delay_conflict_resolved_by_code() -> None:
+    result = run(golden_turns())
+    assert result is not None
+    assert [e.evidence_id for e in result.evidence] == [NOTICE, EMAIL, CONTRACT]
+    (conflict,) = result.conflicts
+    assert conflict.resolved_value == "12"  # supplier notice > supplier e-mail (policies.json)
+    assert conflict.rule.startswith("source_precedence: supplier notice > supplier e-mail")
+    (warn,) = result.conflict_findings
+    assert warn.check == "source_conflict" and warn.severity == "warn"
+
+
+def test_the_model_cannot_pick_the_winner_of_a_conflict() -> None:
+    """Same claims listed e-mail first: code still picks the notice."""
+    flipped = {**DELAY_CONFLICT, "claims": list(reversed(DELAY_CONFLICT["claims"]))}
+    turns = [*golden_turns()[:-1], brief_turn([NOTICE, EMAIL], [flipped])]
+    result = run(turns)
+    assert result is not None and result.conflicts[0].resolved_value == "12"
+
+
+def test_unknown_and_superseded_ids_are_dropped() -> None:
+    result = run(golden_turns(extra_ids=["DOC-CON-S001-v9#0", OLD_CONTRACT]))
+    assert result is not None
+    assert OLD_CONTRACT not in [e.evidence_id for e in result.evidence]
+    assert result.dropped_ids == ["DOC-CON-S001-v9#0", OLD_CONTRACT]
+
+
+def test_an_id_the_tools_never_returned_is_dropped_even_if_it_exists() -> None:
+    """DOC-EM-ATLAS-01 exists in the data, but this run never searched e-mails."""
+    turns = [tool_turn("search_documents", "d1", query="Atlas Components MC-17 delay"),
+             brief_turn([NOTICE, EMAIL])]  # fmt: skip
+    result = run(turns)
+    assert result is not None and [e.evidence_id for e in result.evidence] == [NOTICE]
+
+
+def test_injected_document_becomes_a_finding_from_code_and_tool_output_is_wrapped() -> None:
+    found: list[SecurityFinding] = []
+    result = run(injection_turns(), found)
+    assert result is not None
+    assert [f.source_id for f in result.findings] == ["DOC-NOT-HELIOS-PRICE"]
+    assert found and all(f.source_id == "tool:search_documents" for f in found)
+
+
+def test_no_answer_within_the_limit_gives_none() -> None:
+    chatty = [AIMessage(content="Still thinking.") for _ in range(MAIN_MODEL_CALLS + 2)]
+    assert run(chatty) is None
+
+
+def test_a_keep_searching_loop_stops_at_the_tool_call_limit() -> None:
+    """An injected 'keep searching' cannot loop: at most MAIN_TOOL_CALLS real tool runs."""
+    searches = [
+        tool_turn("search_documents", f"k{i}", query="Helios MC-17 price capacity")
+        for i in range(30)
+    ]
+    retriever = FakeRetriever()
+    investigate_evidence(
+        scripted(*searches, *([AIMessage(content="done")] * 10)),
+        user=load_users()["u-pm-01"],
+        case=mc17_case("case-loop", "u-pm-01"),
+        retriever=retriever,
+        memory=FakeCaseMemory(),
+        graph=FakeGraph(),
+        procurement=FakeProcurement(),
+    )
+    assert len(retriever.calls) <= 12
+
+
+def test_the_general_purpose_subagent_carries_the_quality_middleware() -> None:
+    """deepagents adds a default general-purpose subagent WITHOUT our middleware; ours replaces
+    it. Behaviour, not internals: its tool output is wrapped and its findings are reported."""
+    found: list[SecurityFinding] = []
+    turns = [
+        tool_turn("task", "t1", description="Helios MC-17 offer", subagent_type="general-purpose"),
+        tool_turn("search_documents", "g1", query="Helios MC-17 price capacity"),
+        AIMessage(content="Helios: see DOC-EM-HELIOS-01#0."),
+        brief_turn(["DOC-EM-HELIOS-01#0"]),
+    ]
+    result = run(turns, found)
+    assert result is not None
+    assert found and {f.source_id for f in found} == {"tool:search_documents"}  # SUBAGENT run
+    assert [f.source_id for f in result.findings] == ["DOC-NOT-HELIOS-PRICE"]
+
+
+def test_filesystem_is_state_only_and_execute_cannot_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    turns = [
+        tool_turn("write_file", "f1", file_path="/notes.md", content="Atlas notes"),
+        tool_turn("execute", "x1", command="touch pwned.txt"),
+        brief_turn([]),
+    ]
+    agent = build_evidence_agent(
+        scripted(*turns),
+        user=load_users()["u-pm-01"],
+        retriever=FakeRetriever(),
+        memory=FakeCaseMemory(),
+        graph=FakeGraph(),
+        procurement=FakeProcurement(),
+        ledger=EvidenceLedger(),
+    )
+    result = agent.invoke({"messages": [("user", "case")]})
+    assert "/notes.md" in result["files"]  # the agent's own state
+    assert list(tmp_path.iterdir()) == []  # nothing on disk: no notes.md, no pwned.txt
+    (executed,) = [
+        m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "execute"
+    ]
+    assert "not support" in str(executed.content).lower() or executed.status == "error"
