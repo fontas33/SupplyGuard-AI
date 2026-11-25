@@ -44,6 +44,8 @@ class Chat:
             "reject": main.on_reject,
             "retry": main.on_retry,
             "resume_case": main.on_resume_case,
+            "explain_case": main.on_explain_case,
+            "request_change": main.on_request_change,
         }[name]
         asyncio.run(callback(Mock(payload=payload, remove=AsyncMock())))
 
@@ -83,7 +85,7 @@ def test_ambiguous_supplier_asks_and_the_answer_leads_to_the_approval_card(chat:
     chat.press("answer_supplier", case_id=case_id, supplier_id="S001")
 
     assert "Proposed action" in chat.last["content"]
-    assert [b.name for b in chat.buttons] == ["approve", "reject"]
+    assert [b.name for b in chat.buttons] == ["approve", "reject", "request_change", "explain_case"]
     assert chat.session[main.CASE_ID_KEY] == case_id
 
 
@@ -95,7 +97,7 @@ def test_two_step_approval_executes_and_frees_the_chat_for_a_new_incident(chat: 
 
     chat.press("approve", **approve.payload)
     assert "Waiting for approval by" in chat.last["content"]
-    assert chat.buttons == []  # the finance controller decides next, not the PM
+    assert [b.name for b in chat.buttons] == ["explain_case"]  # the finance controller decides next
 
     chat.user = FC
     chat.press("resume_case", case_id=case_id)
@@ -147,3 +149,68 @@ def test_chat_start_offers_the_cases_that_wait_for_the_user(chat: Chat) -> None:
 
     assert chat.last["content"] == "These cases are waiting for you:"
     assert [b.payload["case_id"] for b in chat.buttons] == [case_id]
+
+
+def test_what_did_you_do_shows_the_explanation(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+
+    chat.press("explain_case", case_id=case_id)
+
+    assert chat.last["content"].startswith("**What happened in this case**")
+
+
+def test_cases_command_lists_every_case_with_buttons(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+
+    chat.say("/cases")
+
+    assert "**Your cases**" in chat.last["content"]
+    assert [b.name for b in chat.buttons] == ["resume_case", "explain_case"]
+    assert {b.payload["case_id"] for b in chat.buttons} == {case_id}
+    assert len(chat.bridge.cases) == 1
+
+
+def test_cases_command_with_no_cases(chat: Chat) -> None:
+    chat.say("my cases")
+
+    assert "no cases yet" in chat.last["content"]
+
+
+def ask_change(field: str, value: str) -> Any:
+    replies = [
+        {"payload": {"value": "0"}, "label": "0"},
+        {"payload": {"value": field}, "label": field},
+    ]
+    choice = Mock(send=AsyncMock(side_effect=replies))
+    text = Mock(send=AsyncMock(return_value={"output": value}))
+    return (
+        patch.object(main.cl, "AskActionMessage", return_value=choice),
+        patch.object(main.cl, "AskUserMessage", return_value=text),
+    )
+
+
+def test_request_change_returns_a_new_card_with_a_new_hash(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    old_hash = chat.buttons[0].payload["payload_hash"]
+    request = next(b for b in chat.buttons if b.name == "request_change")
+    ask_action, ask_user = ask_change("qty", "100")
+
+    with ask_action, ask_user:
+        chat.press("request_change", **request.payload)
+
+    assert "Proposed action" in chat.last["content"]
+    assert chat.buttons[0].payload["payload_hash"] != old_hash
+
+
+def test_request_change_with_a_bad_value_changes_nothing(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    request = next(b for b in chat.buttons if b.name == "request_change")
+    ask_action, ask_user = ask_change("requested_delivery_date", "next week")
+
+    with ask_action, ask_user:
+        chat.press("request_change", **request.payload)
+
+    assert "not a valid value" in chat.sent[-2]["content"]
+    assert chat.buttons[0].payload["payload_hash"] == request.payload["payload_hash"]

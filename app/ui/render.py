@@ -7,7 +7,18 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from app.contracts import Approval, ApprovalRequest, Done, Impact, Outcome, Question, Retry
+from app.contracts import (
+    Approval,
+    ApprovalRequest,
+    CaseSummary,
+    Done,
+    Explanation,
+    Impact,
+    Outcome,
+    Question,
+    Retry,
+    TraceStep,
+)
 
 HIDDEN = "hidden (no permission)"
 
@@ -41,6 +52,8 @@ def card_lines(card: ApprovalRequest) -> list[str]:
     for warning in card.warnings:
         label = "Blocking" if warning.severity == "block" else "Warning"
         lines.append(f"- {label}: {warning.message}")
+    if card.evidence_ids:
+        lines.append(f"- Evidence: {', '.join(card.evidence_ids)}")
     if card.error:
         lines.extend(["", f"**Not accepted:** {card.error}"])
     return lines
@@ -81,6 +94,36 @@ def retry_text(retry: Retry) -> str:
     )
 
 
+def trace_lines(steps: list[TraceStep]) -> list[str]:
+    lines = []
+    for step in steps:
+        line = f"- {step.node}: {step.summary}"
+        if step.reason:
+            line += f" ({step.reason})"
+        if step.evidence_ids:
+            line += f" [{', '.join(step.evidence_ids)}]"
+        lines.append(line)
+    return lines
+
+
+def explanation_text(explanation: Explanation) -> str:
+    waiting = f" Waiting for {explanation.waiting_for}." if explanation.waiting_for else ""
+    return "\n".join(
+        [f"**What happened in this case** ({explanation.status}).{waiting}", ""]
+        + trace_lines(explanation.steps)
+    )
+
+
+def cases_text(cases: list[CaseSummary]) -> str:
+    if not cases:
+        return "You have no cases yet. Describe a supply disruption to open one."
+    lines = ["**Your cases**"]
+    for case in cases:
+        waiting = f", waiting for {case.waiting_for}" if case.waiting_for else ""
+        lines.append(f"- {case.title}: {case.status}{waiting}")
+    return "\n".join(lines)
+
+
 def done_text(done: Done) -> str:
     lines = [f"**{done.status.capitalize()}.** {done.message}"]
     for result in done.results:
@@ -90,6 +133,8 @@ def done_text(done: Done) -> str:
     if done.report is not None:
         lines.extend(["", "**Incident report**", done.report.summary])
         lines.extend(impact_lines(done.report.impact))
+    if done.trace:
+        lines.extend(["", "**Steps**", *trace_lines(done.trace)])
     return "\n".join(lines)
 
 
