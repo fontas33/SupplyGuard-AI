@@ -9,6 +9,14 @@ Built on teaching examples 42 (limits), 43 (custom guardrails) and 45 (wrap_tool
 - BlockWriteToolsMiddleware: agents are read-only. A write operation of the procurement system
   can only run from the graph's execute node, after authorize_execution (approval.py).
 - agent_limits(): ToolCallLimit + ModelCallLimit, so an injected "keep searching" cannot loop.
+- subagent_calls (Deep Agents): at most N "task" calls (subagent runs) per run. Each subagent run
+  has its own model-call limit, so without it the worst case is tool_calls x the subagent's
+  model calls (12 x 5 + 8 = 68 for the evidence agent); with 3, it is 3 x 5 + 8 = 23.
+
+A Deep Agent (deepagents.create_deep_agent) adds a default "general-purpose" subagent that does
+NOT inherit the caller's middleware: replace it with an own spec named "general-purpose" that
+carries quality_middleware() (app/agents/evidence.py does; RT-11 in evals/REDTEAM.md, and
+tests/redteam checks every create_deep_agent of the app).
 
 Usage (Christina's agent, the Deep Agent node):
 
@@ -149,15 +157,33 @@ def agent_limits(
     ]
 
 
+SUBAGENT_TOOL = "task"  # the deepagents tool that runs a subagent
+
+
+def subagent_limit(subagent_calls: int) -> ToolCallLimitMiddleware:
+    """At most subagent_calls subagent runs per run; extra "task" calls get an error message and
+    the agent goes on (exit_behavior="continue"), so it still returns what it found."""
+    return ToolCallLimitMiddleware(
+        tool_name=SUBAGENT_TOOL, run_limit=subagent_calls, exit_behavior="continue"
+    )
+
+
 def quality_middleware(
     on_finding: FindingCallback | None = None,
     *,
     tool_calls: int = 12,
     model_calls: int = 8,
+    subagent_calls: int | None = None,
 ) -> list[AgentMiddleware[Any, Any, Any]]:
-    """The stack in onion order: refuse writes first, then scan what the read tools return."""
-    return [
+    """The stack in onion order: refuse writes first, then scan what the read tools return.
+
+    subagent_calls: for a Deep Agent, the most subagent runs ("task") per run (None: no task
+    tool, e.g. create_agent)."""
+    stack: list[AgentMiddleware[Any, Any, Any]] = [
         BlockWriteToolsMiddleware(),
         UntrustedToolOutputMiddleware(on_finding),
         *agent_limits(tool_calls, model_calls),
     ]
+    if subagent_calls is not None:
+        stack.append(subagent_limit(subagent_calls))
+    return stack
