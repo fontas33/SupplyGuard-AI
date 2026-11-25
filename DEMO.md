@@ -41,6 +41,12 @@ Approve, follow-ups και «What did you do?» είναι άμεσα (χωρί�
    ```bash
    uv run python -c "from scripts.restart_demo import cleanup; cleanup(prefix='eval-')"
    ```
+   **Μετά από κάθε eval run**, το ίδιο reset και το ίδιο cleanup των `eval-…`. Το eval δεν εκτελεί
+   τίποτα, αλλά αφήνει cases στη βάση: τα Retry των restart before_execute (δεν κλείνουν χωρίς
+   εκτέλεση) και τα checkpoints. Χωρίς αυτό, εμφανίζονται στο «my cases» του PM:
+   ```bash
+   uv run python scripts/seed.py --only tables --reset
+   ```
 3. **Tracing.** Μετά το #24 το LangSmith είναι ανοιχτό **μόνο** μέσα από τον redacting client του Θωμά
    (κανένα finance νούμερο στα traces, PRO-10), όταν `LANGSMITH_TRACING=true` στο `.env`. Έλεγχος:
    στο log **δεν** πρέπει να φαίνεται `Failed to get info from https://...` (404 = λάθος
@@ -189,7 +195,10 @@ uv run python scripts/restart_demo.py --resume <case_id>
 ## 3. Τι μετράει το eval (για τις ερωτήσεις)
 
 `uv run python -m evals.run_eval --local --target app.graph.eval_adapter:run_case --category <c>`,
-μία κατηγορία τη φορά. Αποτελέσματα και γνωστά κενά: `docs/eval-results.md`.
+μία κατηγορία τη φορά. Αποτελέσματα και γνωστά κενά: `docs/eval-results.md`. Το eval **δεν εκτελεί
+ποτέ** πραγματικές ενέργειες (κανένα PO, καμία μετακίνηση stock): τα policy cases πατούν τα κουμπιά
+της κάρτας χωρίς να εγκρίνουν όλοι, και το restart before_execute σταματά στο Retry. Μετά το run:
+reset και cleanup (§1).
 
 ---
 

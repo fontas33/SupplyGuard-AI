@@ -130,6 +130,16 @@ def test_every_option_value_exists() -> None:
     assert set(re.findall(r"--only (\w+)", DEMO)) <= set(STEPS)
 
 
+def test_after_every_eval_run_the_tables_are_reset() -> None:
+    """Review #27: the eval leaves cases behind (the before_execute Retries), so 'Before' says to
+    reset the tables after every eval run, and §3 points there."""
+    before = DEMO.split("## 1.")[1].split("## 2.")[0]
+    after_eval = before.split("Μετά από κάθε eval run")[1]
+    assert "scripts/seed.py --only tables --reset" in after_eval
+    assert "cleanup(prefix='eval-')" in before
+    assert "reset και cleanup (§1)" in DEMO.split("## 3.")[1]
+
+
 def test_no_secret_values() -> None:
     """Names only: no password, key or token value in the runbook."""
     assert not re.search(r"(?i)(password|api_key|secret|token)\s*[=:]\s*\S", DEMO)
