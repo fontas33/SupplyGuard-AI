@@ -89,8 +89,8 @@ from app.contracts import (
 )
 from app.domain.calc import approval_tier
 from app.domain.options import build_options
+from app.graph.approval import check_answer
 from app.graph.case_data import collect_case_data
-from app.graph.change import PlanChangeError, apply_change
 from app.graph.errors import (
     TOOL_ERRORS,
     failed_reason,
@@ -790,19 +790,15 @@ class FakeBridge:
         if state.status != "approval" or state.approval is None:
             raise BridgeError(f"case {case_id} has no approval card waiting")
         card = state.approval.card
-        expected = card.required_roles[len(card.approvals_so_far)]
-        error = None
-        if decision.payload_hash != card.payload_hash:
-            error = "This card changed: decide on the current plan."
-        elif decision.user_id != user.user_id or decision.role != user.role:
-            error = "The decision must come from the logged-in user."
-        elif user.role != expected:
-            error = f"Waiting for {expected.value}, not {user.role.value}."
-        if error is not None:
+        # The SAME rules as the graph's approve node: hash, login, roles (a card with no
+        # roles: BLOCKED_CARD_DECIDERS), no approve on a block, and the change applied.
+        checked = check_answer({"login": user, "decision": decision}, card)
+        if isinstance(checked, str):
             state.approval = state.approval.model_copy(
-                update={"card": card.model_copy(update={"error": error})}
+                update={"card": card.model_copy(update={"error": checked})}
             )
             return _shown(user, state.approval)
+        _, changed = checked
         self.store.record_approval(case_id, decision)
         if decision.decision == "approve":
             state.decisions.append(decision)
@@ -810,15 +806,8 @@ class FakeBridge:
         if decision.decision == "reject":
             return self._finish(case_id, "rejected", "Rejected: nothing was executed.", [])
         if decision.decision == "change":
-            assert decision.change is not None  # the contract's validator guarantees it
-            try:  # the same pure function as the graph: each field only on its action
-                actions = apply_change(card.actions, decision.change)
-            except PlanChangeError as exc:
-                state.approval = state.approval.model_copy(
-                    update={"card": card.model_copy(update={"error": str(exc)})}
-                )
-                return _shown(user, state.approval)
-            return _shown(user, self._card(case_id, actions=actions))
+            assert changed is not None  # check_answer applied the change (apply_change)
+            return _shown(user, self._card(case_id, actions=changed))
         approvals = [*card.approvals_so_far, user.user_id]
         if len(approvals) < len(card.required_roles):
             state.approval = state.approval.model_copy(

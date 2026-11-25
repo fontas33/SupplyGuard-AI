@@ -611,3 +611,145 @@ def test_fakes_import_without_pytest() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+# --- a card with no required_roles (a change above every approval tier) ----------------------
+
+HUGE = PlanChange(action_index=3, qty=1_000_000)  # EUR 9.8 M: no approval tier fits
+
+
+def _unapprovable(bridge: FakeBridge, pm: UserContext, case_id: str) -> Approval:
+    card = bridge.start(pm, case_id, "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    huge = bridge.decide(pm, case_id, approve(card, pm, "change", change=HUGE))
+    assert isinstance(huge, Approval) and huge.card.required_roles == []
+    assert any(w.check == "approval_tier" and w.severity == "block" for w in huge.card.warnings)
+    return huge
+
+
+def test_bridge_card_without_roles_can_be_rejected_by_the_pm(
+    users: dict[str, UserContext],
+) -> None:
+    pm, bridge = users["u-pm-01"], FakeBridge()
+    huge = _unapprovable(bridge, pm, "CASE-NR-REJ")
+    done = bridge.decide(pm, "CASE-NR-REJ", approve(huge, pm, "reject"))
+    assert isinstance(done, Done) and done.status == "rejected"
+    assert bridge.procurement is not None and bridge.procurement.calls == []
+
+
+def test_bridge_card_without_roles_cannot_be_approved(users: dict[str, UserContext]) -> None:
+    pm, bridge = users["u-pm-01"], FakeBridge()
+    huge = _unapprovable(bridge, pm, "CASE-NR-OK")
+    refused = bridge.decide(pm, "CASE-NR-OK", approve(huge, pm))
+    assert isinstance(refused, Approval) and refused.card.error is not None
+    assert "cannot be approved" in refused.card.error
+    assert "above every approval tier" in refused.card.error
+    assert refused.card.approvals_so_far == []
+
+
+def test_bridge_card_without_roles_can_be_changed_back_by_the_pm(
+    users: dict[str, UserContext],
+) -> None:
+    pm, bridge = users["u-pm-01"], FakeBridge()
+    huge = _unapprovable(bridge, pm, "CASE-NR-CHG")
+    fixed = PlanChange(action_index=3, qty=2500)
+    new = bridge.decide(pm, "CASE-NR-CHG", approve(huge, pm, "change", change=fixed))
+    assert isinstance(new, Approval) and new.card.error is None
+    assert [r.value for r in new.card.required_roles] == [
+        "procurement_manager",
+        "finance_controller",
+    ]
+
+
+def test_bridge_only_the_pm_decides_on_a_card_without_roles(
+    users: dict[str, UserContext],
+) -> None:
+    pm, fc, bridge = users["u-pm-01"], users["u-fc-01"], FakeBridge()
+    huge = _unapprovable(bridge, pm, "CASE-NR-FC")
+    refused = bridge.decide(fc, "CASE-NR-FC", approve(huge, fc, "reject"))
+    assert isinstance(refused, Approval) and refused.card.error is not None
+    assert "finance_controller cannot decide" in refused.card.error
+
+
+def test_bridge_refuses_approve_on_a_blocked_card_like_the_graph(
+    users: dict[str, UserContext],
+) -> None:
+    pm, bridge = users["u-pm-01"], FakeBridge()
+    card = bridge.start(pm, "CASE-BLK", "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    over = PlanChange(action_index=3, qty=4000)  # capacity 3,000: blocked, roles PM + FC
+    blocked = bridge.decide(pm, "CASE-BLK", approve(card, pm, "change", change=over))
+    assert isinstance(blocked, Approval) and blocked.card.required_roles
+    refused = bridge.decide(pm, "CASE-BLK", approve(blocked, pm))
+    assert isinstance(refused, Approval) and refused.card.error is not None
+    assert "cannot be approved" in refused.card.error and refused.card.approvals_so_far == []
+
+
+# --- a card that needs only a role no user has (finance_director, EUR 75,000-90,000) ----------
+
+FD_ONLY = PlanChange(action_index=3, qty=8000)  # about EUR 79,378: the finance director tier
+
+
+def _fd_only(bridge: FakeBridge, pm: UserContext, case_id: str) -> Approval:
+    card = bridge.start(pm, case_id, "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    fd = bridge.decide(pm, case_id, approve(card, pm, "change", change=FD_ONLY))
+    assert isinstance(fd, Approval) and fd.card.payload_hash != card.card.payload_hash
+    assert [r.value for r in fd.card.required_roles] == ["finance_director"]
+    assert any(w.check == "approver_exists" for w in fd.card.warnings)
+    return fd
+
+
+def test_bridge_card_for_a_missing_role_can_be_rejected_by_the_pm(
+    users: dict[str, UserContext],
+) -> None:
+    pm, bridge = users["u-pm-01"], FakeBridge()
+    fd = _fd_only(bridge, pm, "CASE-FD-REJ")
+    done = bridge.decide(pm, "CASE-FD-REJ", approve(fd, pm, "reject"))
+    assert isinstance(done, Done) and done.status == "rejected"
+
+
+def test_bridge_card_for_a_missing_role_can_be_changed_back_by_the_pm(
+    users: dict[str, UserContext],
+) -> None:
+    pm, bridge = users["u-pm-01"], FakeBridge()
+    fd = _fd_only(bridge, pm, "CASE-FD-CHG")
+    back = PlanChange(action_index=3, qty=2500)
+    new = bridge.decide(pm, "CASE-FD-CHG", approve(fd, pm, "change", change=back))
+    assert isinstance(new, Approval) and new.card.error is None
+    assert new.card.payload_hash != fd.card.payload_hash
+
+
+def test_bridge_card_for_a_missing_role_is_still_not_approvable_or_open_to_the_fc(
+    users: dict[str, UserContext],
+) -> None:
+    pm, fc, bridge = users["u-pm-01"], users["u-fc-01"], FakeBridge()
+    fd = _fd_only(bridge, pm, "CASE-FD-NO")
+    by_pm = bridge.decide(pm, "CASE-FD-NO", approve(fd, pm))
+    assert isinstance(by_pm, Approval) and by_pm.card.error is not None
+    assert by_pm.card.approvals_so_far == []
+    by_fc = bridge.decide(fc, "CASE-FD-NO", approve(fd, fc, "reject"))
+    assert isinstance(by_fc, Approval) and "finance_controller cannot decide" in str(
+        by_fc.card.error
+    )
+
+
+def test_bridge_another_user_or_an_analyst_on_a_blocked_card_is_refused(
+    users: dict[str, UserContext],
+) -> None:
+    pm, fc, an = users["u-pm-01"], users["u-fc-01"], users["u-an-01"]
+    bridge = FakeBridge()
+    huge = _unapprovable(bridge, pm, "CASE-NR-BAD")
+    other = approve(huge, pm, "reject").model_copy(update={"user_id": fc.user_id})
+    refused = bridge.decide(pm, "CASE-NR-BAD", other)
+    assert isinstance(refused, Approval) and "logged-in user" in str(refused.card.error)
+    with pytest.raises(BridgeError, match="not available"):
+        bridge.decide(an, "CASE-NR-BAD", approve(huge, an, "reject"))
+
+
+def test_bridge_stale_hash_on_a_blocked_card_is_refused(users: dict[str, UserContext]) -> None:
+    pm, bridge = users["u-pm-01"], FakeBridge()
+    huge = _unapprovable(bridge, pm, "CASE-NR-OLD")
+    stale = approve(huge, pm, "reject").model_copy(update={"payload_hash": "0" * 64})
+    refused = bridge.decide(pm, "CASE-NR-OLD", stale)
+    assert isinstance(refused, Approval) and "card changed" in str(refused.card.error)
