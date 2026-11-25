@@ -32,7 +32,6 @@ from datetime import date
 from typing import Any, Literal
 
 from deepagents import CompiledSubAgent, SubAgent, create_deep_agent
-from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain_core.language_models import BaseChatModel
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
@@ -294,14 +293,12 @@ def build_evidence_agent(
         model,
         tools=tools,
         system_prompt=EVIDENCE_PROMPT,
-        middleware=[
-            *quality_middleware(
-                on_finding, tool_calls=MAIN_TOOL_CALLS, model_calls=MAIN_MODEL_CALLS
-            ),
-            ToolCallLimitMiddleware(
-                tool_name="task", run_limit=MAIN_TASK_CALLS, exit_behavior="continue"
-            ),
-        ],
+        middleware=quality_middleware(
+            on_finding,
+            tool_calls=MAIN_TOOL_CALLS,
+            model_calls=MAIN_MODEL_CALLS,
+            subagent_calls=MAIN_TASK_CALLS,
+        ),
         subagents=[general, contracts_spec],
         response_format=EvidenceBrief,
         name="investigate_evidence",
