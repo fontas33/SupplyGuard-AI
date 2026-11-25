@@ -65,6 +65,9 @@ NODE = "investigate_evidence"
 # - StructuredOutputError: langchain could not get a valid EvidenceBrief.
 # - Model/ToolCallLimitExceededError: a call limit with exit_behavior="error".
 # - TOOL_ERRORS: a read tool's service is down (Postgres, Neo4j, MCP, timeouts).
+#   McpToolError from a read tool = a bug, NOT a fallback: the server was reached and answered
+#   isError to a read we sent (wrong tool name or arguments), so it is not in TOOL_ERRORS
+#   (only McpUnavailable is) and goes up unchanged, like a TypeError.
 AGENT_ERRORS: tuple[type[Exception], ...] = (
     APIError,
     ContentFilterFinishReasonError,
