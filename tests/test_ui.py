@@ -1,10 +1,13 @@
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 import pytest
 
 from app.ui import main, quick_replies
+
+USER = SimpleNamespace(name="Test User")
 
 
 class FakeUserSession(dict[str, object]):
@@ -19,6 +22,7 @@ def test_chat_start_creates_one_thread_id_per_session() -> None:
         patch.object(main.cl, "Message") as message,
         patch.object(main.cl, "user_session", session),
         patch.object(main, "uuid4", return_value=thread_uuid) as create_uuid,
+        patch.object(main, "get_authenticated_user_context", return_value=USER),
     ):
         message.return_value.send = AsyncMock()
         asyncio.run(main.start())
@@ -27,7 +31,7 @@ def test_chat_start_creates_one_thread_id_per_session() -> None:
     assert session[main.THREAD_ID_KEY] == str(thread_uuid)
     create_uuid.assert_called_once()
     assert message.return_value.send.await_count == 2
-    assert message.call_args_list[0].kwargs["content"] == main.WELCOME
+    assert message.call_args_list[0].kwargs["content"] == f"Hello, Test User.\n\n{main.WELCOME}"
 
 
 def test_incoming_message_preserves_the_chat_thread_id() -> None:
@@ -38,6 +42,7 @@ def test_incoming_message_preserves_the_chat_thread_id() -> None:
         patch.object(main.cl, "Message") as message,
         patch.object(main.cl, "user_session", session),
         patch.object(main, "uuid4", return_value=thread_uuid) as create_uuid,
+        patch.object(main, "get_authenticated_user_context", return_value=USER),
     ):
         message.return_value.send = AsyncMock()
         asyncio.run(main.on_message(incoming))
@@ -93,6 +98,7 @@ def test_chat_handler_sends_help_and_empty_replies(text: str, expected: str) -> 
     with (
         patch.object(main.cl, "Message") as message,
         patch.object(main.cl, "user_session", FakeUserSession()),
+        patch.object(main, "get_authenticated_user_context", return_value=USER),
     ):
         message.return_value.send = AsyncMock()
         asyncio.run(main.on_message(incoming))

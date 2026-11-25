@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import chainlit as cl
 
+from app.ui.auth import get_authenticated_user_context
 from app.ui.quick_replies import quick_reply
 
 THREAD_ID_KEY = "supplyguard_thread_id"
@@ -39,12 +40,14 @@ def ensure_thread_id() -> str:
 
 @cl.on_chat_start
 async def start() -> None:
+    user = get_authenticated_user_context()
     ensure_thread_id()
-    await cl.Message(content=WELCOME).send()
+    await cl.Message(content=f"Hello, {user.name}.\n\n{WELCOME}").send()
 
 
 @cl.on_message
 async def on_message(message: cl.Message) -> None:
+    get_authenticated_user_context()
     ensure_thread_id()
     reply = quick_reply(message.content)
     if reply is not None:
