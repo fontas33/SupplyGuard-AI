@@ -184,7 +184,7 @@ class InvestigateEvidenceNode:
         steps += [
             TraceStep(
                 node=NODE,
-                summary=f"Source conflict: {c.topic}: using {c.resolved_value}",
+                summary=f"Source conflict: {c.topic}: policy precedence says {c.resolved_value}",
                 reason=c.rule,
                 evidence_ids=list(c.values),
             )
