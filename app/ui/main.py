@@ -3,20 +3,38 @@ SupplyGuard AI Chainlit UI. Owner: Interface.
 
 Run from the project root:  uv run python -m chainlit run app/ui/main.py -w
 
-A placeholder so `docker compose up` has an app to start. Interface replaces it with the
-real chat (incident case, progress, evidence, approval) on top of the workflow.
+The chat talks only to the workflow bridge (app/ui/bridge.py). Each incident is its own case_id,
+the bridge checks who may see and decide it, and approvals go back bound to the card's
+payload_hash. The UI never executes an action itself.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from collections.abc import Callable
+from typing import Any, Literal
 from uuid import uuid4
 
 import chainlit as cl
 
+from app.contracts import (
+    Approval,
+    ApprovalDecision,
+    BridgeError,
+    Outcome,
+    Question,
+    Retry,
+    UserContext,
+)
 from app.ui.auth import get_authenticated_user_context
+from app.ui.bridge import get_bridge
 from app.ui.quick_replies import quick_reply
+from app.ui.render import outcome_text
 
-THREAD_ID_KEY = "supplyguard_thread_id"
+logger = logging.getLogger(__name__)
+
+CASE_ID_KEY = "supplyguard_case_id"
 
 WELCOME = (
     "Welcome to **SupplyGuard AI**.\n\n"
@@ -24,38 +42,170 @@ WELCOME = (
     "customer commitments, and compare evidence-backed recovery options.\n\n"
     "Describe what happened. If you know them, include the supplier, component, expected delay, "
     "and spending limit.\n\n"
-    "People approve every action; no purchase order is created without approval.\n\n"
-    "_The investigation workflow is not connected yet, so I can't investigate cases in this build._"
+    "People approve every action; no purchase order is created without approval."
 )
+WORKFLOW_ERROR = "Something went wrong while running the workflow. Nothing was changed; try again."
 
 
-def ensure_thread_id() -> str:
-    """Create one workflow thread ID per Chainlit chat session."""
-    thread_id = cl.user_session.get(THREAD_ID_KEY)
-    if not isinstance(thread_id, str) or not thread_id:
-        thread_id = str(uuid4())
-        cl.user_session.set(THREAD_ID_KEY, thread_id)
-    return thread_id
+def new_case_id() -> str:
+    """One case_id per incident (the bridge rejects a case_id that is already in use)."""
+    return str(uuid4())
+
+
+def active_case_id() -> str | None:
+    case_id = cl.user_session.get(CASE_ID_KEY)
+    return case_id if isinstance(case_id, str) and case_id else None
+
+
+async def call_bridge(user: UserContext, call: Callable[[], Any]) -> Any | None:
+    """Run a blocking bridge call; show bridge refusals and unexpected errors as errors."""
+    try:
+        return await asyncio.to_thread(call)
+    except BridgeError as exc:
+        await cl.Message(content=str(exc)).send()
+    except Exception:
+        logger.exception("Workflow call failed for user %s", user.user_id)
+        await cl.Message(content=WORKFLOW_ERROR).send()
+    return None
+
+
+def next_approver_may_act(user: UserContext, approval: Approval) -> bool:
+    card = approval.card
+    return user.role == card.required_roles[len(card.approvals_so_far)]
+
+
+def actions_for(user: UserContext, outcome: Outcome) -> list[cl.Action]:
+    if isinstance(outcome, Question):
+        return [
+            cl.Action(
+                name="answer_supplier",
+                label=candidate.name,
+                payload={"case_id": outcome.case_id, "supplier_id": candidate.supplier_id},
+            )
+            for candidate in outcome.clarification.supplier_candidates
+        ]
+    if isinstance(outcome, Approval) and next_approver_may_act(user, outcome):
+        payload = {"case_id": outcome.case_id, "payload_hash": outcome.card.payload_hash}
+        return [
+            cl.Action(name="approve", label="Approve", payload=payload),
+            cl.Action(name="reject", label="Reject", payload=payload),
+        ]
+    if isinstance(outcome, Retry):
+        return [cl.Action(name="retry", label="Retry", payload={"case_id": outcome.case_id})]
+    return []
+
+
+async def show(user: UserContext, outcome: Outcome) -> None:
+    """Send what the workflow returned; a finished case frees the chat for a new incident."""
+    cl.user_session.set(CASE_ID_KEY, None if outcome.kind == "done" else outcome.case_id)
+    text = outcome_text(outcome)
+    if isinstance(outcome, Approval) and not next_approver_may_act(user, outcome):
+        waiting = outcome.card.required_roles[len(outcome.card.approvals_so_far)]
+        text += f"\n\nWaiting for approval by **{waiting.value}**."
+    await cl.Message(content=text, actions=actions_for(user, outcome)).send()
 
 
 @cl.on_chat_start
 async def start() -> None:
     user = get_authenticated_user_context()
-    ensure_thread_id()
     await cl.Message(content=f"Hello, {user.name}.\n\n{WELCOME}").send()
+    cases = await call_bridge(user, lambda: get_bridge().list_cases(user))
+    waiting = [case for case in cases or [] if case.waiting_for is not None]
+    if waiting:
+        await cl.Message(
+            content="These cases are waiting for you:",
+            actions=[
+                cl.Action(
+                    name="resume_case",
+                    label=f"{case.title} ({case.waiting_for})",
+                    payload={"case_id": case.case_id},
+                )
+                for case in waiting
+            ],
+        ).send()
 
 
 @cl.on_message
 async def on_message(message: cl.Message) -> None:
-    get_authenticated_user_context()
-    ensure_thread_id()
+    user = get_authenticated_user_context()
     reply = quick_reply(message.content)
     if reply is not None:
         await cl.Message(content=reply).send()
         return
-    await cl.Message(
-        content=(
-            "Received. The investigation workflow is not connected yet, "
-            "so no case has been started."
-        )
-    ).send()
+
+    case_id = active_case_id()
+    if case_id is not None:
+        pending = await call_bridge(user, lambda: get_bridge().get_pending(user, case_id))
+        if pending is not None:
+            await cl.Message(
+                content="This case is waiting for your answer. Use the buttons."
+            ).send()
+            await show(user, pending)
+            return
+
+    new_id = new_case_id()
+    outcome = await call_bridge(user, lambda: get_bridge().start(user, new_id, message.content))
+    if outcome is not None:
+        await show(user, outcome)
+
+
+def _case_id(action: cl.Action) -> str:
+    return str(action.payload["case_id"])
+
+
+@cl.action_callback("answer_supplier")
+async def on_answer_supplier(action: cl.Action) -> None:
+    user = get_authenticated_user_context()
+    case_id, supplier_id = _case_id(action), str(action.payload["supplier_id"])
+    await action.remove()
+    outcome = await call_bridge(
+        user, lambda: get_bridge().answer(user, case_id, {"supplier_id": supplier_id})
+    )
+    if outcome is not None:
+        await show(user, outcome)
+
+
+async def _decide(action: cl.Action, decision: Literal["approve", "reject"]) -> None:
+    user = get_authenticated_user_context()
+    case_id = _case_id(action)
+    await action.remove()
+    answer = ApprovalDecision(
+        decision=decision,
+        user_id=user.user_id,
+        role=user.role,
+        payload_hash=str(action.payload["payload_hash"]),
+    )
+    outcome = await call_bridge(user, lambda: get_bridge().decide(user, case_id, answer))
+    if outcome is not None:
+        await show(user, outcome)
+
+
+@cl.action_callback("approve")
+async def on_approve(action: cl.Action) -> None:
+    await _decide(action, "approve")
+
+
+@cl.action_callback("reject")
+async def on_reject(action: cl.Action) -> None:
+    await _decide(action, "reject")
+
+
+@cl.action_callback("retry")
+async def on_retry(action: cl.Action) -> None:
+    user = get_authenticated_user_context()
+    case_id = _case_id(action)
+    await action.remove()
+    outcome = await call_bridge(user, lambda: get_bridge().retry(user, case_id))
+    if outcome is not None:
+        await show(user, outcome)
+
+
+@cl.action_callback("resume_case")
+async def on_resume_case(action: cl.Action) -> None:
+    user = get_authenticated_user_context()
+    case_id = _case_id(action)
+    pending = await call_bridge(user, lambda: get_bridge().get_pending(user, case_id))
+    if pending is None:
+        await cl.Message(content="That case is not waiting for anything.").send()
+        return
+    await show(user, pending)
