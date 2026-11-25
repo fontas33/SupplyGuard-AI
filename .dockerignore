@@ -10,5 +10,4 @@
 !.chainlit/translations/
 .chainlit/translations/*
 !.chainlit/translations/en-US.json
-public/build/
 .files

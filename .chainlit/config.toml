@@ -120,7 +120,7 @@ name = "SupplyGuard AI"
 
 # Force a specific language for all users (e.g., "en-US", "he-IL", "fr-FR")
 # If not set, the browser's language will be used
-# language = "en-US"
+language = "en-US"
 
 # layout = "wide"
 
@@ -183,7 +183,7 @@ default_avatar_file_url = ""
 # Specify a custom build directory for the frontend.
 # This can be used to customize the frontend code.
 # Be careful: If this is a relative path, it should not start with a slash.
-custom_build = "./public/build"
+# custom_build = "./public/build"
 
 # Specify optional one or more custom links in the header.
 # [[UI.header_links]]
