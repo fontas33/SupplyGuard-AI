@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from app.contracts import Approval, ClarificationRequest, Question, UserContext
+from app.contracts import Approval, ClarificationRequest, Question, Role, UserContext
 from app.fakes import FakeBridge, load_users
 from app.ui import main
 from app.ui.bridge import WorkflowUnavailable
@@ -262,6 +262,21 @@ def test_a_blocked_card_has_no_approve_and_does_not_crash(chat: Chat) -> None:
     asyncio.run(main.show(PM, blocked))
 
     assert [b.name for b in chat.buttons] == ["reject", "request_change", "explain_case"]
+
+
+def test_a_card_for_a_role_without_a_user_lets_the_pm_reject_or_change_not_approve(
+    chat: Chat,
+) -> None:
+    chat.say(INCIDENT)
+    approval = chat.bridge.get_pending(PM, str(chat.session[main.CASE_ID_KEY]))
+    assert isinstance(approval, Approval)
+    card = approval.card.model_copy(update={"required_roles": [Role.FINANCE_DIRECTOR]})
+    fd_only = approval.model_copy(update={"card": card})
+
+    assert main.next_approver_may_act(PM, fd_only)
+    names = [b.name for b in main.actions_for(PM, fd_only)]
+    assert "approve" not in names
+    assert {"reject", "request_change"} <= set(names)
 
 
 def test_a_new_incident_starts_while_the_case_waits_for_someone_else(chat: Chat) -> None:
