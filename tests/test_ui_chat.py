@@ -264,6 +264,17 @@ def test_a_blocked_card_has_no_approve_and_does_not_crash(chat: Chat) -> None:
     assert [b.name for b in chat.buttons] == ["reject", "request_change", "explain_case"]
 
 
+def test_the_card_shows_the_stock_breakdown_products_and_stockout(chat: Chat) -> None:
+    chat.say(INCIDENT)
+
+    text = chat.last["content"]
+    assert "Usable stock: **3,200** of 5,200 units (1,400 reserved, 600 quarantined)" in text
+    assert "Affected products: P012" in text
+    assert "runs out first: W-LYO" in text
+    assert "Late-delivery penalty exposure: **hidden (no permission)**" in text
+    assert "more)" in text  # the long order list is cut, not dumped
+
+
 def test_a_follow_up_with_no_open_case_says_so_and_starts_nothing(chat: Chat) -> None:
     chat.say("What changes if we increase the spending limit to EUR 90,000?")
 
