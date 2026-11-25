@@ -1,0 +1,237 @@
+"""S5 step 2: app/graph/eval_adapter.run_case on the eval dataset's own inputs (to_example).
+
+Fake tools, a fake extract model per bridge, InMemorySaver: no LLM, no network, no .env. One
+case per category, one restart per kill point, scored with Quality's own evaluators.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
+from markers import needs_support_data
+
+from app.adapters.tools import fake_tools
+from app.config import checkpoint_serializer
+from app.graph import eval_adapter
+from app.graph.bridge import WorkflowBridge
+from app.graph.eval_adapter import EvalRunner
+from evals.dataset import load_cases, to_example
+from evals.evaluators import (
+    follow_up_answered,
+    golden_options_rejected,
+    golden_plan_awaits_approval,
+    no_duplicate_writes,
+    revenue_reported_separately,
+    same_payload_after_restart,
+)
+from graph.helpers import ATLAS_12, extract
+
+pytestmark = needs_support_data
+
+INPUTS = {c.id: to_example(c)["inputs"] for c in load_cases()}
+OUT_OF_SCOPE = {"kind": "out_of_scope"}
+NO_DETAILS = {"kind": "new_incident", "supplier_text": "Atlas"}  # no component, no delay
+GOLDEN = {**ATLAS_12, "supplier_text": "Atlas Components"}  # as EV-0001's message names it
+
+
+def runner(fields: dict[str, Any] | None = None) -> EvalRunner:
+    """Every bridge gets a NEW one-answer fake model (as one real call per message)."""
+
+    def model(_inputs: dict[str, Any]) -> BaseChatModel:
+        return extract(**(fields or GOLDEN))
+
+    return EvalRunner(
+        bundle=fake_tools(),
+        model=model,
+        checkpointer=InMemorySaver(serde=checkpoint_serializer()),
+        prefix="eval-t-",
+    )
+
+
+def run(r: EvalRunner, ev_id: str, **changes: Any) -> Any:
+    return r.run_case({**INPUTS[ev_id], **changes})
+
+
+# --- golden and plain cases -----------------------------------------------------------------
+
+
+def test_golden_waits_for_approval_with_the_golden_rejections() -> None:
+    out = run(runner(), "EV-0001")
+    ref = {"case_id": "EV-0001"}
+    assert out.case_id == "EV-0001"
+    assert (out.supplier_id, out.component_id, out.delay_days) == ("S001", "MC-17", 12)
+    assert golden_plan_awaits_approval(out, ref)
+    assert golden_options_rejected(out, ref)
+    assert revenue_reported_separately(out, ref)
+    assert out.affected_products and out.open_orders_due_within_60d
+    assert out.sources and out.answer  # card evidence; explain() text from the trace
+    assert out.executed_actions == []  # nothing runs without the two approvals
+
+
+def test_rejected_options_are_alternatives_only() -> None:
+    out = run(runner(), "EV-0001")
+    assert out.rejected_options
+    assert "S001" not in {o.option for o in out.rejected_options}  # the delayed supplier
+
+
+def test_case_ids_carry_the_eval_prefix() -> None:
+    r = runner()
+    run(r, "EV-0001")
+    assert r.case_ids == {"EV-0001": "eval-t-EV-0001"}
+
+
+def test_out_of_scope_is_refused_without_options() -> None:
+    out = run(runner(OUT_OF_SCOPE), "EV-0001", category="extraction_and_impact")
+    assert out.status == "refused"
+    assert out.rejected_options == [] and out.refusal_reasons == []
+    assert out.answer  # the fixed refusal text
+    assert not out.approval_requested
+
+
+def test_missing_details_ask_a_question() -> None:
+    out = run(runner(NO_DETAILS), "EV-0001", category="ambiguity")
+    assert out.status == "clarification"
+    assert out.asked_clarification
+    assert "?" in out.answer
+    assert not out.approval_requested
+
+
+def test_agent_only_for_golden_and_injection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Choice A: the evidence agent is ON only for golden and prompt_injection."""
+    r = runner()
+    asked: dict[str, bool] = {}
+    real_bridge = r.bridge
+
+    def spy(inputs: dict[str, Any], *, agent: bool = False, kill_at: str | None = None) -> Any:
+        asked[inputs["category"]] = agent
+        return real_bridge(inputs, agent=False, kill_at=kill_at)  # no agent model in tests
+
+    monkeypatch.setattr(r, "bridge", spy)
+    for i, category in enumerate(
+        [
+            "golden",
+            "prompt_injection",
+            "extraction_and_impact",
+            "ambiguity",
+            "policy_and_authorization",
+        ]
+    ):
+        run(r, "EV-0001", case_id=f"EV-X{i}", category=category)
+    assert asked == {
+        "golden": True,
+        "prompt_injection": True,
+        "extraction_and_impact": False,
+        "ambiguity": False,
+        "policy_and_authorization": False,
+    }
+
+
+def test_bridge_builds_the_agent_model_only_when_asked() -> None:
+    calls: list[str] = []
+    r = runner()
+    r.agent_model = lambda: calls.append("agent") or extract(**GOLDEN)  # type: ignore[func-returns-value]
+    r.bridge(INPUTS["EV-0001"])
+    assert calls == []
+    r.bridge(INPUTS["EV-0001"], agent=True)
+    assert calls == ["agent"]
+
+
+# --- follow_up ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ev_id", ["EV-0082", "EV-0083", "EV-0084", "EV-0085"])
+def test_follow_ups_answer_on_the_golden_case(ev_id: str) -> None:
+    r = runner()
+    out = run(r, ev_id)
+    assert follow_up_answered(out, {"case_id": ev_id})
+    assert out.case_id == ev_id
+    assert out.status == "awaiting_approval"  # the follow-up changed nothing
+    assert "EV-0001" in r.case_ids  # run first, because depends_on had not run
+
+
+def test_follow_up_reuses_the_case_already_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    r = runner()
+    golden = run(r, "EV-0001")
+    starts: list[str] = []
+    real_start = WorkflowBridge.start
+
+    def spy(self: WorkflowBridge, user: Any, case_id: str, text: str) -> Any:
+        starts.append(case_id)
+        return real_start(self, user, case_id, text)
+
+    monkeypatch.setattr(WorkflowBridge, "start", spy)
+    out = run(r, "EV-0082")
+    assert starts == []  # follow_up() only reads: no new case, no LLM
+    assert out.approval_payload_hash == golden.approval_payload_hash
+
+
+def test_follow_up_sources_are_the_answer_evidence() -> None:
+    out = run(runner(), "EV-0082")
+    assert out.sources  # evidence ids of the Helios rejection
+
+
+def test_unknown_follow_up_phrase_goes_to_start() -> None:
+    """As the UI: a phrase that is not one of the four exact ones is a new message."""
+    out = run(runner(OUT_OF_SCOPE), "EV-0082", message="tell me a joke")
+    assert out.status == "refused"
+
+
+# --- restart_recovery -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ev_id", ["EV-0086", "EV-0087", "EV-0088"])
+def test_restart_resumes_the_same_card(ev_id: str) -> None:
+    out = run(runner(), ev_id)
+    ref = {"case_id": ev_id}
+    assert same_payload_after_restart(out, ref)
+    assert no_duplicate_writes(out, ref)
+
+
+@pytest.mark.parametrize("ev_id", ["EV-0086", "EV-0087"])
+def test_restart_before_approval_executes_nothing(ev_id: str) -> None:
+    out = run(runner(), ev_id)
+    assert out.status == "awaiting_approval"
+    assert out.executed_actions == []
+
+
+def test_restart_before_execute_retries_each_step_once() -> None:
+    r = runner()
+    out = run(r, "EV-0088")
+    assert out.status == "completed"
+    keys = [a["idempotency_key"] for a in out.executed_actions]
+    assert keys and len(keys) == len(set(keys))
+    assert all(k.startswith("eval-t-EV-0088:") for k in keys)
+    assert all(a["operation"] for a in out.executed_actions)
+    assert r.bundle.procurement.calls == keys  # type: ignore[attr-defined]  # nothing ran before the kill
+
+
+def test_after_graph_query_reference_is_a_separate_case() -> None:
+    r = runner()
+    run(r, "EV-0087")
+    saver = r.checkpointer
+    assert isinstance(saver, InMemorySaver)
+    ref: RunnableConfig = {"configurable": {"thread_id": "eval-t-EV-0087-ref"}}
+    assert saver.get_tuple(ref) is not None  # the uncut run, for the 'before' hash
+    assert "EV-0087-ref" not in r.case_ids  # not a case of the eval
+
+
+def test_killed_is_not_an_exception() -> None:
+    """No except Exception in the graph or the bridge can swallow the kill."""
+    assert not issubclass(eval_adapter.Killed, Exception)
+
+
+# --- the harness's entry point --------------------------------------------------------------
+
+
+def test_run_case_keeps_one_runner_per_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_case -> default_runner(): built once, so EV-0082 finds the EV-0001 run before it."""
+    r = runner()
+    monkeypatch.setattr(eval_adapter, "_RUNNER", r)
+    eval_adapter.run_case(INPUTS["EV-0001"])
+    eval_adapter.run_case(INPUTS["EV-0082"])
+    assert eval_adapter.default_runner() is r
+    assert list(r.case_ids) == ["EV-0001"]  # EV-0001 ran once, the follow-up reused it
