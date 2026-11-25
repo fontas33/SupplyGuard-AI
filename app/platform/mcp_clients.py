@@ -17,6 +17,7 @@ Agents get only AGENT_READ_TOOLS (no writes, no finance-confidential customer or
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from collections.abc import Coroutine, Mapping
 from datetime import date
@@ -70,13 +71,28 @@ class McpUnavailable(RuntimeError):
 UNAVAILABLE = "[unavailable]"
 
 
-def _transport_errors() -> tuple[type[BaseException], ...]:
-    """What "the server cannot be reached" looks like inside the MCP client (connection refused,
-    an HTTP error status, the session dropped). Anything else is a bug and goes up as itself."""
+_AT_START = re.compile(r"^(?:Error executing tool [^:]*: )?" + re.escape(UNAVAILABLE))
+
+
+def unavailable_answer(text: str) -> bool:
+    """The server's marker at the START of its answer. FastMCP puts "Error executing tool
+    <name>: " before every tool error, so the marker is looked for right after that prefix and
+    nowhere else: a refusal or an id that merely contains the word is not a Retry."""
+    return _AT_START.match(text) is not None
+
+
+def _is_transport(error: BaseException) -> bool:
+    """ "The server cannot be reached" inside the MCP client: connection refused, an HTTP error
+    status, or an McpError with a transport code (CONNECTION_CLOSED, the request timeout 408).
+    Every other McpError is a JSON-RPC error of the server (METHOD_NOT_FOUND, INVALID_PARAMS...):
+    a wrong call, a bug. Anything else is a bug as well and goes up as itself."""
     import httpx
     from mcp.shared.exceptions import McpError
+    from mcp.types import CONNECTION_CLOSED
 
-    return (OSError, httpx.HTTPError, McpError)
+    if isinstance(error, McpError):
+        return error.error.code in (CONNECTION_CLOSED, httpx.codes.REQUEST_TIMEOUT)
+    return isinstance(error, OSError | httpx.HTTPError)
 
 
 class _Loop:
@@ -136,7 +152,7 @@ class McpCaller:
             ) from None
         except Exception as exc:  # the MCP client groups its errors: look at the real cause
             cause = _root_cause(exc)
-            if not isinstance(cause, _transport_errors()):
+            if not _is_transport(cause):
                 raise cause from None  # a bug (KeyError, TypeError...): itself, never a Retry
             raise McpUnavailable(
                 f"{self.service} MCP server not reachable at {self.url} "
@@ -151,7 +167,7 @@ class McpCaller:
         result = self._run(tool, arguments)
         if result.isError:
             text = " ".join(getattr(c, "text", "") for c in result.content)
-            if UNAVAILABLE in text:  # the server is up, a service behind it is not: Retry
+            if unavailable_answer(text):  # the server is up, a service behind it is not
                 raise McpUnavailable(f"{self.service}: {text}")
             raise McpToolError(text or f"{tool} failed")
         data = result.structuredContent
