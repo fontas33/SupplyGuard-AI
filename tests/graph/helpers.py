@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
@@ -10,6 +13,14 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.state import CompiledStateGraph
 
 from app.config import checkpoint_serializer
+from app.contracts import (
+    CreatePO,
+    ExpeditePO,
+    InventoryRow,
+    ProcurementAction,
+    PurchaseOrderRow,
+    StockTransfer,
+)
 from app.fakes import (
     FakeCaseMemory,
     FakeCaseStore,
@@ -21,6 +32,7 @@ from app.fakes import (
     FakeUpstreamRegions,
     fake_extract_model,
 )
+from app.graph.policies import load_policies
 from app.graph.state import WorkflowState
 from app.graph.workflow import build_graph
 
@@ -77,3 +89,51 @@ ATLAS_12 = {
 def extract(**fields: Any) -> BaseChatModel:
     """A fake model whose one answer is ExtractedIncident(**fields)."""
     return fake_extract_model(**fields)
+
+
+def write_like_the_mcp(procurement: FakeProcurement, actions: Sequence[ProcurementAction]) -> None:
+    """Change the fake's rows as the procurement MCP changes the tables when it executes
+    (app/mcp_servers/procurement.py _apply). FakeProcurement.execute only records the call;
+    a test that needs the data AFTER an execution (the follow-ups' hash check) calls this."""
+    for n, action in enumerate(actions, start=1):
+        if isinstance(action, CreatePO):  # INSERT: open, no expedite
+            procurement.pos.append(
+                PurchaseOrderRow(
+                    po_id=f"PO-SIM-{n:04d}",
+                    supplier_id=action.supplier_id,
+                    supplier_name_as_entered=action.supplier_id,
+                    component_id=action.component_id,
+                    qty=action.qty,
+                    unit_price_eur=action.unit_price_eur,
+                    order_date=load_policies().scenario_date,
+                    promised_date=action.requested_delivery_date,
+                    actual_delivery_date=None,
+                    status="open",
+                    expedite_allowed=False,
+                    expedite_fee_pct=Decimal("0"),
+                    expedite_days_gain=0,
+                )
+            )
+        elif isinstance(action, ExpeditePO):  # earlier date, and no second expedite
+            procurement.pos = [
+                po.model_copy(
+                    update={
+                        "promised_date": po.promised_date - timedelta(days=action.days_gain),
+                        "expedite_allowed": False,
+                    }
+                )
+                if po.po_id == action.po_id
+                else po
+                for po in procurement.pos
+            ]
+        elif isinstance(action, StockTransfer):  # on_hand and usable move between locations
+            procurement.inventory = [_moved(row, action) for row in procurement.inventory]
+        # ScheduleChange: production_schedule; no golden plan has one
+
+
+def _moved(row: InventoryRow, transfer: StockTransfer) -> InventoryRow:
+    if row.component_id != transfer.component_id:
+        return row
+    sign = {transfer.from_location: -1, transfer.to_location: 1}.get(row.location_id, 0)
+    delta = sign * transfer.qty
+    return row.model_copy(update={"on_hand": row.on_hand + delta, "usable": row.usable + delta})
