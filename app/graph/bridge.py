@@ -4,13 +4,15 @@ Adapted from the warm-up (helpdesk-lite app/graph/ui_bridge.py). The UI never to
 LangGraph (Command, interrupt, get_state). The UI creates case_id (= thread_id); every method
 takes the logged-in user and checks can_see_case FIRST, before anything is read or changed.
 
-    start(user, case_id, text)        -> Question | Approval | Done
+    start(user, case_id, text)        -> Question | Approval | Done   (same user + message
+                                         again on a case a model error cut: continues it)
     answer(user, case_id, {...})      -> Question | Approval | Done      (None = "don't know")
     decide(user, case_id, decision)   -> Approval (next role / card.error) | Retry | Done
     retry(user, case_id)              -> Retry | Done   (same hash, same keys, no new approval)
     get_pending(user, case_id)        -> Question | Approval | Retry | None   (after a restart)
     list_cases(user)                  -> [CaseSummary]  (CaseStore, filtered by can_see_case)
     explain(user, case_id)            -> Explanation    (from the trace, no LLM)
+    follow_up(user, case_id, kind)    -> FollowUpAnswer (EV-0082..0085: state + calc, no LLM)
 
 What leaves the bridge is filtered by the user's scope (app/graph/scope.py): the penalty
 exposure is None without finance-confidential. Security findings: the count only; the trace
@@ -23,6 +25,7 @@ import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import HumanMessage
@@ -43,6 +46,8 @@ from app.contracts import (
     DoneStatus,
     ExplainStatus,
     Explanation,
+    FollowUpAnswer,
+    FollowUpKind,
     Outcome,
     Question,
     Retry,
@@ -54,7 +59,21 @@ from app.contracts import (
 )
 from app.graph.agent_evidence import NODE as EVIDENCE_NODE
 from app.graph.agent_evidence import skipped_on_resume
-from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
+from app.graph.errors import (
+    MODEL_ERRORS,
+    TOOL_ERRORS,
+    failed_reason,
+    internal_error,
+    model_unavailable,
+)
+from app.graph.follow_up import (
+    answer_on_case,
+    answer_resume,
+    case_view,
+    check_arguments,
+    waits_for_user,
+)
+from app.graph.plan import CaseReader
 from app.graph.routes import approval_complete
 from app.graph.scope import (
     PENALTY_HIDDEN,
@@ -165,9 +184,14 @@ class WorkflowBridge:
         graph: CompiledStateGraph[WorkflowState],
         store: CaseStore,
         simulated: Sequence[str] = (),
+        *,
+        read: CaseReader | None = None,
     ) -> None:
         self.graph = graph
         self.store = store
+        # The graph's reader (tools, no LLM): follow_up() recomputes with it. None = a bridge
+        # without tools (old tests): follow_up() on a case says so (BridgeError), never guesses.
+        self.read = read
         # One lock per case: two tabs on the same case never continue a cut run twice.
         self._case_locks: dict[str, threading.Lock] = {}
         self._case_locks_guard = threading.Lock()
@@ -212,12 +236,17 @@ class WorkflowBridge:
         if isinstance(tools.store, PostgresCaseStore):
             tools.store.setup()  # Platform's tables (IF NOT EXISTS, under a lock): safe each start
         graph = tools.compile(model=model, checkpointer=checkpointer, agent_model=agent_model)
-        return cls(graph, tools.store, simulated=tools.simulated_notice())
+        return cls(graph, tools.store, simulated=tools.simulated_notice(), read=tools.case_reader())
 
     # --- calls that move the graph ----------------------------------------------------------
 
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
-        """A NEW case. A case_id in use = BridgeError (the UI makes a new one per incident)."""
+        """A NEW case. A case_id in use = BridgeError (the UI makes a new one per incident).
+
+        One exception (S5-fix, choice A): the SAME user sends the SAME message again to a case
+        whose run was cut (a model error, MODEL_ERRORS, or a crash: no ending, not waiting).
+        Then the run continues from its checkpoint, same case_id: "press again" after Azure
+        did not answer. Anyone else, or another message, gets the usual "not available"."""
         _require_id(case_id)
         if user.role is Role.VIEWER:
             raise BridgeError(
@@ -226,8 +255,20 @@ class WorkflowBridge:
             )
         if not text.strip():
             raise BridgeError("The message is empty.", hint="do not call start() for blank input")
-        if self._values(case_id):  # same text as a hidden case: no hint that the id exists
-            raise case_not_available(user, case_id, "start() on a case_id in use")
+        existing = self.graph.get_state(_config(case_id))
+        if existing.values:
+            if not self._sent_again(user, text, existing):  # same text as a hidden case
+                raise case_not_available(user, case_id, "start() on a case_id in use")
+            with self._case_lock(case_id):  # two clicks: the second finds it finished
+                snapshot = self.graph.get_state(_config(case_id))
+                if self._cut(snapshot):
+                    logger.warning(
+                        "bridge.start: case %s was cut at %s; the same message again continues it",
+                        case_id,
+                        snapshot.next,
+                    )
+                    self._invoke(user, case_id, None, step="start")
+            return self._outcome(user, case_id)
         logger.info("bridge.start: case %s by %s", case_id, user.user_id)
         new: WorkflowState = {"messages": [HumanMessage(text)], "user": user}
         self._invoke(user, case_id, new, step="start")
@@ -356,6 +397,69 @@ class WorkflowBridge:
             text=explanation_text(steps, status, waiting_for, findings, hidden, self.simulated),
         )
 
+    def follow_up(
+        self,
+        user: UserContext,
+        case_id: str | None,
+        question: FollowUpKind,
+        *,
+        supplier: str | None = None,
+        new_cap_eur: Decimal | None = None,
+    ) -> FollowUpAnswer:
+        """Read-only follow-up (rule 102, app/graph/follow_up.py). Reads the checkpoint with
+        graph.get_state only: never invoke/stream/update_state, so no new checkpoint, no new
+        card or hash and no model call, even while a card waits (for this user or another
+        role). The calc reads the tools again through the graph's own CaseReader."""
+        check_arguments(question, case_id, supplier, new_cap_eur)
+        if question is FollowUpKind.RESUME_LATEST:
+            return answer_resume(self._waiting_for(user))
+        assert case_id is not None  # check_arguments: every other kind needs one
+        snapshot = self._visible(user, case_id)  # access FIRST, before anything is read
+        view = case_view(case_id, snapshot.values)
+        if self.read is None:
+            raise BridgeError(
+                "this bridge has no case reader, so it cannot recompute a follow-up.",
+                hint="build it with WorkflowBridge.real() or pass read=tools.case_reader()",
+            )
+        try:
+            data = self.read(view.case, view.card.committed_eur)
+        except TOOL_ERRORS as exc:  # a service down: say so, never an answer from old numbers
+            logger.warning("follow-up: case %s, data unavailable: %s", case_id, type(exc).__name__)
+            raise BridgeError(
+                "The data services did not answer, so I cannot recompute right now.",
+                hint="try again in a moment; the case and its card are unchanged",
+            ) from exc
+        logger.info("bridge.follow_up: case %s, %s by %s", case_id, question.value, user.user_id)
+        return answer_on_case(
+            question,
+            view,
+            data,
+            supplier=supplier,
+            new_cap_eur=new_cap_eur,
+            policies=self.read.policies,
+            user=user,
+        )
+
+    def _waiting_for(self, user: UserContext) -> list[tuple[CaseSummary, Waiting]]:
+        """The visible cases that wait for THIS user now, read from the checkpoints (get_state
+        only: a case cut mid-run is listed as it is, get_pending continues it)."""
+        found: list[tuple[CaseSummary, Waiting]] = []
+        for summary in self.store.list_cases(user):
+            if summary.waiting_for is None:
+                continue
+            snapshot = self.graph.get_state(_config(summary.case_id))
+            owner: UserContext | None = snapshot.values.get("user")
+            if owner is None or not can_see_case(user, owner.user_id):
+                continue
+            try:
+                pending = self._pending(user, summary.case_id, snapshot)
+            except BridgeError:
+                logger.exception("follow-up: case %s has an unreadable wait", summary.case_id)
+                continue
+            if pending is not None and waits_for_user(user, owner.user_id, pending):
+                found.append((summary, pending))
+        return found
+
     # --- helpers ----------------------------------------------------------------------------
 
     def _invoke(self, user: UserContext, case_id: str, payload: Any, *, step: str) -> None:
@@ -378,6 +482,13 @@ class WorkflowBridge:
                 self.graph.invoke(payload, config, durability="sync")
         except BridgeError:
             raise
+        except MODEL_ERRORS as exc:  # Azure did not answer: temporary, NOT failed (S5-fix)
+            logger.warning(
+                "bridge: case %s, the model service did not answer (%s); kept at its checkpoint",
+                case_id,
+                type(exc).__name__,
+            )
+            raise model_unavailable(case_id, exc) from exc
         except TOOL_ERRORS:  # not from a node (execute catches them): the checkpointer is down
             raise
         except Exception as exc:
@@ -401,8 +512,13 @@ class WorkflowBridge:
             as_node="report",
         )
         values = self._values(case_id)
+        if values.get("case") is None:  # cut before investigate (e.g. intake's LLM call failed):
+            # the CaseStore never had this case. Expected, so one line, not a traceback that
+            # reads like a second crash (eval run, S5 step 3).
+            logger.warning("bridge: case %s failed before it reached the CaseStore", case_id)
+            return
         approval: ApprovalRequest | None = values.get("approval")
-        try:  # the store may not know the case yet (a bug before investigate created it)
+        try:  # the store row should exist (investigate created it); a store error is logged
             self.store.set_status(case_id, "failed")
             self.store.record_audit(
                 AuditEvent(
@@ -420,6 +536,18 @@ class WorkflowBridge:
     def _case_lock(self, case_id: str) -> threading.Lock:
         with self._case_locks_guard:
             return self._case_locks.setdefault(case_id, threading.Lock())
+
+    def _sent_again(self, user: UserContext, text: str, snapshot: StateSnapshot) -> bool:
+        """start() again on a cut run by its owner with its first message (see start)."""
+        owner: UserContext | None = snapshot.values.get("user")
+        messages: Sequence[Any] = snapshot.values.get("messages") or ()
+        return (
+            self._cut(snapshot)
+            and owner is not None
+            and owner.user_id == user.user_id
+            and bool(messages)
+            and messages[0].content == text
+        )
 
     @staticmethod
     def _cut(snapshot: StateSnapshot) -> bool:

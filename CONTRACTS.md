@@ -24,6 +24,7 @@
 | `TraceStep`, `IncidentReport` | Workflow | Interface (`explain`), Knowledge (memory) |
 | `CaseSummary`, `AuditEvent` | Workflow μέσω `CaseStore` | Interface (λίστα cases), Quality (audit) |
 | `Question`, `Approval`, `Retry`, `Done`, `Explanation` | Workflow (γέφυρα) | Interface |
+| `FollowUpKind`, `FollowUpAnswer` (με `WhatIfCap`, `TopCustomerCover`) | Workflow (γέφυρα, `follow_up`) | Interface |
 
 Κοινοί κανόνες σε κώδικα (μία function, την καλούν και το πραγματικό και το fake):
 `payload_hash`, `make_idempotency_key`, `match_suppliers`, `can_see_document`, `can_see_case`,
@@ -86,3 +87,17 @@
   Ο Calc το γεμίζει πάντα όπως πριν (χωρίς default: αν ξεχαστεί, σκάει νωρίς)· η γέφυρα βάζει
   `None` (`app/graph/scope.py`, το ίδιο και το FakeBridge). **Interface:** όταν είναι `None`,
   δείξε «κρυφό λόγω δικαιωμάτων», ποτέ 0.
+- **Workflow (S5, additive):** νέα μέθοδος γέφυρας
+  `follow_up(user, case_id, question: FollowUpKind, *, supplier=None, new_cap_eur=None) -> FollowUpAnswer`
+  για τα follow-ups EV-0082..0085 (`WHY_REJECTED`, `WHAT_IF_CAP`, `PROTECT_TOP_CUSTOMERS`,
+  `RESUME_LATEST`). **Μόνο ανάγνωση** (κανόνας 102): ποτέ `start()`, ούτε νέο checkpoint, ούτε
+  αλλαγή κάρτας ή hash, ούτε LLM. Μπορεί να κληθεί όσο περιμένει μια κάρτα (για τον ίδιο ή για
+  άλλον ρόλο). Τα `WHAT_IF_CAP` / `PROTECT_TOP_CUSTOMERS` ξανατρέχουν το calc και δίνουν νούμερα
+  ΜΟΝΟ αν το πλάνο που ξαναχτίστηκε έχει το `payload_hash` της κάρτας· αλλιώς `status="data_changed"`
+  χωρίς νούμερα (π.χ. μετά την εκτέλεση, που γράφει POs). Οι ακριβείς φράσεις του eval γίνονται
+  kind με `app.graph.follow_up.parse_follow_up(text)` (αλλιώς `None`: ποτέ πλατύ regex).
+  **Μεταφορά:** τα `WhatIfCap` και `TopCustomerCover` μεταφέρθηκαν από το `app/domain/options.py`
+  στο `app/contracts.py` (ενότητα 6), γιατί τα μεταφέρει το `FollowUpAnswer` και το `contracts` δεν
+  μπορεί να κάνει import από το `domain` (κύκλος). Το `options.py` τα κάνει import: ίδια
+  συμπεριφορά. Νέα πεδία στο `WhatIfCap` με ασφαλές default: `cost_before`, `cost_after`
+  (option_id -> κόστος), για το «ποια κόστη αλλάζουν».
