@@ -488,8 +488,13 @@ class WorkflowBridge:
             as_node="report",
         )
         values = self._values(case_id)
+        if values.get("case") is None:  # cut before investigate (e.g. intake's LLM call failed):
+            # the CaseStore never had this case. Expected, so one line, not a traceback that
+            # reads like a second crash (eval run, S5 step 3).
+            logger.warning("bridge: case %s failed before it reached the CaseStore", case_id)
+            return
         approval: ApprovalRequest | None = values.get("approval")
-        try:  # the store may not know the case yet (a bug before investigate created it)
+        try:  # the store row should exist (investigate created it); a store error is logged
             self.store.set_status(case_id, "failed")
             self.store.record_audit(
                 AuditEvent(
