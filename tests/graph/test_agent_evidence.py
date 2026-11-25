@@ -9,7 +9,9 @@ import openai
 import pytest
 from agents.scripts import (
     CONTRACT,
+    EMAIL,
     INJECTED,
+    NOTICE,
     golden_turns,
     injection_turns,
     tool_turn,
@@ -46,8 +48,9 @@ def to_card(
     return card, rig.app.get_state(cfg(case_id)).values
 
 
-def same_card(a: ApprovalRequest, b: ApprovalRequest) -> None:
-    assert {f: getattr(a, f) for f in CARD_FIELDS} == {f: getattr(b, f) for f in CARD_FIELDS}
+def same_card(a: ApprovalRequest, b: ApprovalRequest, *, skip: tuple[str, ...] = ()) -> None:
+    fields = [f for f in CARD_FIELDS if f not in skip]
+    assert {f: getattr(a, f) for f in fields} == {f: getattr(b, f) for f in fields}
 
 
 def agent_steps(state: dict[str, Any]) -> list[str]:
@@ -67,8 +70,15 @@ def test_golden_same_card_and_hash_with_and_without_the_agent(
 ) -> None:
     off, off_state = without_agent
     on, on_state = to_card(Rig(), CASE, scripted(*golden_turns()))
-    same_card(on, off)
+    same_card(on, off, skip=("warnings",))
     assert on.payload_hash == off.payload_hash
+    # The delay conflict (notice 12 / e-mail 16) is a "warn" on the card, after the plan's own
+    # warnings; it changes neither the hash nor what may be approved (review S4, 5A).
+    (source,) = on.warnings[len(off.warnings) :]
+    assert on.warnings[: len(off.warnings)] == off.warnings
+    assert (source.check, source.severity) == ("source_conflict", "warn")
+    assert "Using 12" in source.message and set(source.evidence_ids) == {NOTICE, EMAIL}
+    assert on_state["source_findings"] == [source]
     assert set(off.evidence_ids) < set(on.evidence_ids)  # only the evidence grows
     assert CONTRACT in on.evidence_ids
     ids = [e.evidence_id for e in on_state["evidence"]]
@@ -210,6 +220,17 @@ def test_crash_inside_the_node_reruns_it_and_gives_the_same_card() -> None:
         e.evidence_id for e in ref_state["evidence"]
     ]
     assert len(rig.store.cases) == case_rows  # investigate did not run again
+
+
+def test_the_source_warning_stays_on_the_fc_card_and_approval_still_works() -> None:
+    """The PM approves the card with the source warning; the FC card (same hash) keeps it."""
+    rig = Rig()
+    card, _ = to_card(rig, CASE, scripted(*golden_turns()))
+    assert "source_conflict" in [w.check for w in card.warnings]
+    out = rig.app.invoke(Command(resume=answer(card, PM)), cfg(CASE))
+    fc_card = ApprovalRequest.model_validate(out["__interrupt__"][0].value)
+    assert fc_card.payload_hash == card.payload_hash
+    assert fc_card.warnings == card.warnings
 
 
 def test_after_the_node_a_restart_never_runs_the_agent_again() -> None:
