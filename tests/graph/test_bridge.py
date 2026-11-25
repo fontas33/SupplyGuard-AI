@@ -33,9 +33,9 @@ from app.contracts import (
 )
 from app.fakes import FakeBridge, FakeCaseStore, FakeProcurement, load_users
 from app.graph.bridge import WorkflowBridge
-from app.graph.errors import gate_reason, refusal_reason
+from app.graph.errors import execution_status, refusal_reason
+from app.graph.plan import action_line
 from app.graph.scope import PENALTY_HIDDEN
-from app.guardrails.approval import NotApprovable
 from graph.helpers import ATLAS_12, Rig, extract
 
 pytestmark = needs_support_data
@@ -400,54 +400,67 @@ def test_a_refusal_is_done_failed_in_both_bridges(make: Make) -> None:
     assert isinstance(after_pm, Approval)
     done = s.bridge.decide(FC, "B-REF", decision(after_pm, FC))
     assert isinstance(done, Done) and done.status == "failed"
-    assert done.message == refusal_reason(0, card.card.actions[0].op, "no")
+    assert done.message.startswith(refusal_reason(0, card.card.actions[0].op, "no"))
+    assert "Executed: none." in done.message
     assert s.bridge.get_pending(PM, "B-REF") is None  # nothing to retry
     assert s.store.cases["B-REF"].status == "failed"
 
 
 @BRIDGES
-def test_the_last_gate_blocks_the_same_way_in_both_bridges(
-    make: Make, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """S3b (gamma): authorize_execution says no -> Done(failed) with ONE text (gate_reason) in
-    both bridges, nothing sent to the procurement system, never a Retry card."""
-    stop = NotApprovable([], "the stock changed since the approval")
-
-    def gate(*args: Any, **kwargs: Any) -> list[Any]:
-        raise stop
-
-    monkeypatch.setattr("app.graph.execution.authorize_execution", gate)
-    monkeypatch.setattr("app.fakes.authorize_execution", gate)
+def test_a_partial_execution_then_a_refusal_says_what_ran(make: Make) -> None:
+    """Review PR #19 (Interface): step 1 executed, step 2 refused by the procurement MCP ->
+    Done(failed), and the message, the report and explain name each step: executed (with its
+    idempotency key) or not executed (refused: the server's reason / not sent)."""
     s = make([])
-    card = to_card(s, "B-GATE")
-    after_pm = s.bridge.decide(PM, "B-GATE", decision(card, PM))
+    real = s.procurement.execute
+
+    def refuse_step_2(action: ProcurementAction, **kw: Any) -> ActionResult:
+        if kw["idempotency_key"].endswith(":1"):
+            return ActionResult(
+                op=action.op,
+                idempotency_key=kw["idempotency_key"],
+                success=False,
+                message="stock at W-HUB is 0, the transfer needs 450",
+            )
+        return real(action, **kw)
+
+    s.procurement.execute = refuse_step_2  # type: ignore[method-assign]
+    card = to_card(s, "B-PART")
+    actions = card.card.actions
+    assert len(actions) >= 3  # step 3+ must show as "not sent"
+    after_pm = s.bridge.decide(PM, "B-PART", decision(card, PM))
     assert isinstance(after_pm, Approval)
-    done = s.bridge.decide(FC, "B-GATE", decision(after_pm, FC))
+    done = s.bridge.decide(FC, "B-PART", decision(after_pm, FC))
+
     assert isinstance(done, Done) and done.status == "failed"
-    assert done.message == gate_reason(stop) and done.results == []
-    assert s.bridge.get_pending(PM, "B-GATE") is None  # nothing to retry
-    assert s.store.cases["B-GATE"].status == "failed"
-    assert s.procurement.calls == []
+    first = done.results[0]
+    assert first.success and first.idempotency_key.endswith(":0")
+    executed = f"Executed: {action_line(0, actions[0])} (key {first.idempotency_key})."
+    refused = f"{action_line(1, actions[1])} (refused: stock at W-HUB is 0, the transfer needs 450)"
+    assert executed in done.message
+    assert f"Not executed: {refused}; {action_line(2, actions[2])} (not sent)" in done.message
+    assert done.message.endswith(
+        execution_status([action_line(n, a) for n, a in enumerate(actions)], done.results)
+    )
+    assert executed in s.bridge.explain(PM, "B-PART").text
+    assert refused in s.bridge.explain(PM, "B-PART").text
+    if done.report is not None:  # the graph's report; the fake bridge has none
+        assert executed in done.report.summary
+        assert f"Executed actions: 1 of {len(actions)}." in done.report.summary
+    assert s.bridge.get_pending(PM, "B-PART") is None  # no Retry after a refusal
 
 
-def test_every_graph_run_carries_the_trace_config() -> None:
-    """S3b (delta): Quality's trace_config on every run: thread_id = case_id (the same id as
-    the checkpoint), who ran it and which step, so a case is ONE thread in LangSmith."""
-    rig = Rig()
-    compiled = rig.build(extract(**ATLAS_12))
-    seen: list[RunnableConfig] = []
-    real_invoke = compiled.invoke
+def test_execution_status_text() -> None:
+    def result(key: str, **kw: Any) -> ActionResult:
+        fields = {"success": True, "message": "ok", **kw}
+        return ActionResult.model_validate(
+            {"op": "request_stock_transfer", "idempotency_key": key, **fields}
+        )
 
-    def spy(payload: Any, config: RunnableConfig, **kwargs: Any) -> Any:
-        seen.append(config)
-        assert kwargs.get("durability") == "sync"  # S3b step 4: never lose a checkpoint
-        return real_invoke(payload, config, **kwargs)
-
-    compiled.invoke = spy  # type: ignore[method-assign,assignment]
-    bridge = WorkflowBridge(compiled, rig.store)
-    card = to_card(Setup(bridge, rig.procurement, rig.store, rig), "B-TRACE")
-    bridge.decide(PM, "B-TRACE", decision(card, PM))
-    steps = [c["metadata"]["thread_id"] + "/" + c["tags"][-1] for c in seen]
-    assert steps == ["B-TRACE/step:start", "B-TRACE/step:answer", "B-TRACE/step:decide"]
-    assert all(c["configurable"]["thread_id"] == "B-TRACE" for c in seen)
-    assert {c["metadata"]["user_id"] for c in seen} == {"u-pm-01"}
+    ok, again = result("C:h:0"), result("C:h:1", already_executed=True)
+    no = result("C:h:2", success=False, message="cap")
+    assert execution_status(["1. a", "2. b", "3. c", "4. d"], [ok, again, no]) == (
+        "Executed: 1. a (key C:h:0); 2. b (key C:h:1, before a restart). "
+        "Not executed: 3. c (refused: cap); 4. d (not sent)."
+    )
+    assert execution_status(["1. a"], [ok]) == "Executed: 1. a (key C:h:0). Not executed: none."

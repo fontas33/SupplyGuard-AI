@@ -7,7 +7,9 @@ import pytest
 
 from app.adapters.tools import ALL_PARTS, ToolBundle, fake_tools, real_tools
 from app.adapters.upstream import Neo4jUpstreamRegions
+from app.knowledge.hybrid import HybridRetriever
 from app.knowledge.memory import PgVectorCaseMemory
+from app.knowledge.retriever import PgVectorRetriever
 from app.platform.case_store import PostgresCaseStore
 from app.platform.mcp_clients import McpProcurement, McpRiskFeed
 
@@ -36,6 +38,9 @@ def test_real_tools_use_the_real_implementations() -> None:
     assert isinstance(bundle.regions, Neo4jUpstreamRegions)
     assert isinstance(bundle.store, PostgresCaseStore)
     assert isinstance(bundle.memory, PgVectorCaseMemory)
+    # #17: hybrid (BM25 + pgvector), pgvector stays the dense side
+    assert isinstance(bundle.retriever, HybridRetriever)
+    assert isinstance(bundle.retriever.dense, PgVectorRetriever)
 
 
 def test_an_unknown_simulated_part_fails_early() -> None:

@@ -49,9 +49,17 @@ def rejected_options(
 
 
 def report_summary(
-    case: IncidentCase, impact: Impact, ending: str, reason: str, results: list[ActionResult]
+    case: IncidentCase,
+    impact: Impact,
+    ending: str,
+    reason: str,
+    results: list[ActionResult],
+    planned: int | None = None,
 ) -> str:
+    """planned = the approved steps (the card): after a refusal, results stop early, so
+    "1 of 3" counts the plan, not only what was sent. The reason names each step."""
     done = [r for r in results if r.success]
+    total = planned if planned is not None else len(results)
     return "\n".join(
         [
             f"Case {case.case_id}: supplier {case.supplier_id}, component {case.component_id}, "
@@ -61,9 +69,7 @@ def report_summary(
             f"Revenue at risk: EUR {impact.revenue_at_risk_eur:,} (exposure, not expected loss).",
             PENALTY_NOTE,
             f"Outcome: {ending}. {reason}",
-            f"Executed actions: {len(done)} of {len(results)}."
-            if results
-            else "Executed actions: none.",
+            f"Executed actions: {len(done)} of {total}." if results else "Executed actions: none.",
         ]
     )
 
@@ -86,7 +92,9 @@ class ReportNode:
             ids = [e.evidence_id for e in evidence] + (card.evidence_ids if card else [])
             report = IncidentReport(
                 case_id=case.case_id,
-                summary=report_summary(case, impact, ending, reason, results),
+                summary=report_summary(
+                    case, impact, ending, reason, results, len(card.actions) if card else None
+                ),
                 impact=impact,
                 chosen_option_id=state.get("chosen_option_id"),
                 results=results,

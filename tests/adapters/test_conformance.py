@@ -17,6 +17,7 @@ from app.contracts import (
     RiskFeed,
 )
 from app.knowledge.graph_tools import Neo4jGraphTools
+from app.knowledge.hybrid import HybridRetriever
 from app.knowledge.inventory_tools import PostgresInventoryTools
 from app.knowledge.memory import PgVectorCaseMemory
 from app.knowledge.retriever import PgVectorRetriever
@@ -56,6 +57,13 @@ def test_postgres_inventory_tools_is_inventory_tools() -> None:
 def test_pgvector_retriever_is_document_retriever() -> None:
     retriever = PgVectorRetriever(store=object())
     assert accept_retriever(retriever) is retriever
+
+
+def test_hybrid_retriever_is_document_retriever() -> None:
+    """real_tools() uses it (#17); its dense side is typed as the Protocol too."""
+    retriever = HybridRetriever(dense=PgVectorRetriever(store=object()))
+    assert accept_retriever(retriever) is retriever
+    assert accept_retriever(retriever.dense) is retriever.dense
 
 
 def test_mcp_procurement_is_procurement_tools() -> None:

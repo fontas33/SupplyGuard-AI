@@ -86,12 +86,21 @@ GOLDEN_TEXT = (  # EV-0001 / golden_scenario.json incoming_message
 STARTER = "u-pm-01"  # opens the case; PM then FC approve
 
 
+# signal.SIGKILL is "Availability: Unix" (docs.python.org/3.13/library/signal.html): on Windows
+# the attribute does not exist. There os.kill with any value other than CTRL_C_EVENT /
+# CTRL_BREAK_EVENT "will cause the process to be unconditionally killed by the TerminateProcess
+# API, and the exit code will be set to sig" (docs.python.org/3.13/library/os.html, os.kill).
+# So 9 is a hard kill on both: SIGKILL on POSIX (returncode -9), TerminateProcess(9) on Windows
+# (returncode 9). The installed Python (3.13) ships only the one-line os.kill docstring.
+KILL = getattr(signal, "SIGKILL", 9)
+
+
 def hard_exit() -> NoReturn:
-    """A real kill -9 (SIGKILL to this process): no cleanup, no checkpoint after this point,
-    nothing kept in memory. The shell shows exit 137."""
+    """A real kill -9 (SIGKILL on POSIX, TerminateProcess on Windows): no cleanup, no checkpoint
+    after this point, nothing kept in memory. The shell shows exit 137 (POSIX) or 9 (Windows)."""
     print("[start] *** the app dies here (kill -9) ***", flush=True)
-    os.kill(os.getpid(), signal.SIGKILL)
-    raise SystemExit(137)  # never reached: SIGKILL cannot be caught
+    os.kill(os.getpid(), KILL)
+    raise SystemExit(128 + KILL)  # never reached: the kill cannot be caught
 
 
 def user_with(role: Role) -> UserContext:
