@@ -23,6 +23,7 @@ from app.contracts import (
     ApprovalDecision,
     BridgeError,
     CaseSummary,
+    FollowUpKind,
     Outcome,
     Question,
     Retry,
@@ -30,6 +31,7 @@ from app.contracts import (
     UserContext,
 )
 from app.graph.approval import card_deciders
+from app.graph.follow_up import FollowUpQuery, parse_follow_up
 from app.ui.auth import get_authenticated_user_context
 from app.ui.bridge import WorkflowUnavailable, get_bridge
 from app.ui.change import FIELD_LABELS, action_label, editable_fields, parse_change
@@ -50,6 +52,7 @@ WELCOME = (
     "and spending limit.\n\n"
     "People approve every action; no purchase order is created without approval."
 )
+NO_OPEN_CASE = "There is no open case to ask about. Describe an incident, or open one with /cases."
 WORKFLOW_ERROR = "Something went wrong while running the workflow. Nothing was changed; try again."
 
 
@@ -180,6 +183,33 @@ async def show_cases(user: UserContext) -> None:
     await cl.Message(content=cases_text(cases), actions=buttons).send()
 
 
+async def show_follow_up(user: UserContext, query: FollowUpQuery) -> None:
+    """A read-only follow-up (rule 102): the bridge's text, never a new case or card. Only
+    RESUME_LATEST changes the open case: it makes the one case that waits the open case."""
+    resume = query.kind is FollowUpKind.RESUME_LATEST
+    case_id = None if resume else active_case_id()
+    if not resume and case_id is None:
+        await cl.Message(content=NO_OPEN_CASE).send()
+        return
+    answer = await call_bridge(
+        user,
+        lambda: get_bridge().follow_up(
+            user, case_id, query.kind, supplier=query.supplier, new_cap_eur=query.new_cap_eur
+        ),
+    )
+    if answer is None:
+        return
+    buttons = [
+        cl.Action(
+            name="resume_case", label=f"Resume: {case.title}", payload={"case_id": case.case_id}
+        )
+        for case in answer.cases
+    ]
+    await cl.Message(content=answer.text, actions=buttons).send()
+    if answer.pending is not None:
+        await show(user, answer.pending)
+
+
 async def finish(user: UserContext, action: cl.Action, outcome: Outcome | None) -> None:
     """Show the result and only then take the old buttons away: a failed call keeps them."""
     if outcome is None:
@@ -239,6 +269,10 @@ async def on_message(message: cl.Message) -> None:
     reply = quick_reply(message.content)
     if reply is not None:
         await cl.Message(content=reply).send()
+        return
+    query = parse_follow_up(message.content)
+    if query is not None:
+        await show_follow_up(user, query)
         return
 
     case_id = active_case_id()

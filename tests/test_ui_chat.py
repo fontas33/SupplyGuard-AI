@@ -264,6 +264,46 @@ def test_a_blocked_card_has_no_approve_and_does_not_crash(chat: Chat) -> None:
     assert [b.name for b in chat.buttons] == ["reject", "request_change", "explain_case"]
 
 
+def test_a_follow_up_with_no_open_case_says_so_and_starts_nothing(chat: Chat) -> None:
+    chat.say("What changes if we increase the spending limit to EUR 90,000?")
+
+    assert chat.last["content"] == main.NO_OPEN_CASE
+    assert chat.bridge.cases == {}
+
+
+def test_a_follow_up_answers_read_only_on_the_open_case(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+    card = chat.bridge.get_pending(PM, case_id).card
+
+    chat.say("What changes if we increase the spending limit to EUR 90,000?")
+
+    assert "90,000" in chat.last["content"]
+    assert chat.session[main.CASE_ID_KEY] == case_id
+    assert len(chat.bridge.cases) == 1
+    assert chat.bridge.get_pending(PM, case_id).card.payload_hash == card.payload_hash
+
+
+def test_resume_yesterdays_case_opens_the_one_case_that_waits(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+    chat.session.clear()
+
+    chat.say("Resume the case I was reviewing yesterday.")
+
+    assert chat.session[main.CASE_ID_KEY] == case_id
+    assert "Proposed action" in chat.last["content"]
+    assert [b.name for b in chat.buttons][0] == "approve"
+    assert len(chat.bridge.cases) == 1
+
+
+def test_resume_with_no_waiting_case_says_so(chat: Chat) -> None:
+    chat.say("Resume the case I was reviewing yesterday.")
+
+    assert "No case is waiting for you" in chat.last["content"]
+    assert chat.session.get(main.CASE_ID_KEY) is None
+
+
 def test_a_card_for_a_role_without_a_user_lets_the_pm_reject_or_change_not_approve(
     chat: Chat,
 ) -> None:
