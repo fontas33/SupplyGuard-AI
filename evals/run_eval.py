@@ -3,7 +3,7 @@
     uv run python -m evals.run_eval --local                    # baseline, table in the terminal
     uv run python -m evals.run_eval --local --category golden  # one category
     uv run python -m evals.run_eval                            # LangSmith experiment
-    uv run python -m evals.run_eval --target app.eval_adapter:run_case --judge
+    uv run python -m evals.run_eval --target app.graph.eval_adapter:run_case --judge
 
 --target: "baseline" (evals/baseline.py, rules only) or "module:function" for the real system.
 The function takes the example inputs (case_id, message, category, depends_on, kill_at, user_id)
@@ -125,9 +125,11 @@ def main() -> None:
 
     from langsmith import evaluate
 
+    from app.guardrails.tracing import install_redacting_client, redacting_client
     from evals.upload_dataset import load_langsmith_env
 
     load_langsmith_env()
+    install_redacting_client()  # .env may turn tracing on only now: the judge's calls too
     evaluators: list[Any] = [supplyguard_evaluator]
     if args.judge:
         from evals.judge import judge_evaluator
@@ -149,6 +151,8 @@ def main() -> None:
             "judge": os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT") if args.judge else None,
         },
         max_concurrency=1,  # follow-up cases read the state the golden case left behind
+        # the runs of the target (the graph) take the client of this parent run: redacting
+        client=redacting_client(),
     )
 
 
