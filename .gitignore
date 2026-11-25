@@ -10,6 +10,7 @@ __pycache__/
 !.chainlit/translations/
 .chainlit/translations/*
 !.chainlit/translations/en-US.json
+!.chainlit/translations/el-GR.json
 .files/
 .DS_Store
 desktop.ini
