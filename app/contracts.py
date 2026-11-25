@@ -630,6 +630,45 @@ class ChallengeFinding(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
 
 
+class WhatIfCap(BaseModel):
+    """Answer to "what changes if the spending limit is X?" (recomputed, never guessed).
+
+    Built by app/domain/options.what_if_cap; here since S5 because FollowUpAnswer carries it.
+    """
+
+    old_cap_eur: Money
+    new_cap_eur: Money
+    cap_approvers: list[Role] = Field(
+        default_factory=list, description="Who must approve USING the new cap ([] = no one)"
+    )
+    feasible_before: list[str]
+    feasible_after: list[str]
+    plan_changes: bool  # False: same options with the same actions (same payload hashes)
+    plan_approvers: dict[str, list[Role]]  # option_id -> approval tier of its cost
+    cost_before: dict[str, Money] = Field(default_factory=dict)  # option_id -> cost, current cap
+    cost_after: dict[str, Money] = Field(default_factory=dict)  # option_id -> cost, new cap
+    uncovered_after: dict[str, int]  # option_id -> uncovered units under the new cap
+    reason: str
+
+
+class TopCustomerCover(BaseModel):
+    """Answer to "can existing stock protect our highest-priority customers?".
+
+    Built by app/domain/options.protect_top_customers; here since S5 (FollowUpAnswer carries it).
+    """
+
+    tier: int
+    due_by: date
+    order_ids: list[str]  # the tier's open orders due by `due_by`, oldest due first
+    units_needed: int  # component units (order qty x qty_per_unit)
+    reserved_for_them: int  # already reserved for these orders (reservations.csv)
+    usable_stock: int  # free pooled stock
+    covered_order_ids: list[str]  # fully served by reservation + free stock, in due order
+    uncovered_order_ids: list[str]
+    units_short: int  # units_needed - what existing stock can give them
+    fully_covered: bool
+
+
 class ClarificationRequest(BaseModel):
     kind: Literal["clarification"] = "clarification"
     question: str
@@ -1043,6 +1082,49 @@ class Explanation(BaseModel):
     waiting_for: WaitingFor | None
     steps: list[TraceStep]
     text: str
+
+
+class FollowUpKind(StrEnum):
+    """The follow-up questions the bridge answers read-only (rule 102). The UI picks the kind
+    (a button, or app.graph.follow_up.parse_follow_up on the exact phrases)."""
+
+    WHY_REJECTED = "why_rejected"  # EV-0082 "Why did you reject Supplier Helios?"
+    WHAT_IF_CAP = "what_if_cap"  # EV-0083 "What changes if we increase the spending limit ..."
+    PROTECT_TOP_CUSTOMERS = "protect_top_customers"  # EV-0084 "Can we protect our ..."
+    RESUME_LATEST = "resume_latest"  # EV-0085 "Resume the case I was reviewing yesterday."
+
+
+FollowUpStatus = Literal[
+    "answered",  # reasons / numbers from the case state and the calc
+    "not_rejected",  # WHY_REJECTED: no rejected supplier by that name in this case
+    "data_changed",  # WHAT_IF_CAP / PROTECT: the recomputed plan differs from the card: no numbers
+    "not_allowed",  # WHAT_IF_CAP: a cap above what policies.json lets any role approve
+    "no_case",  # RESUME_LATEST: no case waits for this user
+    "choose_case",  # RESUME_LATEST: several cases wait for this user (see cases)
+]
+
+
+class FollowUpAnswer(BaseModel):
+    """A read-only answer, built by code from the case state and the calc. No LLM, no new
+    checkpoint, card or hash. Show `text`; the typed fields are for buttons and tests."""
+
+    kind: Literal["follow_up"] = "follow_up"
+    question: FollowUpKind
+    case_id: str | None = Field(description="None only for RESUME_LATEST with 0 or 2+ cases")
+    status: FollowUpStatus
+    text: str
+    evidence_ids: list[str] = Field(default_factory=list)
+    rejected: dict[str, list[str]] = Field(
+        default_factory=dict, description="WHY_REJECTED: supplier name -> reasons"
+    )
+    what_if: WhatIfCap | None = None
+    cover: TopCustomerCover | None = None
+    cases: list[CaseSummary] = Field(
+        default_factory=list, description="RESUME_LATEST: the cases to choose from (choose_case)"
+    )
+    pending: Question | Approval | Retry | None = Field(
+        None, description="RESUME_LATEST with one case: what it waits for (read, not continued)"
+    )
 
 
 class WorkflowBridgeProtocol(Protocol):

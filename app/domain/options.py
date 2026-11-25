@@ -11,7 +11,8 @@ plan_2 = plan_1 + C with the shared-upstream suppliers, only if plan_1 leaves un
 Which suppliers may be used is decided by checks.py (the same rules as the challenge).
 No LLM, no I/O: all inputs come in through OptionInputs.
 
-What-if (follow-ups, recomputed by code): what_if_cap ("what changes with EUR 90,000?") and
+What-if (follow-ups, recomputed by code; their answer models live in app/contracts.py since
+S5, because FollowUpAnswer carries them): what_if_cap ("what changes with EUR 90,000?") and
 protect_top_customers ("can existing stock protect our tier-1 customers?").
 """
 
@@ -22,8 +23,6 @@ from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from pydantic import BaseModel, Field
-
 from app.contracts import (
     CENT,
     CreatePO,
@@ -31,7 +30,6 @@ from app.contracts import (
     ExpeditePO,
     FactoryId,
     LocationId,
-    Money,
     ProcurementAction,
     PurchaseOrderRow,
     RecoveryOption,
@@ -40,6 +38,8 @@ from app.contracts import (
     StockTransfer,
     Strategy,
     SupplierOffer,
+    TopCustomerCover,
+    WhatIfCap,
 )
 from app.domain.calc import (
     FACTORY_WAREHOUSE,
@@ -404,22 +404,6 @@ def parse_cap_policy(policies: Mapping[str, object]) -> CapPolicy:
         ) from exc
 
 
-class WhatIfCap(BaseModel):
-    """Answer to "what changes if the spending limit is X?" (recomputed, never guessed)."""
-
-    old_cap_eur: Money
-    new_cap_eur: Money
-    cap_approvers: list[Role] = Field(
-        default_factory=list, description="Who must approve USING the new cap ([] = no one)"
-    )
-    feasible_before: list[str]
-    feasible_after: list[str]
-    plan_changes: bool  # False: same options with the same actions (same payload hashes)
-    plan_approvers: dict[str, list[Role]]  # option_id -> approval tier of its cost
-    uncovered_after: dict[str, int]  # option_id -> uncovered units under the new cap
-    reason: str
-
-
 def what_if_cap(
     inputs: OptionInputs, new_cap_eur: Decimal, policy: CapPolicy, tiers: Sequence[ApprovalTier]
 ) -> WhatIfCap:
@@ -460,27 +444,14 @@ def what_if_cap(
         feasible_after=ok_after,
         plan_changes=changes,
         plan_approvers={o.option_id: approval_tier(o.recovery_cost_eur, tiers) for o in after},
+        cost_before={o.option_id: o.recovery_cost_eur for o in before},
+        cost_after={o.option_id: o.recovery_cost_eur for o in after},
         uncovered_after={o.option_id: o.uncovered_units for o in after},
         reason=reason,
     )
 
 
 # --- what-if: D, protect the top customers ----------------------------------------------------
-
-
-class TopCustomerCover(BaseModel):
-    """Answer to "can existing stock protect our highest-priority customers?"."""
-
-    tier: int
-    due_by: date
-    order_ids: list[str]  # the tier's open orders due by `due_by`, oldest due first
-    units_needed: int  # component units (order qty x qty_per_unit)
-    reserved_for_them: int  # already reserved for these orders (reservations.csv)
-    usable_stock: int  # free pooled stock
-    covered_order_ids: list[str]  # fully served by reservation + free stock, in due order
-    uncovered_order_ids: list[str]
-    units_short: int  # units_needed - what existing stock can give them
-    fully_covered: bool
 
 
 def protect_top_customers(
