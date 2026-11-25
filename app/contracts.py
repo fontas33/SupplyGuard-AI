@@ -60,6 +60,7 @@ ENV_VARS = {
     "MCP_EXTERNAL_INFO_URL": "http://localhost:8100/mcp",
     "MCP_PROCUREMENT_PORT": "8101",
     "MCP_PROCUREMENT_URL": "http://localhost:8101/mcp",
+    "CHAINLIT_AUTH_SECRET": "secret",
     "LANGSMITH_TRACING": "true",
     "LANGSMITH_ENDPOINT": "https://eu.api.smith.langchain.com",
     "LANGSMITH_API_KEY": "secret",
