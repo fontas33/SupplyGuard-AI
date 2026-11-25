@@ -7,7 +7,8 @@ SAYS so: a warning in the log and the part in `simulated`, which the bridge show
 
 Real today (S3b): procurement reads AND execute (Platform's McpProcurement over the procurement
 MCP, which checks the stored card and the approvals before every write), inventory (Postgres),
-graph and upstream regions (Neo4j), retriever (pgvector), risk (external-info MCP), store
+graph and upstream regions (Neo4j), retriever (Knowledge's HybridRetriever: BM25 + pgvector,
+chosen by Quality's benchmark #17), risk (external-info MCP), store
 (Platform's PostgresCaseStore), memory (PgVectorCaseMemory, #12). Nothing is simulated.
 """
 
@@ -136,13 +137,18 @@ def real_tools() -> ToolBundle:
     """The real implementations the team has delivered; the rest stay fakes, declared.
 
     Nothing connects here: Postgres and the MCP clients open a connection per call, the Neo4j
-    driver and the pgvector store connect on first use.
+    driver and the pgvector store connect on first use. The hybrid retriever reads the documents
+    from support-data once (its BM25 index): files only, no service.
+
+    Retriever = HybridRetriever (PR #17 benchmark: MRR 0.923 vs 0.885 for pgvector alone, the
+    same recall, 0 leaks). Same DocumentRetriever Protocol; pgvector stays its dense side, BM25
+    keeps ids like 'MC-17' whole where vectors blur them. ChromaDB is not needed here.
     """
     from app.adapters.upstream import Neo4jUpstreamRegions
     from app.knowledge.graph_tools import Neo4jGraphTools
+    from app.knowledge.hybrid import HybridRetriever
     from app.knowledge.inventory_tools import PostgresInventoryTools
     from app.knowledge.memory import PgVectorCaseMemory
-    from app.knowledge.retriever import PgVectorRetriever
     from app.platform.case_store import PostgresCaseStore
     from app.platform.mcp_clients import McpProcurement, McpRiskFeed
 
@@ -151,7 +157,7 @@ def real_tools() -> ToolBundle:
             procurement=McpProcurement(),
             inventory=PostgresInventoryTools(),
             graph=Neo4jGraphTools(),
-            retriever=PgVectorRetriever(),
+            retriever=HybridRetriever(),
             risk=McpRiskFeed(),
             regions=Neo4jUpstreamRegions(),
             memory=PgVectorCaseMemory(),
