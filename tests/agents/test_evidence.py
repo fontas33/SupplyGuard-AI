@@ -25,6 +25,7 @@ from agents.scripts import (
 from app.agents.evidence import (
     MAIN_MODEL_CALLS,
     MAIN_TASK_CALLS,
+    MAIN_TOOL_CALLS,
     AgentEvidence,
     build_evidence_agent,
     investigate_evidence,
@@ -176,7 +177,7 @@ def test_a_keep_searching_loop_stops_at_the_tool_call_limit() -> None:
         graph=FakeGraph(),
         procurement=FakeProcurement(),
     )
-    assert len(retriever.calls) <= 12
+    assert len(retriever.calls) <= MAIN_TOOL_CALLS
 
 
 def test_at_most_three_subagent_runs_and_the_agent_still_gives_its_brief() -> None:

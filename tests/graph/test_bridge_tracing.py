@@ -41,7 +41,7 @@ def test_every_graph_run_is_inside_the_bridge_tracing_context(
             return original(*args, **kwargs)
 
     monkeypatch.setattr(rig.app, "invoke", spy)
-    # Tracing ON around the bridge (the autouse no_langsmith turns it off for tests): only the
+    # Tracing ON around the bridge (the autouse no_remote_tracing turns it off for tests): only the
     # bridge's own context may turn it off.
     with tracing_context(enabled=True):
         WorkflowBridge(rig.app, rig.store).start(load_users()["u-pm-01"], "C-TRACE-1", "late")
