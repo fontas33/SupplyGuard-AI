@@ -19,6 +19,7 @@ from agents.scripts import (
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatResult
+from langchain_openai.chat_models.base import OpenAIConnectionError
 from langgraph.types import Command
 from markers import needs_support_data
 from quality.fake_agent import ScriptedModel, scripted
@@ -138,6 +139,7 @@ def status(cls: type[openai.APIStatusError], code: int) -> openai.APIStatusError
     [
         openai.APIConnectionError(request=REQUEST),
         openai.APITimeoutError(request=REQUEST),
+        OpenAIConnectionError(message="Connection error.", request=REQUEST),  # the eval's (S5)
         status(openai.RateLimitError, 429),
         status(openai.InternalServerError, 500),
         status(openai.BadRequestError, 400),  # e.g. Azure's content filter on the prompt

@@ -55,13 +55,9 @@ from langchain_core.language_models import BaseChatModel  # noqa: E402
 from app.adapters.tools import ToolBundle, real_tools  # noqa: E402
 from app.config import get_pg_connection, make_checkpointer  # noqa: E402
 from app.contracts import (  # noqa: E402
-    ActionResult,
     Approval,
     ApprovalDecision,
-    BomLine,
     Done,
-    GraphTools,
-    ProcurementAction,
     Question,
     Retry,
     Role,
@@ -69,6 +65,7 @@ from app.contracts import (  # noqa: E402
 )
 from app.fakes import FakeExtractModel, load_users  # noqa: E402
 from app.graph.bridge import WorkflowBridge  # noqa: E402
+from app.graph.kill_points import KILL_POINTS, with_kill  # noqa: E402
 from app.platform.mcp_clients import McpProcurement  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -76,7 +73,6 @@ logger = logging.getLogger(__name__)
 PREFIX = "demo-"
 # Platform's case store (app/platform/case_store.py): what --cleanup deletes for demo cases.
 PLATFORM_TABLES = ("approvals", "approval_cards", "audit_events", "cases")
-KILL_POINTS = ("approval_pending", "after_graph_query", "before_execute", "inside_execute")
 GOLDEN_TEXT = (  # EV-0001 / golden_scenario.json incoming_message
     "Supplier Atlas Components has announced a 12-day delay for component MC-17. Determine "
     "which customer commitments are at risk, investigate alternative sources, and recommend a "
@@ -107,51 +103,6 @@ def user_with(role: Role) -> UserContext:
     return next(u for u in load_users().values() if u.role is role)
 
 
-class _KillAfterGraphQuery:
-    """GraphTools that dies right after the upstream query (inside investigate)."""
-
-    def __init__(self, inner: GraphTools, die: Callable[[], NoReturn]) -> None:
-        self.inner, self.die = inner, die
-
-    def products_using(self, component_id: str) -> list[str]:
-        return self.inner.products_using(component_id=component_id)
-
-    def bom_lines(self, component_id: str) -> list[BomLine]:
-        return self.inner.bom_lines(component_id=component_id)
-
-    def upstream_of(self, supplier_ids: list[str]) -> dict[str, str | None]:
-        self.inner.upstream_of(supplier_ids=supplier_ids)
-        self.die()
-
-
-class _KillInExecute(McpProcurement):
-    """Platform's client (same URL, same reads) that dies before the first write, or right
-    after the MCP stored it."""
-
-    def __init__(self, inner: McpProcurement, after: bool, die: Callable[[], NoReturn]) -> None:
-        super().__init__(inner.mcp.url, timeout=inner.mcp.timeout)
-        self.after, self.die = after, die
-
-    def execute(
-        self,
-        action: ProcurementAction,
-        *,
-        approval_id: str,
-        idempotency_key: str,
-        approved_by: list[str],
-    ) -> ActionResult:
-        if not self.after:
-            self.die()
-        super().execute(
-            action,
-            approval_id=approval_id,
-            idempotency_key=idempotency_key,
-            approved_by=approved_by,
-        )
-        print(f"[start] wrote {idempotency_key}", flush=True)
-        self.die()
-
-
 class NoLlmOnResume(FakeExtractModel):
     """Resume never reads a new message: a model call there is a bug, so it fails loudly."""
 
@@ -159,22 +110,6 @@ class NoLlmOnResume(FakeExtractModel):
         raise RuntimeError(
             "The resume process called the LLM. Hint: only --start reads a new message."
         )
-
-
-def _mcp(tools: ToolBundle) -> McpProcurement:
-    procurement = tools.procurement
-    if not isinstance(procurement, McpProcurement):
-        raise TypeError("the demo needs Platform's McpProcurement (real_tools())")
-    return procurement
-
-
-def with_kill(tools: ToolBundle, kill_at: str, die: Callable[[], NoReturn]) -> ToolBundle:
-    if kill_at == "after_graph_query":
-        return replace(tools, graph=_KillAfterGraphQuery(tools.graph, die))
-    if kill_at in ("before_execute", "inside_execute"):
-        killer = _KillInExecute(_mcp(tools), after=kill_at == "inside_execute", die=die)
-        return replace(tools, procurement=killer)
-    return tools
 
 
 def show(outcome: Any) -> None:
@@ -223,7 +158,7 @@ def start(
     case_id = case_id or f"{PREFIX}{uuid.uuid4().hex[:8]}"
     print(f"[start] case_id={case_id} (kill at {kill_at})", flush=True)
     print(f"[start] next: uv run python scripts/restart_demo.py --resume {case_id}", flush=True)
-    bundle = with_kill(tools or real_tools(), kill_at, die)
+    bundle = with_kill(tools or real_tools(), kill_at, die, on_write=print_wrote)
     bridge = WorkflowBridge.real(tools=bundle, model=model, checkpointer=make_checkpointer())
     pm = load_users()[STARTER]
     outcome = bridge.start(pm, case_id, GOLDEN_TEXT)
@@ -237,6 +172,12 @@ def start(
         outcome = decide_as(bridge, case_id, outcome)
         decide_as(bridge, case_id, outcome)  # the FC approval runs execute: the app dies there
     die()
+
+
+def print_wrote(idempotency_key: str) -> None:
+    """inside_execute: the write the procurement system stored, printed (and flushed) BEFORE the
+    kill, so the audience sees what --resume must not write again (as before a62ad8e)."""
+    print(f"[start] wrote {idempotency_key}", flush=True)
 
 
 def proof(case_id: str) -> list[str]:

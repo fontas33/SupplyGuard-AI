@@ -23,6 +23,7 @@ from app.contracts import (
     ApprovalDecision,
     BridgeError,
     Done,
+    FollowUpKind,
     Impact,
     PlanChange,
     ProcurementAction,
@@ -31,7 +32,7 @@ from app.contracts import (
     UserContext,
     WorkflowBridgeProtocol,
 )
-from app.fakes import FakeBridge, FakeCaseStore, FakeProcurement, load_users
+from app.fakes import FakeBridge, FakeCaseStore, FakeExtractModel, FakeProcurement, load_users
 from app.graph.bridge import WorkflowBridge
 from app.graph.errors import execution_status, refusal_reason
 from app.graph.plan import action_line
@@ -242,6 +243,33 @@ def test_the_pm_can_reject_a_card_nobody_can_approve(
     done = s.bridge.decide(PM, "B-NOAPP-REJ", decision(stuck, PM, "reject"))
     assert isinstance(done, Done) and done.status == "rejected"
     assert not s.procurement.executed
+
+
+@BRIDGES
+@pytest.mark.parametrize("qty", [8000, 1_000_000], ids=["fd-only", "no-tier"])
+def test_resume_finds_a_card_nobody_can_approve_for_the_pm(make: Make, qty: int) -> None:
+    """Review #27: since #25 the PM decides on such a card (card_deciders), so it waits for
+    the PM: RESUME_LATEST lists it. Nobody else is waited for."""
+    s = make([])
+    stuck = unapprovable(s, "B-NOAPP-RES", qty)
+    resume = s.bridge.follow_up(PM, None, FollowUpKind.RESUME_LATEST)
+    assert (resume.status, resume.case_id) == ("answered", "B-NOAPP-RES")
+    assert resume.pending == stuck
+    assert s.bridge.follow_up(FC, None, FollowUpKind.RESUME_LATEST).status == "no_case"
+
+
+@BRIDGES
+def test_resume_text_says_nobody_can_approve_not_waiting_for_the_nobody(make: Make) -> None:
+    """Antonia, #27: a card above every tier (qty 1,000,000, no roles) has no approver; the
+    text names who decides instead (card_deciders), never 'waiting for the nobody'."""
+    s = make([])
+    unapprovable(s, "B-NOAPP-TXT", 1_000_000)
+    text = s.bridge.follow_up(PM, None, FollowUpKind.RESUME_LATEST).text
+    assert (
+        "nobody can approve this plan; waiting for the procurement_manager to reject or "
+        "change it." in text
+    )
+    assert "the nobody" not in text
 
 
 @BRIDGES
@@ -576,3 +604,18 @@ def test_execution_status_text() -> None:
         "Not executed: 3. c (refused: cap); 4. d (not sent)."
     )
     assert execution_status(["1. a"], [ok]) == "Executed: 1. a (key C:h:0). Not executed: none."
+
+
+def test_a_bug_in_intake_fails_without_a_store_traceback(caplog: pytest.LogCaptureFixture) -> None:
+    """Cut before investigate (intake's LLM call failed, as in the S5 eval run): the CaseStore
+    never had the case, so _mark_failed logs one warning, not a store traceback."""
+    rig = Rig()
+    model = FakeExtractModel(messages=iter([]), errors=[RuntimeError("Connection error.")])
+    bridge = WorkflowBridge(rig.build(model), rig.store)
+    with pytest.raises(BridgeError, match="internal error \\(RuntimeError\\)"):
+        bridge.start(PM, "B-INTAKE", TEXT)
+    assert bridge.explain(PM, "B-INTAKE").status == "failed"
+    assert "B-INTAKE" not in rig.store.cases
+    assert "failed before it reached the CaseStore" in caplog.text
+    assert "could not be marked failed" not in caplog.text
+    assert "create_case first" not in caplog.text

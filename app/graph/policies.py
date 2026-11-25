@@ -106,6 +106,21 @@ def load_contracts(path: Path = DOCUMENTS_INDEX) -> tuple[ContractDoc, ...]:
         ) from exc
 
 
+@cache
+def load_document_suppliers(path: Path = DOCUMENTS_INDEX) -> dict[str, str]:
+    """source_id -> supplier_id for every document of the index that names a supplier (any
+    doc_type: contract, qualification, notice, e-mail). The follow-up "why reject X?" uses it
+    to find the source conflicts about X. A missing file fails early."""
+    if not path.is_file():
+        raise CalcError(f"documents index not found at {path}", hint="support-data/documents/")
+    with path.open(newline="", encoding="utf-8") as handle:
+        return {
+            row["source_id"]: row["supplier_id"]
+            for row in csv.DictReader(handle)
+            if row.get("source_id") and row.get("supplier_id")
+        }
+
+
 def contract_in_force(
     supplier_id: str, on: date, contracts: tuple[ContractDoc, ...] | None = None
 ) -> str | None:
