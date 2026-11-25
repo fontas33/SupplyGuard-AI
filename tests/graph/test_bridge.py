@@ -245,6 +245,40 @@ def test_the_pm_can_reject_a_card_nobody_can_approve(
 
 
 @BRIDGES
+@pytest.mark.parametrize(
+    ("total", "roles"),
+    [
+        ("25000.00", ["procurement_manager"]),
+        ("25000.01", ["procurement_manager", "finance_controller"]),
+        ("75000.00", ["procurement_manager", "finance_controller"]),
+        ("75000.01", ["finance_director"]),
+        ("90000.00", ["finance_director"]),
+        ("90000.01", []),
+    ],
+)
+def test_a_change_to_a_tier_boundary_gets_the_right_roles_and_the_pm_can_reject(
+    make: Make, total: str, roles: list[str]
+) -> None:
+    """The other actions cost EUR 978.00, so qty 1 at (total - 978) hits the boundary exactly."""
+    s = make([])
+    card = to_card(s, "B-TIER")
+    price = Decimal(total) - Decimal("978.00")
+    change = ApprovalDecision(
+        decision="change",
+        user_id=PM.user_id,
+        role=PM.role,
+        payload_hash=card.card.payload_hash,
+        change=PlanChange(action_index=3, qty=1, unit_price_eur=price),
+    )
+    changed = s.bridge.decide(PM, "B-TIER", change)
+    assert isinstance(changed, Approval)
+    assert changed.card.total_cost_eur == Decimal(total)
+    assert [r.value for r in changed.card.required_roles] == roles
+    done = s.bridge.decide(PM, "B-TIER", decision(changed, PM, "reject"))
+    assert isinstance(done, Done) and done.status == "rejected"
+
+
+@BRIDGES
 @pytest.mark.parametrize("qty", [8000, 1_000_000], ids=["fd-only", "no-tier"])
 def test_the_pm_can_change_a_card_nobody_can_approve_back(make: Make, qty: int) -> None:
     s = make([])
