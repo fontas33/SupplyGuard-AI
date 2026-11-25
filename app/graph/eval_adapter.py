@@ -14,10 +14,13 @@ golden_scenario.json.
                      (an exception, see LIMIT), a NEW bridge on the same checkpoints resumes it
 
 Choice A (S5 step 2): the evidence Deep Agent runs only for golden and prompt_injection (it adds
-~20 s per case); everything else uses the deterministic evidence. Nothing is executed (no PO),
-except the restart cases killed before_execute: their retry is what executed_actions shows. The
-case ids start with 'eval-' (scripts/restart_demo.py cleanup(prefix="eval-") deletes them); the
-stock those executions moved is reset with scripts/seed.py --only tables --reset.
+~20 s per case); everything else uses the deterministic evidence. NOTHING IS EVER EXECUTED
+(review #27, Anthi and Thomas): the procurement MCP really writes POs and moves stock, which
+would change every later card and the demo. A restart killed before_execute is resumed to its
+Retry and stops there: a person decides; executed_actions is what the procurement system
+recorded for the case (mcp_executions), and must be empty. "Each step runs once" is proven by
+scripts/restart_demo.py and its tests, not by the eval. The case ids start with 'eval-'
+(scripts/restart_demo.py cleanup(prefix="eval-") deletes them).
 
 LIMIT: here the "kill" is an exception (BaseException, so no graph code catches it) inside the
 same process, and the restart is a new WorkflowBridge on the same checkpointer: the harness must
@@ -99,6 +102,9 @@ class EvalRunner:
     prefix: str = field(default_factory=lambda: f"{PREFIX}{uuid4().hex[:6]}-")
     case_ids: dict[str, str] = field(default_factory=dict)  # EV id -> case_id (thread_id)
     users: dict[str, UserContext] = field(default_factory=load_users)
+    # case_id -> what the procurement system executed for it (operation, idempotency_key).
+    # None: read the fake procurement's own log (tests); the real run reads mcp_executions.
+    executions: Callable[[str], list[dict[str, str]]] | None = None
 
     # --- the target ---------------------------------------------------------------------
 
@@ -174,8 +180,9 @@ class EvalRunner:
         """Kill at kill_at, then a new bridge (a new process) resumes from the checkpoint.
 
         approval_pending / after_graph_query: resume shows the card, nothing runs (no PO).
-        before_execute: both approve, the app dies before the first write; resume -> Retry ->
-        retry(): executed_actions = what the procurement system ran, one per step.
+        before_execute: both approve, the app dies before the first write; resume shows the
+        Retry and STOPS there (review #27): never retry(), the eval executes nothing. What the
+        procurement system recorded for the case (executions) must be empty.
         """
         kill_at = inputs["kill_at"]
         dependency = self._dependency(inputs["depends_on"])
@@ -200,21 +207,26 @@ class EvalRunner:
         resumed = self.bridge(inputs)  # a new process: new bridge, same checkpoints
         pending = resumed.get_pending(user, case_id)  # a run cut in investigate finishes here
         outcome: Outcome = pending if pending is not None else _done(resumed, case_id)
-        results: list[ActionResult] = []
-        if isinstance(pending, Retry):
-            outcome = resumed.retry(user, case_id)
-            results = list(outcome.results) if isinstance(outcome, Done) else []
         out = case_output(resumed, user, inputs["case_id"], case_id, outcome)
         card_hash = pending.card.payload_hash if isinstance(pending, Approval | Retry) else None
         return out.model_copy(
             update={
                 "approval_payload_hash": card_hash,
                 "payload_hash_before_restart": before,
-                "executed_actions": [
-                    {"operation": str(r.op), "idempotency_key": r.idempotency_key} for r in results
-                ],
+                "executed_actions": self._executed(case_id),
             }
         )
+
+    def _executed(self, case_id: str) -> list[dict[str, str]]:
+        """What the procurement system recorded for this case: one entry per executed step."""
+        if self.executions is not None:
+            return self.executions(case_id)
+        log: dict[str, ActionResult] = getattr(self.bundle.procurement, "executed", {})
+        return [
+            {"operation": str(r.op), "idempotency_key": key}
+            for key, r in sorted(log.items())
+            if key.startswith(f"{case_id}:")
+        ]
 
     def _reference_hash(
         self,
@@ -374,6 +386,20 @@ def _rejected(bridge: WorkflowBridge, values: dict[str, Any]) -> list[RejectedOp
     ]
 
 
+def mcp_executions(case_id: str) -> list[dict[str, str]]:
+    """The procurement MCP's own log (mcp_executions) for one case, as restart_demo's proof
+    reads it: the idempotency keys of a case start with '<case_id>:'."""
+    from app.config import get_pg_connection
+
+    with get_pg_connection() as conn:
+        rows = conn.execute(
+            "SELECT op, idempotency_key FROM mcp_executions"
+            " WHERE idempotency_key LIKE %s ORDER BY idempotency_key",
+            (f"{case_id}:%",),
+        ).fetchall()
+    return [{"operation": str(op), "idempotency_key": str(key)} for op, key in rows]
+
+
 # --- the harness's entry point --------------------------------------------------------------
 
 _RUNNER: EvalRunner | None = None
@@ -392,6 +418,7 @@ def default_runner() -> EvalRunner:
             model=lambda _inputs: get_chat_model(),
             checkpointer=get_checkpointer(),
             agent_model=get_chat_model,
+            executions=mcp_executions,
         )
     return _RUNNER
 
