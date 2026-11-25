@@ -304,10 +304,11 @@ def test_after_the_execution_the_numbers_are_withheld(golden: Golden) -> None:
     for answer in (
         answer_what_if_cap(golden.view, data, Decimal("90000"), golden.policies, FC),
         answer_protect(golden.view, data, PM),
+        answer_why_rejected(golden.view, data, "Helios"),  # review #27: the same check
     ):
         assert answer.status == "data_changed"
         assert answer.text == DATA_CHANGED
-        assert answer.what_if is None and answer.cover is None
+        assert answer.what_if is None and answer.cover is None and not answer.rejected
         assert not any(ch.isdigit() for ch in answer.text)
 
 

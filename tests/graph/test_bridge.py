@@ -23,6 +23,7 @@ from app.contracts import (
     ApprovalDecision,
     BridgeError,
     Done,
+    FollowUpKind,
     Impact,
     PlanChange,
     ProcurementAction,
@@ -242,6 +243,19 @@ def test_the_pm_can_reject_a_card_nobody_can_approve(
     done = s.bridge.decide(PM, "B-NOAPP-REJ", decision(stuck, PM, "reject"))
     assert isinstance(done, Done) and done.status == "rejected"
     assert not s.procurement.executed
+
+
+@BRIDGES
+@pytest.mark.parametrize("qty", [8000, 1_000_000], ids=["fd-only", "no-tier"])
+def test_resume_finds_a_card_nobody_can_approve_for_the_pm(make: Make, qty: int) -> None:
+    """Review #27: since #25 the PM decides on such a card (card_deciders), so it waits for
+    the PM: RESUME_LATEST lists it. Nobody else is waited for."""
+    s = make([])
+    stuck = unapprovable(s, "B-NOAPP-RES", qty)
+    resume = s.bridge.follow_up(PM, None, FollowUpKind.RESUME_LATEST)
+    assert (resume.status, resume.case_id) == ("answered", "B-NOAPP-RES")
+    assert resume.pending == stuck
+    assert s.bridge.follow_up(FC, None, FollowUpKind.RESUME_LATEST).status == "no_case"
 
 
 @BRIDGES

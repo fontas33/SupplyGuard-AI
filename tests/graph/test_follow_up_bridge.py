@@ -126,18 +126,17 @@ def test_between_the_pm_and_the_fc_nothing_is_written_so_the_numbers_stand() -> 
 
 
 def test_after_the_execution_the_numbers_are_data_changed() -> None:
-    """Both approved, executed; the tables now hold what the MCP wrote: no numbers. The
-    reasons for a rejected supplier still come from the case state."""
+    """Both approved, executed; the tables now hold what the MCP wrote: no numbers, and no
+    'why rejected' built on today's catalog either (review #27)."""
     s = setup()
     card = to_card(s)
     for_fc = approve(s, card, PM)
     assert isinstance(for_fc, Approval)
     assert isinstance(approve(s, for_fc, FC), Done)
     write_like_the_mcp(s.rig.procurement, card.card.actions)
-    for kind in (FollowUpKind.WHAT_IF_CAP, FollowUpKind.PROTECT_TOP_CUSTOMERS):
+    for kind in ON_THE_CASE:  # WHY_REJECTED too since review #27 (today's catalog facts)
         answer = s.ask(PM, kind)
         assert (answer.status, answer.text) == ("data_changed", DATA_CHANGED)
-    assert s.ask(PM, FollowUpKind.WHY_REJECTED).status == "answered"
     assert s.ask(PM, FollowUpKind.RESUME_LATEST).status == "no_case"
 
 
@@ -285,6 +284,30 @@ def test_both_bridges_give_the_same_text(kind: FollowUpKind, user: UserContext) 
     card_on(graph)
     a, b = ask_on(fake, user, kind), ask_on(graph, user, kind)
     assert (a.status, a.text, a.what_if, a.cover) == (b.status, b.text, b.what_if, b.cover)
+    if kind is FollowUpKind.WHY_REJECTED:  # review #27: one function, the same reasons + ids
+        assert (a.rejected, a.evidence_ids) == (b.rejected, b.evidence_ids)
+
+
+@pytest.mark.parametrize("kind", ON_THE_CASE)
+def test_both_bridges_answer_data_changed_after_the_execution(kind: FollowUpKind) -> None:
+    """Review #27 (rule 120): the same function, so the same answer after an execution too."""
+    s = setup()
+    answers = []
+    for bridge in (FakeBridge(), s.bridge):
+        card = card_on(bridge)
+        for user in (PM, FC):
+            decision = ApprovalDecision(
+                decision="approve",
+                user_id=user.user_id,
+                role=user.role,
+                payload_hash=card.card.payload_hash,
+            )
+            bridge.decide(user, CASE, decision)
+        if bridge is s.bridge:  # the real tables change when the MCP writes
+            write_like_the_mcp(s.rig.procurement, card.card.actions)
+        answers.append(ask_on(bridge, PM, kind))
+    fake, graph = answers
+    assert (fake.status, fake.text) == (graph.status, graph.text) == ("data_changed", DATA_CHANGED)
 
 
 def test_fake_bridge_resume_between_approvals_and_after_execution() -> None:
@@ -301,9 +324,8 @@ def test_fake_bridge_resume_between_approvals_and_after_execution() -> None:
     assert ask_on(bridge, FC, FollowUpKind.WHAT_IF_CAP).status == "answered"
     fc_decision = decision.model_copy(update={"user_id": FC.user_id, "role": FC.role})
     assert isinstance(bridge.decide(FC, CASE, fc_decision), Done)
-    for kind in (FollowUpKind.WHAT_IF_CAP, FollowUpKind.PROTECT_TOP_CUSTOMERS):
+    for kind in ON_THE_CASE:
         assert ask_on(bridge, PM, kind).status == "data_changed"
-    assert ask_on(bridge, PM, FollowUpKind.WHY_REJECTED).status == "answered"
 
 
 @pytest.mark.parametrize("kind", KINDS)

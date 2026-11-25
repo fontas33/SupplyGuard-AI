@@ -67,10 +67,8 @@ from app.graph.errors import (
     model_unavailable,
 )
 from app.graph.follow_up import (
-    answer_protect,
+    answer_on_case,
     answer_resume,
-    answer_what_if_cap,
-    answer_why_rejected,
     case_view,
     check_arguments,
     waits_for_user,
@@ -432,13 +430,15 @@ class WorkflowBridge:
                 hint="try again in a moment; the case and its card are unchanged",
             ) from exc
         logger.info("bridge.follow_up: case %s, %s by %s", case_id, question.value, user.user_id)
-        if question is FollowUpKind.WHY_REJECTED:
-            assert supplier is not None  # check_arguments
-            return answer_why_rejected(view, data, supplier)
-        if question is FollowUpKind.WHAT_IF_CAP:
-            assert new_cap_eur is not None  # check_arguments
-            return answer_what_if_cap(view, data, new_cap_eur, self.read.policies, user)
-        return answer_protect(view, data, user)
+        return answer_on_case(
+            question,
+            view,
+            data,
+            supplier=supplier,
+            new_cap_eur=new_cap_eur,
+            policies=self.read.policies,
+            user=user,
+        )
 
     def _waiting_for(self, user: UserContext) -> list[tuple[CaseSummary, Waiting]]:
         """The visible cases that wait for THIS user now, read from the checkpoints (get_state
