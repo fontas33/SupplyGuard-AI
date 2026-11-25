@@ -16,7 +16,7 @@ from markers import needs_support_data
 
 from app.adapters.tools import fake_tools
 from app.config import checkpoint_serializer
-from app.contracts import Done
+from app.contracts import ActionResult, Done
 from app.graph import eval_adapter
 from app.graph.bridge import WorkflowBridge
 from app.graph.eval_adapter import EvalRunner
@@ -247,15 +247,71 @@ def test_restart_before_approval_executes_nothing(ev_id: str) -> None:
     assert out.executed_actions == []
 
 
-def test_restart_before_execute_retries_each_step_once() -> None:
+def stock(r: EvalRunner) -> list[Any]:
+    return r.bundle.procurement.get_inventory(component_id="MC-17")
+
+
+def test_restart_before_execute_executes_nothing() -> None:
+    """Review #27 (Anthi, kill -9: 4 rows in mcp_executions): the resume STOPS at the Retry.
+    No retry(), no write: 0 executions for the case, the same stock before and after."""
     r = runner()
+    before = stock(r)
     out = run(r, "EV-0088")
-    assert out.status == "completed"
-    keys = [a["idempotency_key"] for a in out.executed_actions]
-    assert keys and len(keys) == len(set(keys))
-    assert all(k.startswith("eval-t-EV-0088:") for k in keys)
-    assert all(a["operation"] for a in out.executed_actions)
-    assert r.bundle.procurement.calls == keys  # type: ignore[attr-defined]  # nothing ran before the kill
+    assert out.status == "awaiting_approval"  # a person decides: Retry, or not
+    assert out.executed_actions == []
+    assert out.approval_payload_hash == out.payload_hash_before_restart
+    assert r.bundle.procurement.calls == []  # type: ignore[attr-defined]  # never sent
+    assert stock(r) == before
+
+
+def test_a_second_before_execute_restart_finds_the_same_stock() -> None:
+    """EV-0088 then EV-0091: the second plan is the first one (same actions), nothing ran."""
+    r = runner()
+    first, second = run(r, "EV-0088"), run(r, "EV-0091")
+    cards = [
+        r.bridge(INPUTS[ev])
+        .graph.get_state({"configurable": {"thread_id": f"eval-t-{ev}"}})
+        .values["approval"]
+        for ev in ("EV-0088", "EV-0091")
+    ]
+    assert cards[0].actions == cards[1].actions
+    assert first.executed_actions == second.executed_actions == []
+    assert r.bundle.procurement.calls == []  # type: ignore[attr-defined]
+
+
+def test_executed_actions_come_from_the_procurement_log() -> None:
+    """What the procurement system recorded under the case's keys, and only those."""
+    r = runner()
+    log = r.bundle.procurement.executed  # type: ignore[attr-defined]
+    ok = ActionResult(op="create_purchase_order", idempotency_key="k", success=True, message="")
+    log["eval-t-EV-0088:h:0"] = ok
+    log["eval-t-EV-0089:h:0"] = ok
+    assert r._executed("eval-t-EV-0088") == [
+        {"operation": "create_purchase_order", "idempotency_key": "eval-t-EV-0088:h:0"}
+    ]
+
+
+def test_mcp_executions_reads_the_keys_of_the_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, tuple[str, ...]]] = []
+
+    class Conn:
+        def __enter__(self) -> Conn:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def execute(self, query: str, params: tuple[str, ...]) -> Conn:
+            seen.append((query, params))
+            return self
+
+        def fetchall(self) -> list[tuple[str, str]]:
+            return [("create_purchase_order", "eval-x-EV-0088:h:0")]
+
+    monkeypatch.setattr("app.config.get_pg_connection", Conn)
+    rows = eval_adapter.mcp_executions("eval-x-EV-0088")
+    assert rows == [{"operation": "create_purchase_order", "idempotency_key": "eval-x-EV-0088:h:0"}]
+    assert "mcp_executions" in seen[0][0] and seen[0][1] == ("eval-x-EV-0088:%",)
 
 
 def test_after_graph_query_reference_is_a_separate_case() -> None:
