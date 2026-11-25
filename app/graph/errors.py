@@ -18,6 +18,20 @@ A REFUSAL (ActionResult success=False) is not an exception at all: see refusal_r
 S3b: ONE MCP client, Platform's (it wraps the mcp/httpx errors itself): our own client and its
 ToolUnavailable are gone, and so are httpx.HTTPError and McpError here.
 
+MODEL_ERRORS: the model provider (Azure OpenAI chat or embeddings) did not answer NOW: a
+connection error (openai.APIConnectionError; it covers APITimeoutError and langchain_openai's
+OpenAIConnectionError / OpenAITimeoutError, all subclasses, checked in the installed versions),
+a rate limit (RateLimitError, 429) or a server error (InternalServerError, 5xx). Temporary, so
+NOT a bug: the case is NOT marked failed, it stays at its checkpoint and the user presses again
+(the bridge says so; start() with the same case_id, user and message continues it). Before
+S5-fix they fell into "stopped on a bug" (eval run 25/11, intake and investigate).
+AuthenticationError / NotFoundError / BadRequestError are NOT here: a wrong key, deployment or
+request = wrong configuration, like McpMisconfigured; pressing again would repeat it, so a bug.
+Not in TOOL_ERRORS on purpose: a TOOL_ERROR in execute is a Retry CARD (an approved plan), and
+before the card there is no plan to retry (contracts.Retry needs one; S5-fix choice A).
+The evidence agent has its own wider list (agent_evidence.AGENT_ERRORS: every openai.APIError
+falls back to deterministic evidence, because the case can go on without the agent).
+
 RISK_FEED_ERRORS: the risk feed is a READ, so its failure is not a Retry but "risk UNKNOWN"
 (never "no risk"): the server is down, it answered an error (the third-party service behind
 it is down), or an alert does not validate as RiskAlert. Anything else is a bug.
@@ -29,6 +43,7 @@ from collections.abc import Sequence
 
 import psycopg
 from neo4j.exceptions import ServiceUnavailable
+from openai import APIConnectionError, InternalServerError, RateLimitError
 from pydantic import ValidationError
 
 from app.contracts import ActionResult, BridgeError
@@ -39,6 +54,12 @@ TOOL_ERRORS: tuple[type[Exception], ...] = (
     psycopg.OperationalError,
     ServiceUnavailable,
     McpUnavailable,
+)
+
+MODEL_ERRORS: tuple[type[Exception], ...] = (
+    APIConnectionError,
+    RateLimitError,
+    InternalServerError,
 )
 
 
@@ -129,4 +150,14 @@ def internal_error(case_id: str, exc: BaseException) -> BridgeError:
         "marked failed. Nothing more runs in it.",
         hint="this is a bug, not a temporary error: Retry would repeat it. "
         "The server log has the details; open a new case after the fix",
+    )
+
+
+def model_unavailable(case_id: str, exc: BaseException) -> BridgeError:
+    """ONE text for a MODEL_ERROR: temporary, nothing lost, press again (same case)."""
+    return BridgeError(
+        f"case {case_id}: the model service (Azure OpenAI) did not answer "
+        f"({type(exc).__name__}). Nothing was lost and nothing was written.",
+        hint="this is temporary, not a bug: press again (send the same message) in a moment; "
+        "the case continues from where it stopped",
     )
