@@ -11,6 +11,7 @@ takes the logged-in user and checks can_see_case FIRST, before anything is read 
     get_pending(user, case_id)        -> Question | Approval | Retry | None   (after a restart)
     list_cases(user)                  -> [CaseSummary]  (CaseStore, filtered by can_see_case)
     explain(user, case_id)            -> Explanation    (from the trace, no LLM)
+    follow_up(user, case_id, kind)    -> FollowUpAnswer (EV-0082..0085: state + calc, no LLM)
 
 What leaves the bridge is filtered by the user's scope (app/graph/scope.py): the penalty
 exposure is None without finance-confidential. Security findings: the count only; the trace
@@ -23,6 +24,7 @@ import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import HumanMessage
@@ -44,6 +46,8 @@ from app.contracts import (
     DoneStatus,
     ExplainStatus,
     Explanation,
+    FollowUpAnswer,
+    FollowUpKind,
     Outcome,
     Question,
     Retry,
@@ -56,6 +60,16 @@ from app.contracts import (
 from app.graph.agent_evidence import NODE as EVIDENCE_NODE
 from app.graph.agent_evidence import skipped_on_resume
 from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
+from app.graph.follow_up import (
+    answer_protect,
+    answer_resume,
+    answer_what_if_cap,
+    answer_why_rejected,
+    case_view,
+    check_arguments,
+    waits_for_user,
+)
+from app.graph.plan import CaseReader
 from app.graph.routes import approval_complete
 from app.graph.scope import (
     PENALTY_HIDDEN,
@@ -174,9 +188,14 @@ class WorkflowBridge:
         graph: CompiledStateGraph[WorkflowState],
         store: CaseStore,
         simulated: Sequence[str] = (),
+        *,
+        read: CaseReader | None = None,
     ) -> None:
         self.graph = graph
         self.store = store
+        # The graph's reader (tools, no LLM): follow_up() recomputes with it. None = a bridge
+        # without tools (old tests): follow_up() on a case says so (BridgeError), never guesses.
+        self.read = read
         # One lock per case: two tabs on the same case never continue a cut run twice.
         self._case_locks: dict[str, threading.Lock] = {}
         self._case_locks_guard = threading.Lock()
@@ -221,7 +240,7 @@ class WorkflowBridge:
         if isinstance(tools.store, PostgresCaseStore):
             tools.store.setup()  # Platform's tables (IF NOT EXISTS, under a lock): safe each start
         graph = tools.compile(model=model, checkpointer=checkpointer, agent_model=agent_model)
-        return cls(graph, tools.store, simulated=tools.simulated_notice())
+        return cls(graph, tools.store, simulated=tools.simulated_notice(), read=tools.case_reader())
 
     # --- calls that move the graph ----------------------------------------------------------
 
@@ -364,6 +383,67 @@ class WorkflowBridge:
             steps=steps,
             text=explanation_text(steps, status, waiting_for, findings, hidden, self.simulated),
         )
+
+    def follow_up(
+        self,
+        user: UserContext,
+        case_id: str | None,
+        question: FollowUpKind,
+        *,
+        supplier: str | None = None,
+        new_cap_eur: Decimal | None = None,
+    ) -> FollowUpAnswer:
+        """Read-only follow-up (rule 102, app/graph/follow_up.py). Reads the checkpoint with
+        graph.get_state only: never invoke/stream/update_state, so no new checkpoint, no new
+        card or hash and no model call, even while a card waits (for this user or another
+        role). The calc reads the tools again through the graph's own CaseReader."""
+        check_arguments(question, case_id, supplier, new_cap_eur)
+        if question is FollowUpKind.RESUME_LATEST:
+            return answer_resume(self._waiting_for(user))
+        assert case_id is not None  # check_arguments: every other kind needs one
+        snapshot = self._visible(user, case_id)  # access FIRST, before anything is read
+        view = case_view(case_id, snapshot.values)
+        if self.read is None:
+            raise BridgeError(
+                "this bridge has no case reader, so it cannot recompute a follow-up.",
+                hint="build it with WorkflowBridge.real() or pass read=tools.case_reader()",
+            )
+        try:
+            data = self.read(view.case, view.card.committed_eur)
+        except TOOL_ERRORS as exc:  # a service down: say so, never an answer from old numbers
+            logger.warning("follow-up: case %s, data unavailable: %s", case_id, type(exc).__name__)
+            raise BridgeError(
+                "The data services did not answer, so I cannot recompute right now.",
+                hint="try again in a moment; the case and its card are unchanged",
+            ) from exc
+        logger.info("bridge.follow_up: case %s, %s by %s", case_id, question.value, user.user_id)
+        if question is FollowUpKind.WHY_REJECTED:
+            assert supplier is not None  # check_arguments
+            return answer_why_rejected(view, data, supplier)
+        if question is FollowUpKind.WHAT_IF_CAP:
+            assert new_cap_eur is not None  # check_arguments
+            return answer_what_if_cap(view, data, new_cap_eur, self.read.policies, user)
+        return answer_protect(view, data, user)
+
+    def _waiting_for(self, user: UserContext) -> list[tuple[CaseSummary, Waiting]]:
+        """The visible cases that wait for THIS user now, read from the checkpoints (get_state
+        only: a case cut mid-run is listed as it is, get_pending continues it)."""
+        found: list[tuple[CaseSummary, Waiting]] = []
+        for summary in self.store.list_cases(user):
+            if summary.waiting_for is None:
+                continue
+            snapshot = self.graph.get_state(_config(summary.case_id))
+            owner: UserContext | None = snapshot.values.get("user")
+            if owner is None or not can_see_case(user, owner.user_id):
+                continue
+            try:
+                pending = self._pending(user, summary.case_id, snapshot)
+            except BridgeError:
+                logger.exception("follow-up: case %s has an unreadable wait", summary.case_id)
+                continue
+            if pending is not None and waits_for_user(user, owner.user_id, pending):
+                found.append((summary, pending))
+        return found
 
     # --- helpers ----------------------------------------------------------------------------
 

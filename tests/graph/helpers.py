@@ -32,6 +32,7 @@ from app.fakes import (
     FakeUpstreamRegions,
     fake_extract_model,
 )
+from app.graph.plan import CaseReader
 from app.graph.policies import load_policies
 from app.graph.state import WorkflowState
 from app.graph.workflow import build_graph
@@ -71,6 +72,17 @@ class Rig:
             agent_model=agent_model,
         )
         return self.compiled
+
+    def reader(self) -> CaseReader:
+        """The graph's CaseReader over these fakes (what WorkflowBridge.real() passes)."""
+        return CaseReader(
+            self.procurement,
+            self.inventory,
+            self.graph_tools,
+            self.risk,
+            self.regions,
+            load_policies(),
+        )
 
     @property
     def app(self) -> CompiledStateGraph[WorkflowState]:
