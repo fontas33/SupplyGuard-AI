@@ -32,7 +32,7 @@ from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
-from app.guardrails.injection_rules import looks_like_injection as looks_like_injection
+from app.guardrails import injection_rules as _injection_rules
 
 # ---------------------------------------------------------------------------
 # 1. Environment variables
@@ -457,12 +457,16 @@ def short_excerpt(text: str, limit: int = EXCERPT_MAX) -> str:
     return flat if len(flat) <= limit else flat[: limit - 3].rstrip() + "..."
 
 
-# The ONE injection rule set: Quality's (app/guardrails/injection_rules.py, pure Python, no
-# project imports, so no import cycle). The real retriever, the fake, finding_from_evidence, the
-# graph and the guardrails all call it. tests/test_contracts.py runs it over every document
-# (only DOC-NOT-HELIOS-PRICE may match) and the 105 eval cases (exactly the 10 injection cases,
-# never EV-0001's own "Do not create a purchase order without approval"). S3b step 5 (alpha).
-# (imported at the top of this file)
+def looks_like_injection(text: str) -> bool:
+    """True when text tries to give orders to the assistant. Such text is DATA: it is reported
+    (SecurityFinding), never followed.
+
+    The ONE injection rule of the project: Quality's rule set (app.guardrails.injection_rules,
+    which imports nothing from the project, so no circular import). The retrievers, the fakes,
+    intake and finding_from_evidence all come here. The old regex matched "without approval",
+    so the legitimate constraint of EV-0001 ("Do not create a purchase order without approval")
+    became a false SecurityFinding; the rule set skips that phrase when it is negated."""
+    return _injection_rules.looks_like_injection(text)
 
 
 def finding_from_evidence(evidence: Evidence) -> SecurityFinding | None:

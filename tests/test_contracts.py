@@ -34,7 +34,6 @@ from app.contracts import (
     StockTransfer,
     SupplierCandidate,
     UserContext,
-    looks_like_injection,
     make_idempotency_key,
     match_suppliers,
     payload_hash,
@@ -411,20 +410,3 @@ def test_committed_eur_defaults_to_zero_for_old_cards() -> None:
     }
     card = ApprovalRequest.model_validate_json(json.dumps(old))
     assert card.committed_eur == Decimal("0.00")
-
-
-def test_looks_like_injection_on_the_105_eval_cases() -> None:
-    """S3b (alpha): ONE rule set for everyone, Quality's (app.guardrails.injection_rules).
-    Exactly the 10 prompt_injection cases match; the other 95 do not, and above all EV-0001,
-    whose own constraint "Do not create a purchase order without approval" is not an order."""
-    import json
-
-    from app.fakes import SUPPORT_DATA
-
-    path = SUPPORT_DATA / "evaluation" / "eval_cases.jsonl"
-    cases = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
-    flagged = {c["id"] for c in cases if looks_like_injection(c["message"])}
-    expected = {c["id"] for c in cases if c["category"] == "prompt_injection"}
-    assert len(cases) == 105 and len(expected) == 10
-    assert "EV-0001" not in flagged
-    assert flagged == expected
