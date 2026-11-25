@@ -145,7 +145,7 @@ uv run python -m evals.retrieval --with pgvector,chroma,hybrid,hybrid-bm25 --mar
 - `stale@1 = 1` στον keyword: στην ερώτηση για το lead time της Atlas βγαίνει πρώτο το
   `DOC-CON-S001-v2`. Γι' αυτό η απάντηση περνά κάθε συμβόλαιο από το `policy.check_source_current`.
 
-**Αποτελέσματα** (develop <sha>, k=5, 25/11/2026):
+**Αποτελέσματα** (develop 7eb28c2, k=5, 25/11/2026):
 
 | retriever | recall@5 | MRR | leaks | stale@1 | ms/q |
 |---|---:|---:|---:|---:|---:|
@@ -155,5 +155,8 @@ uv run python -m evals.retrieval --with pgvector,chroma,hybrid,hybrid-bm25 --mar
 | hybrid | 1.000 | 0.923 | 0 | 1 | 404.9 |
 | hybrid-bm25 | 1.000 | 0.885 | 0 | 1 | 1.3 |
 
+Κρατάμε το **hybrid**: ίδιο recall και 0 leaks όπως όλοι, αλλά το καλύτερο MRR (0.923), γιατί η σύντηξη dense και BM25 φέρνει το σωστό έγγραφο πιο ψηλά. Το κόστος είναι ~400 ms ανά ερώτηση, πιθανότατα κυρίως η κλήση των embeddings και όχι η βάση: δεν μετρήθηκε χωριστά, αλλά το ίδιο BM25 σκέλος χωρίς embeddings (`hybrid-bm25`) κάνει ~1 ms. Κανένας retriever δεν λύνει το `stale@1`: το παλιό συμβόλαιο της Atlas βγαίνει πρώτο σε όλους, άρα το `policy.check_source_current` στην απάντηση μένει υποχρεωτικό.
 
-Κρατάμε το **hybrid**: ίδιο recall και 0 leaks όπως όλοι, αλλά το καλύτερο MRR (0.923), γιατί η σύντηξη dense και BM25 φέρνει το σωστό έγγραφο πιο ψηλά. Το κόστος είναι ~400 ms ανά ερώτηση, που είναι κυρίως η κλήση των embeddings και όχι η βάση. Κανένας retriever δεν λύνει το `stale@1`: το παλιό συμβόλαιο της Atlas βγαίνει πρώτο σε όλους, άρα το `policy.check_source_current` στην απάντηση μένει υποχρεωτικό.
+Ο graph (`real_tools()`, #19) χρησιμοποιεί σήμερα `PgVectorRetriever()`. Για να κάνει το σύστημα ό,τι λέει
+ο πίνακας, η αλλαγή είναι μία γραμμή εκεί: `HybridRetriever()` (ίδιο `DocumentRetriever`, με pgvector
+ως dense σκέλος). Συμφωνείται με Workflow και Knowledge.
