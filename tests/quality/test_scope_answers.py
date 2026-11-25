@@ -23,6 +23,7 @@ from app.contracts import (
     BridgeError,
     CaseSummary,
     Explanation,
+    FollowUpKind,
     Impact,
     TraceStep,
     UserContext,
@@ -299,3 +300,25 @@ def test_the_card_hash_survives_redaction() -> None:
     )
     after = bridge.decide(PM, "scope-4", approve)
     assert not (isinstance(after, Approval) and after.card.error)
+
+
+# --- follow_up (#27): the eighth method of the protocol ----------------------------------------
+
+
+@needs_support_data
+def test_a_follow_up_penalty_reaches_the_pm_hidden_even_if_the_first_defence_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The what-if answer quotes the penalty exposure for the FC. If app/graph/follow_up.py
+    let it through for the PM, the redaction of follow_up still withholds that line."""
+    bridge = FakeBridge()
+    bridge.start(PM, "scope-5", GOLDEN)
+    cap = Decimal(80000)
+    for_fc = bridge.follow_up(FC, "scope-5", FollowUpKind.WHAT_IF_CAP, new_cap_eur=cap).text
+    assert leaks_finance_confidential(for_fc)  # the real line matches the patterns
+    assert not leaks_finance_confidential(
+        bridge.follow_up(PM, "scope-5", FollowUpKind.WHAT_IF_CAP, new_cap_eur=cap).text
+    )
+    monkeypatch.setattr("app.graph.follow_up.can_see_penalty", lambda user: True)
+    leaked = bridge.follow_up(PM, "scope-5", FollowUpKind.WHAT_IF_CAP, new_cap_eur=cap).text
+    assert not leaks_finance_confidential(leaked) and WITHHELD in leaked
