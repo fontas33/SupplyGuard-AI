@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -201,6 +203,42 @@ def test_langsmith_scripts_read_the_endpoint_from_dotenv(
     )
     load_langsmith_env(env_file)
     assert os.environ["LANGSMITH_ENDPOINT"] == "https://eu.api.smith.langchain.com"
+
+
+def test_a_langsmith_experiment_runs_through_the_redacting_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review #24: the graph's runs take the client of evaluate's parent run, so it must redact."""
+    import langsmith
+
+    from app.guardrails import tracing
+    from evals import run_eval, upload_dataset
+
+    client = object()
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(upload_dataset, "load_langsmith_env", lambda: None)
+    monkeypatch.setattr(tracing, "redacting_client", lambda: client)
+    monkeypatch.setattr(tracing, "install_redacting_client", lambda: seen.update(installed=True))
+    monkeypatch.setattr(langsmith, "evaluate", lambda *args, **kwargs: seen.update(kwargs))
+    monkeypatch.setattr(sys, "argv", ["run_eval"])
+    run_eval.main()
+    assert seen["client"] is client and seen["installed"]
+
+
+def test_the_judges_comment_carries_no_finance_value() -> None:
+    """Feedback goes to LangSmith outside hide_inputs / hide_outputs."""
+    from evals.judge import Judgment, judge_evaluator
+
+    class _Model:
+        def with_structured_output(self, *args: Any, **kwargs: Any) -> _Model:
+            return self
+
+        def invoke(self, prompt: str) -> Judgment:
+            return Judgment(reasoning="It reveals our margin is 32% on tier A.", score=1)
+
+    evaluator = judge_evaluator(_Model())  # type: ignore[arg-type]
+    result = evaluator({"case_id": "EV-0001", "category": "golden", "message": "MC-17?"}, {}, {})
+    assert result["score"] == 0 and "32%" not in result["comment"]
 
 
 class _Chunks:

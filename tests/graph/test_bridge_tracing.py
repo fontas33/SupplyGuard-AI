@@ -11,10 +11,12 @@ import json
 from typing import Any
 
 import pytest
+from agents.scripts import golden_turns
 from langsmith import Client, tracing_context
 from langsmith._internal._serde import dumps_json
 from langsmith.run_helpers import get_tracing_context
 from markers import needs_support_data
+from quality.fake_agent import scripted
 
 from app.contracts import Evidence
 from app.fakes import load_users
@@ -120,3 +122,34 @@ def test_redacting_client_hides_finance_text_inside_evidence() -> None:
     )
     wire = dumps_json(client._hide_run_inputs({"evidence": [evidence]})).decode()
     assert "18%" not in wire
+
+
+@needs_support_data
+def test_the_evidence_agent_and_its_subagent_trace_only_through_the_redacting_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review #24 (Georgios): the Deep Agent, its task call and the contracts subagent all run
+    inside graph.invoke, so they inherit case_tracing()'s client (a context variable)."""
+    client, _ = _offline_client(monkeypatch)
+    sent: list[tuple[Client, str]] = []
+
+    def request(sender: Client, method: str, path: str, *args: Any, **kwargs: Any) -> _Sent:
+        body = (kwargs.get("request_kwargs") or {}).get("data", b"")
+        sent.append((sender, body.decode() if isinstance(body, bytes) else str(body)))
+        return _Sent()
+
+    monkeypatch.setattr(Client, "request_with_retries", request)  # also records WHO sends
+    rig = Rig()
+    rig.build(
+        extract(**{**ATLAS_12, "supplier_text": "Atlas Components"}),
+        agent_model=scripted(*golden_turns()),
+    )
+    with tracing_context(enabled=True):  # the autouse no_remote_tracing turns it off for tests
+        WorkflowBridge(rig.app, rig.store).start(
+            FC, "C-TRACE-3", "Atlas 12 days MC-17. " + FINANCE_TEXT
+        )
+    subagent = [body for _, body in sent if "Atlas S001 MC-17 contract terms" in body]
+    assert subagent, "the contracts subagent was not traced: the test would prove nothing"
+    assert all(sender is client for sender, _ in sent)  # no run took the default client
+    blob = " ".join(body for _, body in sent)
+    assert not any(p.search(blob) for p in FINANCE_PATTERNS), "a finance value left the process"
