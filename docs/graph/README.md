@@ -15,6 +15,10 @@
 
 **S3 (πραγματικά tools, Postgres, restart): κανένα νέο στιγμιότυπο.** Το σχήμα βγαίνει ίδιο με το
 `06-s2-final.mmd` (το ελέγξαμε με `draw_graph.mermaid()`). Άλλαξε ό,τι κρύβεται πίσω από τους
-κόμβους: πραγματικά tools μέσα από το `ToolBundle` (`app/adapters/`), Postgres checkpointer, case
-store σε δικούς μας πίνακες, «risk UNKNOWN» όταν πέφτει το feed, και ο investigate που ξανατρέχει
+κόμβους: πραγματικά tools μέσα από το `ToolBundle` (`app/adapters/`), Postgres checkpointer, το
+`PostgresCaseStore` του Platform για τις υποθέσεις και το audit (μετά την S3b), «risk UNKNOWN» όταν πέφτει το feed, και ο investigate που ξανατρέχει
 μετά από crash χωρίς διπλό case. Το restart το δείχνει το `scripts/restart_demo.py`, όχι ένα σχήμα.
+
+| Αρχείο | Τι άλλαξε |
+|---|---|
+| `07-s4-agents.mmd` | S4 Βήμα 4: νέος κόμβος `investigate_evidence` ανάμεσα σε investigate και options (investigate → investigate_evidence → options). Τρέχει τον Deep Agent των evidence (μόνο ανάγνωση, με subagent συμβολαίων). Προσθέτει validated evidence, conflicts λυμένα από κώδικα και findings· δεν αγγίζει νούμερα ούτε plan. Όταν ο agent αποτύχει (error του provider, όριο, άκυρη έξοδος), η υπόθεση συνεχίζει με τα deterministic evidence. Οι υπόλοιπες ακμές μένουν ίδιες με το `06`. |

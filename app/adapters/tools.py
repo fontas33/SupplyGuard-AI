@@ -85,10 +85,15 @@ class ToolBundle:
             )
 
     def compile(
-        self, *, model: BaseChatModel, checkpointer: Checkpointer
+        self,
+        *,
+        model: BaseChatModel,
+        checkpointer: Checkpointer,
+        agent_model: BaseChatModel | None = None,
     ) -> CompiledStateGraph[WorkflowState]:
         """THE one place a bundle becomes a graph (UI, restart demo, tests): fake -> real is
-        which bundle you pass here, nothing else changes."""
+        which bundle you pass here, nothing else changes. agent_model: the evidence Deep
+        Agent's model (None = agent off, deterministic evidence only)."""
         from app.graph.workflow import build_graph
 
         return build_graph(
@@ -102,6 +107,7 @@ class ToolBundle:
             store=self.store,
             model=model,
             checkpointer=checkpointer,
+            agent_model=agent_model,
         )
 
     def simulated_notice(self) -> list[str]:

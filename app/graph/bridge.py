@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +29,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot
+from langsmith import tracing_context
 
 from app.contracts import (
     Approval,
@@ -52,6 +53,8 @@ from app.contracts import (
     WaitingFor,
     can_see_case,
 )
+from app.graph.agent_evidence import NODE as EVIDENCE_NODE
+from app.graph.agent_evidence import skipped_on_resume
 from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
 from app.graph.routes import approval_complete
 from app.graph.scope import (
@@ -91,10 +94,17 @@ NEXT_STEP_HINT = {
 # Interface treats as read-only never calls a model (cost, latency, a second extraction). A run
 # cut at any other node is NOT continued there: intake calls the model (-> None + a log line, the
 # user sends the message again: a new case); execute / wait_retry are a Retry (the user decides).
-# S4: the Deep Agent node calls an LLM too, so it must stay OUT of this set (one place to edit).
+# S4: the Deep Agent node calls an LLM too, so it stays OUT of this set (one place to edit).
 NODES_WITHOUT_LLM: frozenset[str] = frozenset(
     {"clarify", "investigate", "options", "challenge", "approve", "report", "refuse"}
 )
+# LLM nodes get_pending may SKIP on resume: it writes this output in the node's place (no model
+# call) and goes on. Only for a node whose LLM adds nothing the card's numbers depend on (S4,
+# choice A: the evidence agent; without it the card has investigate's evidence, same hash).
+# intake is NOT here: without its extraction there is no case to continue.
+SKIPPED_ON_RESUME: dict[str, Callable[[], dict[str, Any]]] = {
+    EVIDENCE_NODE: lambda: {"trace": [skipped_on_resume()]},
+}
 CUT_IN_LLM_NODE = "stopped while the model read the message (at {nodes}); nothing else ran"
 # How the graph ended -> what the UI shows. blocked = no plan could pass the rules: nothing ran.
 DONE_STATUS: dict[str, DoneStatus] = {
@@ -104,6 +114,14 @@ DONE_STATUS: dict[str, DoneStatus] = {
     "blocked": "failed",
     "failed": "failed",
 }
+
+
+# LangSmith for every graph run of the app (UI and smoke), whatever .env says (review S4,
+# point 1, choice B). OFF until Quality's redact_trace also hides text inside Pydantic objects:
+# checked on langsmith 0.16.1, hide_inputs gets the RAW state (Evidence, Impact...) and
+# redact_trace keeps those as they are, so an Evidence excerpt with a margin would be uploaded.
+# When it is fixed: TRACING = {"client": redacting_client()} (tests/graph/test_bridge_tracing.py).
+TRACING: dict[str, Any] = {"enabled": False}
 
 
 def _config(case_id: str) -> RunnableConfig:
@@ -172,12 +190,17 @@ class WorkflowBridge:
         tools: ToolBundle | None = None,
         model: BaseChatModel | None = None,
         checkpointer: Checkpointer | None = None,
+        agent_model: BaseChatModel | None = None,
     ) -> WorkflowBridge:
         """The app's bridge: real_tools(), the Postgres checkpointer, get_chat_model().
 
         One per process. A restart = a new WorkflowBridge on the same Postgres: it reads the
         paused cases from the checkpoints. Tests pass a fake model (never a real LLM) and their
         own checkpointer; nothing here is called at import time.
+
+        agent_model (S4): the evidence Deep Agent's model. When the bridge makes the model
+        itself (model=None), the agents get the same get_chat_model(); a caller that passes its
+        own model and no agent_model gets the agent OFF (deterministic evidence only).
         """
         from app.adapters.tools import real_tools
 
@@ -187,6 +210,8 @@ class WorkflowBridge:
             from app.config import get_chat_model
 
             model = get_chat_model()
+            if agent_model is None:
+                agent_model = model
         if checkpointer is None:
             from app.config import get_checkpointer
 
@@ -195,7 +220,7 @@ class WorkflowBridge:
 
         if isinstance(tools.store, PostgresCaseStore):
             tools.store.setup()  # Platform's tables (IF NOT EXISTS, under a lock): safe each start
-        graph = tools.compile(model=model, checkpointer=checkpointer)
+        graph = tools.compile(model=model, checkpointer=checkpointer, agent_model=agent_model)
         return cls(graph, tools.store, simulated=tools.simulated_notice())
 
     # --- calls that move the graph ----------------------------------------------------------
@@ -274,7 +299,9 @@ class WorkflowBridge:
 
         After a restart: a run that was cut BEFORE any approval in a node WITHOUT an LLM
         (NODES_WITHOUT_LLM, e.g. inside investigate, after the graph query) is finished here
-        once, from its checkpoint, so the user gets the card without being asked again. Safe:
+        once, from its checkpoint, so the user gets the card without being asked again. A run
+        cut inside the evidence agent (SKIPPED_ON_RESUME) is finished too, WITHOUT the agent:
+        the trace says "evidence agent skipped on resume", the card has the same hash. Safe:
         before approval nothing is written outside the case store, and investigate does not
         create the case twice (S3 choice A). No model is ever called here: a run cut inside
         intake (the LLM) gives None and a log line; the user sends the message again.
@@ -302,6 +329,7 @@ class WorkflowBridge:
                 logger.warning(
                     "bridge: case %s was cut at %s; continuing it", case_id, snapshot.next
                 )
+                self._skip_llm_nodes(case_id, snapshot)
                 self._invoke(user, case_id, None, step="resume")  # a bug here: failed too (#15)
                 snapshot = self.graph.get_state(_config(case_id))
         return self._pending(user, case_id, snapshot)
@@ -353,7 +381,8 @@ class WorkflowBridge:
             # runs: a kill -9 there lost the "approved, go to execute" checkpoint and the case
             # was silently forgotten (S3b step 4, real SIGKILL). Costs one wait per step.
             config = trace_config(case_id, user_id=user.user_id, step=step)  # one thread per case
-            self.graph.invoke(payload, config, durability="sync")
+            with tracing_context(**TRACING):
+                self.graph.invoke(payload, config, durability="sync")
         except BridgeError:
             raise
         except TOOL_ERRORS:  # not from a node (execute catches them): the checkpointer is down
@@ -406,8 +435,16 @@ class WorkflowBridge:
 
     @staticmethod
     def _resumable(snapshot: StateSnapshot) -> bool:
-        """Every node the cut run would continue with runs without an LLM."""
-        return set(snapshot.next) <= NODES_WITHOUT_LLM
+        """Every node the cut run would continue with runs without an LLM (or is skipped)."""
+        return set(snapshot.next) <= NODES_WITHOUT_LLM | SKIPPED_ON_RESUME.keys()
+
+    def _skip_llm_nodes(self, case_id: str, snapshot: StateSnapshot) -> None:
+        """Write the skip output AS the LLM node (update_state(as_node=...)): LangGraph then
+        sees the node done and the run goes on with the next one (options). No model call."""
+        for node in snapshot.next:
+            if node in SKIPPED_ON_RESUME:
+                logger.warning("bridge: case %s: %s skipped on resume (no LLM)", case_id, node)
+                self.graph.update_state(_config(case_id), SKIPPED_ON_RESUME[node](), as_node=node)
 
     def _values(self, case_id: str) -> dict[str, Any]:
         values: dict[str, Any] = self.graph.get_state(_config(case_id)).values
