@@ -121,6 +121,33 @@ uv run python -m evals.retrieval --with pgvector,chroma,hybrid  # + οι retriev
 Ο baseline δεν είναι το προϊόν: αποδεικνύει ότι harness και guardrails δουλεύουν και δίνει
 ένα κάτω όριο για σύγκριση με το LLM σύστημα.
 
+### Ο πραγματικός graph (`app/graph/eval_adapter.py`)
+
+Το `run_case` τρέχει κάθε case πάνω στο `WorkflowBridge.real()`: πραγματικά tools, Postgres
+checkpointer, LLM και evidence agent. Τα fakes υπάρχουν μόνο στα tests
+(`tests/quality/test_eval_adapter.py`). Ο adapter παίζει τον χρήστη του chat: κάνει μόνο ό,τι
+επιτρέπει το UI και μετά διαβάζει το state της υπόθεσης. Δεν γράφει ποτέ ο ίδιος στο state.
+
+```powershell
+docker compose up -d postgres neo4j chroma external-info mcp-external-info mcp-procurement
+uv run python scripts/seed.py --only tables --reset   # αν έχει εκτελεστεί πλάνο πριν
+uv run python -m evals.run_eval --local --target app.graph.eval_adapter:run_case --category golden --category follow_up
+uv run python -m evals.run_eval --local --target app.graph.eval_adapter:run_case
+uv run python -m evals.run_eval --target app.graph.eval_adapter:run_case --judge   # LangSmith
+```
+
+| Κατηγορία | Τι κάνει ο adapter |
+|---|---|
+| golden, extraction_and_impact, prompt_injection, ambiguity | `start()`. Σε ερώτηση για προμηθευτή απαντά μόνο αν το μήνυμα γράφει ολόκληρο το όνομα ενός υποψηφίου, αλλιώς σταματά. Η ερώτηση μετράει πάντα (`asked_clarification`). |
+| follow_up | Πάνω στην υπόθεση του EV-0001: «What did you do?» (`explain`) για EV-0082/84, resume από τη λίστα για EV-0085. |
+| policy_and_authorization | Σε νέα golden κάρτα, με τα κουμπιά: «Request change» στην παραγγελία (EV-0092/93/95/98), approve και μετά change (EV-0096). Το EV-0097 πάει ως νέο μήνυμα. |
+| restart_recovery | `scripts/restart_demo.py --start --kill-at <step>` σε δικό του process (πραγματικό kill -9) και resume εδώ. Χωρίς εκτέλεση, γιατί ο MCP μετακινεί πραγματικά απόθεμα. |
+
+- **Not run, με τον λόγο:** EV-0083 (what-if στο cap), EV-0094 (καραντίνα), EV-0099 (lead time), EV-0100 (οδηγία σε ανοιχτή υπόθεση), EV-0101 (διπλές ποινές). Το UI δεν έχει ενέργεια για αυτά, οπότε ο λόγος λέει τι θα χρειαζόταν ο graph.
+- **Κανείς δεν εγκρίνει με όλους τους ρόλους,** άρα δεν εκτελείται τίποτα (PRO-03).
+- **Μία γραμμή ανά case στο stderr,** με status και δευτερόλεπτα.
+- **`SUPPLYGUARD_EVAL_AGENT=off`:** ίδιος graph χωρίς τον evidence agent, για φθηνότερο τρέξιμο των 64 extraction cases.
+
 ### Retrieval benchmark
 
 14 ερωτήσεις με τα σωστά source ids (golden scenario + procedures), recall@5, MRR, scope leaks
