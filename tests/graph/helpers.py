@@ -42,7 +42,9 @@ class Rig:
     )
     compiled: CompiledStateGraph[WorkflowState] | None = None
 
-    def build(self, model: BaseChatModel) -> CompiledStateGraph[WorkflowState]:
+    def build(
+        self, model: BaseChatModel, agent_model: BaseChatModel | None = None
+    ) -> CompiledStateGraph[WorkflowState]:
         self.compiled = build_graph(
             procurement=self.procurement,
             inventory=self.inventory,
@@ -54,6 +56,7 @@ class Rig:
             store=self.store,
             model=model,
             checkpointer=self.checkpointer,
+            agent_model=agent_model,
         )
         return self.compiled
 

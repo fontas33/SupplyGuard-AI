@@ -18,7 +18,15 @@ pytestmark = needs_support_data
 
 def test_the_mermaid_has_every_node() -> None:
     text = mermaid()
-    for node in ("intake", "clarify", "investigate", "options", "challenge", "approve"):
+    for node in (
+        "intake",
+        "clarify",
+        "investigate",
+        "investigate_evidence",
+        "options",
+        "challenge",
+        "approve",
+    ):
         assert node in text
     for node in ("execute", "report", "refuse"):
         assert node in text

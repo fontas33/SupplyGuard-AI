@@ -25,9 +25,10 @@ def route_after_clarify(state: WorkflowState) -> Literal["investigate", "refuse"
     return "investigate" if state.get("case") is not None else "refuse"
 
 
-def route_after_investigate(state: WorkflowState) -> Literal["options", "report"]:
-    """No impact (the data does not fit the case) = nothing to plan: the report says why."""
-    return "options" if state.get("impact") is not None else "report"
+def route_after_investigate(state: WorkflowState) -> Literal["investigate_evidence", "report"]:
+    """No impact (the data does not fit the case) = nothing to plan: the report says why.
+    Otherwise the evidence agent reads more sources first (S4), then options."""
+    return "investigate_evidence" if state.get("impact") is not None else "report"
 
 
 def route_after_options(state: WorkflowState) -> Literal["challenge", "report"]:
