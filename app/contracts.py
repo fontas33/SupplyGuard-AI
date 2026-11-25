@@ -966,6 +966,12 @@ class CaseStore(Protocol):
         """Only the cases the user may see (can_see_case), newest first."""
         ...
 
+    def save_card(self, card: ApprovalRequest) -> None:
+        """Store an approval card when it is shown (S3b, additive). Idempotent: the FIRST card
+        of a payload_hash wins, a later copy never replaces it. The procurement MCP executes
+        only actions of a stored card, approved by real roles (its "second key")."""
+        ...
+
 
 # ---------------------------------------------------------------------------
 # 10. UI bridge (Workflow provides, Interface calls). The UI never touches LangGraph.

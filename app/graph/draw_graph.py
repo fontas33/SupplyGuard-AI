@@ -24,6 +24,7 @@ from app.fakes import (
     FakeProcurement,
     FakeRetriever,
     FakeRiskFeed,
+    FakeUpstreamRegions,
     fake_extract_model,
 )
 from app.graph.workflow import build_graph
@@ -41,6 +42,7 @@ def mermaid() -> str:
         graph=FakeGraph(),
         retriever=FakeRetriever(),
         risk=FakeRiskFeed(),
+        regions=FakeUpstreamRegions(),
         memory=FakeCaseMemory(),
         store=FakeCaseStore(),
         model=fake_extract_model(kind="out_of_scope"),

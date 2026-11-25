@@ -12,6 +12,7 @@ from markers import needs_support_data
 
 from app.contracts import ActionResult, CreatePO, ProcurementAction, make_idempotency_key
 from app.graph.execution import ExecuteNode
+from app.guardrails.approval import NotApprovable
 from graph.helpers import Rig
 from graph.test_approve import FC, PM, answer, cfg, send, to_card
 
@@ -94,28 +95,35 @@ def test_double_retry_never_runs_a_step_twice() -> None:
     assert final["committed_eur"] == final["approval"].total_cost_eur  # added once
 
 
-def test_a_refused_step_is_a_retry_too() -> None:
+def test_a_refused_step_ends_failed_not_retry() -> None:
+    """S3b choice A: success=False (the procurement MCP refused: no approval, the cap, the
+    stock) is not a tool error. The case ends failed with the server's reason, no Retry card,
+    and nothing after the refused step runs."""
     rig = Rig()
     real = rig.procurement.execute
-    refused = [True]
 
-    def once_refused(action: ProcurementAction, **kw: Any) -> ActionResult:
-        if refused and kw["idempotency_key"].endswith(":1"):
-            refused.pop()
+    def refuse_step_1(action: ProcurementAction, **kw: Any) -> ActionResult:
+        if kw["idempotency_key"].endswith(":1"):
             return ActionResult(
                 op=action.op,
                 idempotency_key=kw["idempotency_key"],
                 success=False,
-                message="supplier portal refused",
+                message="waiting for approval by finance_controller",
             )
         return real(action, **kw)
 
-    rig.procurement.execute = once_refused  # type: ignore[method-assign]
+    rig.procurement.execute = refuse_step_1  # type: ignore[method-assign]
     _, out = approved(rig, "E-NO")
-    pause = retry_pause(out)
-    assert pause is not None and "supplier portal refused" in pause["error"]
+    assert retry_pause(out) is None  # no Retry card
+    assert rig.app.get_state(cfg("E-NO")).next == ()  # the graph is at END
+    assert out["ending"] == "failed" and out["execution_error"] is None
+    assert "step 2" in out["ending_reason"] and "finance_controller" in out["ending_reason"]
+    assert "Not a Retry" in out["ending_reason"]
+    assert [r.success for r in out["results"]] == [True, False]  # step 3+ never called
+    assert len(rig.procurement.calls) == 1  # step 1 only: step 2 refused, 3+ never called
+    assert rig.store.cases["E-NO"].status == "failed"
     assert [e.event for e in rig.store.audit if e.event == "action_failed"] == ["action_failed"]
-    assert retry(rig, "E-NO")["ending"] == "executed"
+    assert "committed_eur" not in out or out["committed_eur"] == Decimal("0")
 
 
 @pytest.mark.parametrize("bug", [TypeError("bad arg"), KeyError("qty")])
@@ -142,3 +150,49 @@ def test_execute_refuses_without_a_complete_approval() -> None:
     node = ExecuteNode(Rig().procurement, Rig().store)
     with pytest.raises(ValueError, match="without a complete approval"):
         node({"approval": None, "committed_eur": Decimal("0")}, "E-NONE")
+
+
+def test_the_real_decisions_of_this_card_are_kept_for_the_last_gate() -> None:
+    """S3b (gamma, choice A): the state keeps each ApprovalDecision exactly as given (login
+    role, this card's hash), so authorize_execution re-checks what really happened."""
+    rig = Rig()
+    card_hash, out = approved(rig, "E-DEC")
+    decisions = rig.app.get_state(cfg("E-DEC")).values["decisions"]
+    assert [(d.user_id, d.role.value) for d in decisions] == [
+        (PM.user_id, PM.role.value),
+        (FC.user_id, FC.role.value),
+    ]
+    assert {d.payload_hash for d in decisions} == {card_hash}
+    assert out["ending"] == "executed"  # the gate let the graph's own card through
+
+
+def test_an_approval_without_its_decision_is_blocked_before_any_write() -> None:
+    """approvers says 'complete' but the PM decision is gone: the last gate stops it. Nothing
+    is sent, the case ends blocked, and there is no Retry card (the same plan would stop again)."""
+    rig = Rig()
+    card = to_card(rig, "E-GATE")
+    after_pm, _ = send(rig, "E-GATE", answer(card, PM))
+    assert after_pm is not None
+    rig.app.update_state(cfg("E-GATE"), {"decisions": []})  # the PM decision is lost
+    out: dict[str, Any] = rig.app.invoke(Command(resume=answer(after_pm, FC)), cfg("E-GATE"))
+    assert retry_pause(out) is None and rig.app.get_state(cfg("E-GATE")).next == ()
+    assert out["ending"] == "blocked" and out["execution_error"] is None
+    assert "ApprovalRequired" in out["ending_reason"] and "Not a Retry" in out["ending_reason"]
+    assert rig.procurement.calls == [] and rig.procurement.executed == {}
+    assert rig.store.cases["E-GATE"].status == "failed"
+    assert any("last gate" in e.detail for e in rig.store.audit if e.event == "action_failed")
+
+
+def test_a_policy_that_fails_now_is_blocked_not_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Between the approval and the write a policy fails (a certificate expired, the cap
+    changed): NotApprovable from the last gate = blocked, nothing sent, no Retry."""
+
+    def gate(*args: Any, **kwargs: Any) -> list[Any]:
+        raise NotApprovable([], "S004 certificate expired since the approval")
+
+    monkeypatch.setattr("app.graph.execution.authorize_execution", gate)
+    rig = Rig()
+    _, out = approved(rig, "E-NOW")
+    assert retry_pause(out) is None
+    assert out["ending"] == "blocked" and "certificate expired" in out["ending_reason"]
+    assert rig.procurement.calls == []

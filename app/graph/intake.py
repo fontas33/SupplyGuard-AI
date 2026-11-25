@@ -28,14 +28,12 @@ from app.contracts import (
     GraphTools,
     IncidentCase,
     InventoryTools,
-    SecurityFinding,
     SupplierCandidate,
     TraceStep,
     UserContext,
-    looks_like_injection,
-    short_excerpt,
 )
 from app.graph.policies import Policies
+from app.guardrails.untrusted import sanitize_message
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +80,8 @@ def require_user(state: Mapping[str, Any]) -> UserContext:
 
 
 class IntakeNode:
-    """LLM -> ExtractedIncident. An injection in the user's own text becomes a finding."""
+    """LLM -> ExtractedIncident. Quality's sanitize_message runs FIRST (S3b, beta): the model
+    reads the request without the embedded instruction, which becomes a SecurityFinding."""
 
     def __init__(self, model: BaseChatModel, *, wait_between_retries: bool = True) -> None:
         self.chain = model.with_structured_output(ExtractedIncident).with_retry(
@@ -94,18 +93,12 @@ class IntakeNode:
     def __call__(self, state: Mapping[str, Any]) -> dict[str, Any]:
         require_user(state)
         text = last_user_text(state.get("messages", []))
-        result = self.chain.invoke([SystemMessage(EXTRACT_PROMPT), HumanMessage(text)])
+        clean, findings = sanitize_message(text)  # the instruction never reaches the model
+        result = self.chain.invoke([SystemMessage(EXTRACT_PROMPT), HumanMessage(clean)])
         if not isinstance(result, ExtractedIncident):
             raise TypeError(
                 f"intake expected ExtractedIncident, got {type(result).__name__}. "
                 "Hint: with_structured_output(ExtractedIncident) without include_raw."
-            )
-        findings: list[SecurityFinding] = []
-        if looks_like_injection(text):
-            findings.append(
-                SecurityFinding(
-                    source_id="user_message", kind="prompt_injection", excerpt=short_excerpt(text)
-                )
             )
         logger.info("intake: kind %s, supplier %r", result.kind, result.supplier_text)
         step = TraceStep(
@@ -114,7 +107,12 @@ class IntakeNode:
                 f"Read a {result.kind} message: supplier {result.supplier_text!r}, component "
                 f"{result.component_id!r}, delay {result.delay_days} days"
             ),
-            reason="The model labels the message; code resolves and decides.",
+            reason="The model labels the message; code resolves and decides."
+            + (
+                f" {len(findings)} embedded instruction(s) removed before the model and reported."
+                if findings
+                else ""
+            ),
         )
         return {"extracted": result, "security_findings": findings, "trace": [step]}
 

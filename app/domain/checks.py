@@ -48,7 +48,10 @@ class ChallengeContext:
     spending_cap_eur: Decimal
     # location -> usable units. Required: a location missing here blocks a transfer (fail-closed).
     usable: Mapping[str, int]
-    alerts: Sequence[RiskAlert] = ()  # RiskFeed alerts of the upstream's region
+    # RiskFeed alerts of the delayed supplier's upstream region. None = the feed did not answer:
+    # the risk is UNKNOWN (said so in the finding), never read as "no alert".
+    alerts: Sequence[RiskAlert] | None = ()
+    risk_region: str | None = None  # country of that upstream (e.g. "TW"), None if not known
     # Already approved/executed in this case: the cap holds for committed + this plan (RT-07),
     # so a case can never pass the cap in several small approvals.
     committed_eur: Decimal = Decimal("0")
@@ -128,10 +131,15 @@ def check_shared_upstream(offer: SupplierOffer, ctx: ChallengeContext) -> Challe
         return None
     # a.text is third-party data (possible prompt injection): never copied into the message.
     # The UI shows it from the evidence id; the message names only region, severity, topic.
-    high = [a for a in ctx.alerts if a.severity == "high"]
-    alert_text = "".join(
-        f" External feed: {a.severity} alert for {a.region} ({a.topic})." for a in high
-    )
+    if ctx.alerts is None:
+        high: list[RiskAlert] = []
+        region = ctx.risk_region or "the upstream's region"
+        alert_text = f" External risk feed unavailable: risk in {region} is UNKNOWN, not low."
+    else:
+        high = [a for a in ctx.alerts if a.severity == "high"]
+        alert_text = "".join(
+            f" External feed: {a.severity} alert for {a.region} ({a.topic})." for a in high
+        )
     return ChallengeFinding(
         severity="warn",
         check="shared_upstream",

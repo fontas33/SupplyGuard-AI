@@ -18,6 +18,7 @@ from app.fakes import (
     FakeProcurement,
     FakeRetriever,
     FakeRiskFeed,
+    FakeUpstreamRegions,
     fake_extract_model,
 )
 from app.graph.state import WorkflowState
@@ -33,6 +34,7 @@ class Rig:
     graph_tools: FakeGraph = field(default_factory=FakeGraph)
     retriever: FakeRetriever = field(default_factory=FakeRetriever)
     risk: FakeRiskFeed = field(default_factory=FakeRiskFeed)
+    regions: FakeUpstreamRegions = field(default_factory=FakeUpstreamRegions)
     memory: FakeCaseMemory = field(default_factory=FakeCaseMemory)
     store: FakeCaseStore = field(default_factory=FakeCaseStore)
     checkpointer: InMemorySaver = field(
@@ -47,6 +49,7 @@ class Rig:
             graph=self.graph_tools,
             retriever=self.retriever,
             risk=self.risk,
+            regions=self.regions,
             memory=self.memory,
             store=self.store,
             model=model,

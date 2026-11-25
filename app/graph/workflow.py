@@ -1,6 +1,7 @@
 """SupplyGuard incident workflow (LangGraph). Owner: Workflow.
 
     graph = build_graph(procurement=..., inventory=..., graph=..., retriever=..., risk=...,
+                        regions=...,
                         memory=..., store=..., model=..., checkpointer=InMemorySaver())
     graph.invoke({"messages": [HumanMessage(text)], "user": user},
                  {"configurable": {"thread_id": case_id}})
@@ -33,6 +34,7 @@ from app.contracts import (
     TraceStep,
 )
 from app.graph.approval import ApproveNode
+from app.graph.case_data import UpstreamRegions
 from app.graph.execution import ExecuteNode, WaitRetryNode
 from app.graph.intake import ClarifyNode, IntakeNode
 from app.graph.plan import CaseReader, ChallengeNode, InvestigateNode, OptionsNode
@@ -80,6 +82,7 @@ class Workflow:
     graph: GraphTools
     retriever: DocumentRetriever
     risk: RiskFeed
+    regions: UpstreamRegions
     memory: CaseMemory
     store: CaseStore
     model: BaseChatModel
@@ -88,7 +91,9 @@ class Workflow:
     def __post_init__(self) -> None:
         self._intake = IntakeNode(self.model)
         self._clarify = ClarifyNode(self.inventory, self.graph, self.policies)
-        read = CaseReader(self.procurement, self.inventory, self.graph, self.risk, self.policies)
+        read = CaseReader(
+            self.procurement, self.inventory, self.graph, self.risk, self.regions, self.policies
+        )
         self._investigate = InvestigateNode(read, self.retriever, self.memory, self.store)
         self._options = OptionsNode(read, self.store)
         self._challenge = ChallengeNode(read, self.store, self.policies)
@@ -161,6 +166,7 @@ def build_graph(
     graph: GraphTools,
     retriever: DocumentRetriever,
     risk: RiskFeed,
+    regions: UpstreamRegions,
     memory: CaseMemory,
     store: CaseStore,
     model: BaseChatModel,
@@ -173,6 +179,7 @@ def build_graph(
         graph=graph,
         retriever=retriever,
         risk=risk,
+        regions=regions,
         memory=memory,
         store=store,
         model=model,
