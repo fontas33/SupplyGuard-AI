@@ -25,6 +25,7 @@ from app.contracts import (
     AuditEvent,
     CaseStore,
     ProcurementAction,
+    Role,
     TraceStep,
     UserContext,
 )
@@ -40,6 +41,23 @@ class ApprovalAnswer(BaseModel):
     decision: ApprovalDecision
 
 
+BLOCKED_CARD_DECIDERS: tuple[Role, ...] = (Role.PROCUREMENT_MANAGER,)
+"""Who may decide on a card with NO required_roles, and only reject / change it.
+
+A change can push the cost above every approval tier (e.g. qty 1,000,000): check_plan then
+gives required_roles=[] and an "approval_tier" block. Nobody may approve such a card, but
+someone must be able to close it (reject) or fix it (change), or the case waits forever.
+The procurement manager owns the procurement plan (PRO-03: first approver up to EUR 75,000),
+so the PM decides.
+Approve stays impossible: the block finding refuses it, and so does the empty role list.
+"""
+
+
+def card_deciders(card: ApprovalRequest) -> list[Role]:
+    """The roles that may reject or change this card: its own roles, or the PM if it has none."""
+    return list(card.required_roles) or list(BLOCKED_CARD_DECIDERS)
+
+
 def expected_role_index(card: ApprovalRequest) -> int:
     return len(card.approvals_so_far)
 
@@ -52,7 +70,7 @@ def check_answer(
     Order: valid shape, same hash, decision from the login, then the role rules.
     approve: only the next role in required_roles, never twice by the same user, never on a
     plan with a blocking finding. reject / change: any role of the card (so a card waiting for
-    a role nobody has can still be rejected).
+    a role nobody has can still be rejected); a card with no roles: BLOCKED_CARD_DECIDERS.
     """
     try:
         answer = ApprovalAnswer.model_validate(raw)
@@ -64,8 +82,9 @@ def check_answer(
         return f"This card changed (now {card.payload_hash[:12]}): decide on the current plan."
     if decision.user_id != login.user_id or decision.role != login.role:
         return "The decision must come from the logged-in user (user_id and role of the login)."
-    if login.role not in card.required_roles:
-        roles = ", ".join(r.value for r in card.required_roles) or "nobody"
+    deciders = card_deciders(card)
+    if login.role not in deciders:
+        roles = ", ".join(r.value for r in deciders)
         return f"{login.role.value} cannot decide on this card (roles: {roles})."
     if decision.decision == "reject":
         return answer, None
