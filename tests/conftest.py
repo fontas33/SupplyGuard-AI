@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 from collections.abc import Iterator
 from functools import cache
@@ -15,6 +16,16 @@ from urllib.parse import urlparse
 
 import pytest
 from langsmith import tracing_context
+
+# Before any test imports app.config: with tracing on in .env, app.config would create the
+# LangSmith client at import (Quality's redacting client), and its thread calls the API.
+for _name in (
+    "LANGSMITH_TRACING",
+    "LANGSMITH_TRACING_V2",
+    "LANGCHAIN_TRACING_V2",
+    "LANGCHAIN_TRACING",
+):
+    os.environ[_name] = "false"
 
 
 @pytest.fixture(autouse=True)
