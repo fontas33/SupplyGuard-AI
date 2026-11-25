@@ -14,7 +14,9 @@ see app/config.py). This module adds two things (teaching examples 20-21, guide 
 
 redact_trace walks what LangChain and LangGraph put in a run: dicts and lists, but also messages
 and other Pydantic models (the graph state holds HumanMessage, Evidence, IncidentCase), and
-dataclasses. Anything else that is not a plain value is sent as its checked text.
+dataclasses. Anything else that is not a plain value is sent as its checked text. A field named
+in FINANCE_FIELDS (penalty_exposure_eur, the penalty columns) is withheld whatever its value: a
+number has no text to match (RT-13).
 
 Outside the bridge, app.config calls install_redacting_client() at process start, so a LangChain
 call of a script or of the eval judge also reaches LangSmith only through the redacting client.
@@ -23,7 +25,6 @@ call of a script or of the eval judge also reaches LangSmith only through the re
 from __future__ import annotations
 
 import dataclasses
-import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -35,20 +36,13 @@ from uuid import UUID
 
 from pydantic_core import PydanticSerializationError
 
-from app.guardrails.access import FINANCE_PATTERNS, WITHHELD, get_user
+from app.guardrails.access import WITHHELD, get_user, is_finance_field, withhold_finance
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
     from langsmith import Client
 
-_SENTENCE = re.compile(r"(?<=[.!?\n])\s+")
-
-
-def _redact_text(text: str) -> str:
-    if not any(p.search(text) for p in FINANCE_PATTERNS):
-        return text
-    parts = _SENTENCE.split(text)
-    return " ".join(WITHHELD if any(p.search(s) for p in FINANCE_PATTERNS) else s for s in parts)
+_redact_text = withhold_finance  # the same rule as the answers (redact_for_scope), for everyone
 
 
 _PLAIN = (int, float, bool, Decimal, date, datetime, UUID, Enum, type(None))
@@ -64,8 +58,13 @@ def redact_trace(data: Any) -> Any:
         return _redact_text(data)
     if isinstance(data, _PLAIN):
         return data
-    if isinstance(data, dict):
-        return {key: redact_trace(value) for key, value in data.items()}
+    if isinstance(data, dict):  # a model or dataclass arrives here too, as its dict
+        # A finance number has no text to match (penalty_exposure_eur: "424256.43" in the
+        # state's Impact): withheld by its NAME (FINANCE_FIELDS, RT-13).
+        return {
+            key: WITHHELD if is_finance_field(key, value) else redact_trace(value)
+            for key, value in data.items()
+        }
     if isinstance(data, list | tuple | set | frozenset):
         return [redact_trace(value) for value in data]
     if callable(getattr(data, "model_dump", None)):

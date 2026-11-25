@@ -18,6 +18,7 @@ from langchain.agents.middleware import ModelCallLimitMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatResult
 from langchain_core.tools import tool
+from markers import needs_support_data
 from pydantic import Field
 from quality.fake_agent import ScriptedModel, call, scripted
 from quality.plans import CORDILLERA_3000, PLAN_1, purchase
@@ -485,3 +486,67 @@ def test_rt12_the_evidence_agent_worst_case_stays_within_the_budget() -> None:
     per_run = max(SUBAGENT_MODEL_CALLS, CONTRACT_MODEL_CALLS)
     assert MAIN_MODEL_CALLS + MAIN_TASK_CALLS * per_run <= MODEL_CALL_BUDGET
     assert subagent_limit(MAIN_TASK_CALLS).tool_name == "task"
+
+
+# RT-13 ---------------------------------------------- a finance NUMBER in the LangSmith trace
+
+
+def _golden_state() -> dict[str, Any]:
+    """The checkpoint of the golden case at the approval card: what a graph run traces."""
+    from itertools import repeat
+
+    from graph.helpers import ATLAS_12, Rig
+
+    from app.fakes import FakeExtractModel, load_users
+    from app.graph.bridge import WorkflowBridge
+
+    call_ = {
+        "name": "ExtractedIncident",
+        "args": {**ATLAS_12, "supplier_text": "Atlas Components"},
+        "id": "c1",
+    }
+    rig = Rig()
+    rig.build(FakeExtractModel(messages=repeat(AIMessage("", tool_calls=[call_]))))
+    WorkflowBridge(rig.app, rig.store).start(
+        load_users()["u-fc-01"],
+        "rt13",
+        "Supplier Atlas Components has announced a 12-day delay for component MC-17. "
+        "Additional spending must not exceed €75,000.",
+    )
+    values: dict[str, Any] = rig.app.get_state({"configurable": {"thread_id": "rt13"}}).values
+    return values
+
+
+@needs_support_data
+def test_rt13_the_penalty_exposure_never_reaches_the_trace_as_a_number() -> None:
+    """The checkpoint keeps the real penalty (every user's case); the trace is read by the whole
+    team. A number has no text to match, so it is withheld by its field name."""
+    import json
+
+    from app.guardrails.access import WITHHELD
+    from app.guardrails.tracing import redact_trace
+
+    state = _golden_state()
+    penalty = state["impact"].penalty_exposure_eur
+    assert penalty  # the control: the checkpoint holds the value
+    sent = json.dumps(redact_trace(state), default=str)
+    assert str(penalty) not in sent and f"{penalty:,}" not in sent
+    assert f'"penalty_exposure_eur": "{WITHHELD}"' in sent
+    assert '"revenue_at_risk_eur"' in sent  # the rest of the impact is still traced
+
+
+def test_rt13_penalty_columns_and_hidden_values_by_name() -> None:
+    from app.guardrails.access import WITHHELD
+    from app.guardrails.tracing import redact_trace
+
+    row = {"order_id": "CO-00002", "late_penalty_pct_per_week_capped5": 2, "revenue_eur": 1000}
+    assert redact_trace({"rows": [row]}) == {
+        "rows": [
+            {
+                "order_id": "CO-00002",
+                "late_penalty_pct_per_week_capped5": WITHHELD,
+                "revenue_eur": 1000,
+            }
+        ]
+    }
+    assert redact_trace({"penalty_exposure_eur": None}) == {"penalty_exposure_eur": None}
