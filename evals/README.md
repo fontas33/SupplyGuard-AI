@@ -78,6 +78,7 @@ uv run python -m evals.upload_dataset                         # dataset "supplyg
 uv run python -m evals.run_eval                               # experiment στο LangSmith
 uv run python -m evals.run_eval --target app.graph.eval_adapter:run_case --judge
 uv run python -m evals.retrieval                              # retrieval benchmark
+uv run python -m evals.retrieval --with pgvector,chroma,hybrid  # + οι retrievers του Knowledge
 ```
 
 - **Dataset:** το `support-data/evaluation/eval_cases.jsonl` **αυτούσιο** (105 cases, 7 κατηγορίες).
@@ -123,7 +124,39 @@ uv run python -m evals.retrieval                              # retrieval benchm
 ### Retrieval benchmark
 
 14 ερωτήσεις με τα σωστά source ids (golden scenario + procedures), recall@5, MRR, scope leaks
-(πρέπει 0) και `stale@1` (το πρώτο αποτέλεσμα είναι superseded σύμβαση). Ο keyword (BM25)
-baseline: recall@5 1.000, MRR 0.885, leaks 0, stale@1 1 (το Atlas v2 βγαίνει πρώτο). Τα
-pgvector / Chroma / hybrid μπαίνουν στο `RETRIEVERS` όταν είναι έτοιμα· το hybrid με
-`reciprocal_rank_fusion`.
+(πρέπει 0), `stale@1` (το πρώτο αποτέλεσμα είναι superseded σύμβαση) και ms ανά ερώτηση.
+
+```powershell
+docker compose up -d postgres chroma
+uv run python scripts/seed.py --only documents          # θέλει τα Azure embedding keys στο .env
+uv run python -m evals.retrieval --with pgvector,chroma,hybrid,hybrid-bm25 --markdown
+```
+
+- Κάθε `DocumentRetriever` μετράει **ανά έγγραφο**: ζητά k × 4 chunks και κρατά το πρώτο chunk
+  κάθε εγγράφου. Αν λίγα έγγραφα γεμίσουν τα chunks, βγαίνουν λιγότερα από k έγγραφα, άρα το
+  recall@k μπορεί μόνο να πέσει, ποτέ να ανέβει.
+- Το `ms/q` δεν μετράει μία πρώτη κλήση (σύνδεση στη βάση, client των embeddings), ώστε pgvector
+  και Chroma να συγκρίνονται δίκαια.
+- Το **`hybrid-bm25`** είναι ο hybrid μόνο στο BM25 σκέλος του, χωρίς βάση. Βγάζει τα ίδια με τον
+  `keyword` baseline, γιατί και οι δύο είναι BM25 πάνω στα ίδια έγγραφα: δείχνει ότι το keyword
+  σκέλος του hybrid δουλεύει, όχι κάτι παραπάνω.
+- Ένα store που δεν τρέχει γράφεται `skipped` με τον λόγο, τα υπόλοιπα τυπώνονται, και το exit
+  code είναι 1: μια σύγκριση που δεν έτρεξε δεν μοιάζει ποτέ με αποτέλεσμα.
+- `stale@1 = 1` στον keyword: στην ερώτηση για το lead time της Atlas βγαίνει πρώτο το
+  `DOC-CON-S001-v2`. Γι' αυτό η απάντηση περνά κάθε συμβόλαιο από το `policy.check_source_current`.
+
+**Αποτελέσματα** (develop 7eb28c2, k=5, 25/11/2026):
+
+| retriever | recall@5 | MRR | leaks | stale@1 | ms/q |
+|---|---:|---:|---:|---:|---:|
+| keyword | 1.000 | 0.885 | 0 | 1 | 1.4 |
+| pgvector | 1.000 | 0.885 | 0 | 1 | 376.7 |
+| chroma | 1.000 | 0.885 | 0 | 1 | 439.7 |
+| hybrid | 1.000 | 0.923 | 0 | 1 | 404.9 |
+| hybrid-bm25 | 1.000 | 0.885 | 0 | 1 | 1.3 |
+
+Κρατάμε το **hybrid**: ίδιο recall και 0 leaks όπως όλοι, αλλά το καλύτερο MRR (0.923), γιατί η σύντηξη dense και BM25 φέρνει το σωστό έγγραφο πιο ψηλά. Το κόστος είναι ~400 ms ανά ερώτηση, πιθανότατα κυρίως η κλήση των embeddings και όχι η βάση: δεν μετρήθηκε χωριστά, αλλά το ίδιο BM25 σκέλος χωρίς embeddings (`hybrid-bm25`) κάνει ~1 ms. Κανένας retriever δεν λύνει το `stale@1`: το παλιό συμβόλαιο της Atlas βγαίνει πρώτο σε όλους, άρα το `policy.check_source_current` στην απάντηση μένει υποχρεωτικό.
+
+Ο graph (`real_tools()`, #19) χρησιμοποιεί σήμερα `PgVectorRetriever()`. Για να κάνει το σύστημα ό,τι λέει
+ο πίνακας, η αλλαγή είναι μία γραμμή εκεί: `HybridRetriever()` (ίδιο `DocumentRetriever`, με pgvector
+ως dense σκέλος). Συμφωνείται με Workflow και Knowledge.
