@@ -1,0 +1,270 @@
+"""Chat flow of the Interface on the FakeBridge (no LangGraph, no database)."""
+
+import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
+from app.contracts import Approval, ClarificationRequest, Question, UserContext
+from app.fakes import FakeBridge, load_users
+from app.ui import main
+
+USERS = load_users()
+PM, FC = USERS["u-pm-01"], USERS["u-fc-01"]
+INCIDENT = "Supplier Atlas Components announced a 12-day delay for MC-17"
+
+
+class FakeUserSession(dict[str, object]):
+    def set(self, key: str, value: object) -> None:
+        self[key] = value
+
+
+class Chat:
+    """One chat session on a bridge (FakeBridge unless given): the messages and buttons sent."""
+
+    def __init__(self, bridge: Any = None) -> None:
+        self.session = FakeUserSession()
+        self.sent: list[dict[str, Any]] = []
+        self.user: UserContext = PM
+        self.bridge: Any = bridge if bridge is not None else FakeBridge()
+
+    def message(self, **kwargs: Any) -> Mock:
+        self.sent.append(kwargs)
+        return Mock(send=AsyncMock())
+
+    def say(self, text: str) -> None:
+        asyncio.run(main.on_message(Mock(content=text)))
+
+    def press(self, name: str, **payload: Any) -> None:
+        callback = {
+            "answer_supplier": main.on_answer_supplier,
+            "approve": main.on_approve,
+            "reject": main.on_reject,
+            "retry": main.on_retry,
+            "resume_case": main.on_resume_case,
+            "explain_case": main.on_explain_case,
+            "answer_unknown": main.on_answer_unknown,
+            "request_change": main.on_request_change,
+        }[name]
+        asyncio.run(callback(Mock(payload=payload, remove=AsyncMock())))
+
+    @property
+    def last(self) -> dict[str, Any]:
+        return self.sent[-1]
+
+    @property
+    def buttons(self) -> list[Any]:
+        return list(self.last.get("actions", []))
+
+
+@contextmanager
+def chat_on(state: Chat) -> Iterator[Chat]:
+    with (
+        patch.object(main.cl, "Message", side_effect=state.message),
+        patch.object(main.cl, "user_session", state.session),
+        patch.object(main, "get_bridge", return_value=state.bridge),
+        patch.object(main, "get_authenticated_user_context", side_effect=lambda: state.user),
+    ):
+        yield state
+
+
+@pytest.fixture
+def chat() -> Iterator[Chat]:
+    with chat_on(Chat()) as state:
+        yield state
+
+
+def test_chat_start_greets_the_user_when_no_case_waits(chat: Chat) -> None:
+    asyncio.run(main.start())
+
+    assert [m["content"] for m in chat.sent] == [f"Hello, {PM.name}.\n\n{main.WELCOME}"]
+
+
+def test_ambiguous_supplier_asks_and_the_answer_leads_to_the_approval_card(chat: Chat) -> None:
+    chat.say("Atlas is late with MC-17")
+    assert "Which Atlas" in chat.last["content"]
+    assert {b.payload.get("supplier_id") for b in chat.buttons} == {"S001", "S006", None}
+    case_id = chat.session[main.CASE_ID_KEY]
+
+    chat.press("answer_supplier", case_id=case_id, supplier_id="S001")
+
+    assert "Proposed action" in chat.last["content"]
+    assert [b.name for b in chat.buttons] == ["approve", "reject", "request_change", "explain_case"]
+    assert chat.session[main.CASE_ID_KEY] == case_id
+
+
+def test_two_step_approval_executes_and_frees_the_chat_for_a_new_incident(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+    approve = chat.buttons[0]
+    assert approve.payload["payload_hash"]
+
+    chat.press("approve", **approve.payload)
+    assert "Waiting for approval by" in chat.last["content"]
+    assert [b.name for b in chat.buttons] == ["explain_case"]  # the finance controller decides next
+
+    chat.user = FC
+    chat.press("resume_case", case_id=case_id)
+    chat.press("approve", **chat.buttons[0].payload)
+
+    assert chat.last["content"].startswith("**Executed.**")
+    assert chat.session[main.CASE_ID_KEY] is None
+
+    chat.user = PM
+    chat.say(INCIDENT)  # a second incident in the same chat gets its own case_id
+    assert chat.session[main.CASE_ID_KEY] not in (None, case_id)
+    assert "Proposed action" in chat.last["content"]
+
+
+def test_rejecting_closes_the_case_without_executing(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    chat.press("reject", **chat.buttons[1].payload)
+
+    assert chat.last["content"].startswith("**Rejected.**")
+    assert chat.session[main.CASE_ID_KEY] is None
+
+
+def test_a_message_while_the_case_waits_does_not_start_another_case(chat: Chat) -> None:
+    chat.say("Atlas is late with MC-17")
+    case_id = chat.session[main.CASE_ID_KEY]
+
+    chat.say("any news about the delay?")
+
+    assert chat.session[main.CASE_ID_KEY] == case_id
+    assert "Use the buttons" in chat.sent[-2]["content"]
+    assert "Which Atlas" in chat.last["content"]
+    assert len(chat.bridge.cases) == 1
+
+
+def test_a_viewer_gets_the_bridge_refusal_not_a_case(chat: Chat) -> None:
+    chat.user = USERS["u-ro-01"]
+    chat.say(INCIDENT)
+
+    assert "viewer cannot open cases" in chat.last["content"]
+    assert chat.session.get(main.CASE_ID_KEY) is None
+
+
+def test_chat_start_offers_the_cases_that_wait_for_the_user(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+    chat.session.clear()
+
+    asyncio.run(main.start())
+
+    assert chat.last["content"] == "These cases are waiting for you:"
+    assert [b.payload["case_id"] for b in chat.buttons] == [case_id]
+
+
+def test_what_did_you_do_shows_the_explanation(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+
+    chat.press("explain_case", case_id=case_id)
+
+    assert chat.last["content"].startswith("- intake:")
+
+
+def test_cases_command_lists_every_case_with_buttons(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+
+    chat.say("/cases")
+
+    assert "**Your cases**" in chat.last["content"]
+    assert [b.name for b in chat.buttons] == ["resume_case", "explain_case"]
+    assert {b.payload["case_id"] for b in chat.buttons} == {case_id}
+    assert len(chat.bridge.cases) == 1
+
+
+def test_cases_command_with_no_cases(chat: Chat) -> None:
+    chat.say("my cases")
+
+    assert "no cases yet" in chat.last["content"]
+
+
+def ask_change(field: str, value: str) -> Any:
+    replies = [
+        {"payload": {"value": "0"}, "label": "0"},
+        {"payload": {"value": field}, "label": field},
+    ]
+    choice = Mock(send=AsyncMock(side_effect=replies))
+    text = Mock(send=AsyncMock(return_value={"output": value}))
+    return (
+        patch.object(main.cl, "AskActionMessage", return_value=choice),
+        patch.object(main.cl, "AskUserMessage", return_value=text),
+    )
+
+
+def test_request_change_returns_a_new_card_with_a_new_hash(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    old_hash = chat.buttons[0].payload["payload_hash"]
+    request = next(b for b in chat.buttons if b.name == "request_change")
+    ask_action, ask_user = ask_change("qty", "100")
+
+    with ask_action, ask_user:
+        chat.press("request_change", **request.payload)
+
+    assert "Proposed action" in chat.last["content"]
+    assert chat.buttons[0].payload["payload_hash"] != old_hash
+
+
+def test_request_change_with_a_bad_value_changes_nothing(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    request = next(b for b in chat.buttons if b.name == "request_change")
+    ask_action, ask_user = ask_change("requested_delivery_date", "next week")
+
+    with ask_action, ask_user:
+        chat.press("request_change", **request.payload)
+
+    assert "not a valid value" in chat.sent[-2]["content"]
+    assert chat.buttons[0].payload["payload_hash"] == request.payload["payload_hash"]
+
+
+def test_a_typed_reply_answers_a_question_without_supplier_buttons(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+    question = Question(
+        case_id=case_id,
+        clarification=ClarificationRequest(
+            question="How many days is the delay?", missing_fields=["delay_days"]
+        ),
+    )
+    answers: list[dict[str, str | None]] = []
+
+    def answer(user: UserContext, case: str, given: dict[str, str | None]) -> Question:
+        answers.append(given)
+        return question
+
+    with (
+        patch.object(chat.bridge, "get_pending", return_value=question),
+        patch.object(chat.bridge, "answer", side_effect=answer),
+    ):
+        chat.say("12")
+        chat.press("answer_unknown", case_id=case_id, field="delay_days")
+
+    assert answers == [{"delay_days": "12"}, {"delay_days": None}]
+    assert [b.name for b in main.actions_for(PM, question)] == ["answer_unknown"]
+
+
+def test_a_blocked_card_has_no_approve_and_does_not_crash(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    approval = chat.bridge.get_pending(PM, str(chat.session[main.CASE_ID_KEY]))
+    assert isinstance(approval, Approval)
+    blocked_card = approval.card.model_copy(update={"required_roles": [], "error": "Too large"})
+    blocked = approval.model_copy(update={"card": blocked_card})
+
+    asyncio.run(main.show(PM, blocked))
+
+    assert [b.name for b in chat.buttons] == ["reject", "request_change", "explain_case"]
+
+
+def test_a_new_incident_starts_while_the_case_waits_for_someone_else(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    chat.press("approve", **chat.buttons[0].payload)  # now the finance controller's turn
+
+    chat.say(INCIDENT)
+
+    assert len(chat.bridge.cases) == 2
