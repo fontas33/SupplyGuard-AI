@@ -29,12 +29,14 @@ class Chat:
     def __init__(self, bridge: Any = None) -> None:
         self.session = FakeUserSession()
         self.sent: list[dict[str, Any]] = []
+        self.handles: list[Mock] = []  # the Message objects, same order as sent
         self.user: UserContext = PM
         self.bridge: Any = bridge if bridge is not None else FakeBridge()
 
     def message(self, **kwargs: Any) -> Mock:
         self.sent.append(kwargs)
-        return Mock(send=AsyncMock())
+        self.handles.append(Mock(send=AsyncMock(), remove=AsyncMock()))
+        return self.handles[-1]
 
     def say(self, text: str) -> None:
         asyncio.run(main.on_message(Mock(content=text)))
@@ -344,7 +346,9 @@ def test_a_card_nobody_can_approve_tells_others_who_may_reject_or_change_it(chat
     assert [b.name for b in chat.buttons] == ["explain_case"]
 
 
-def test_a_retry_waits_only_for_the_users_who_approved_it() -> None:
+@pytest.fixture
+def chat_with_a_retry() -> Iterator[Chat]:
+    """PM and FC approved; the third step's tool failed, so the FC sees the Retry card."""
     procurement = FakeProcurement()
     procurement.errors = [None, None, ConnectionError("procurement service down")]
     with chat_on(Chat(FakeBridge(procurement=procurement))) as chat:
@@ -355,14 +359,68 @@ def test_a_retry_waits_only_for_the_users_who_approved_it() -> None:
         chat.press("resume_case", case_id=case_id)
         chat.press("approve", **chat.buttons[0].payload)
         assert [b.name for b in chat.buttons] == ["retry", "explain_case"]
+        yield chat
 
-        chat.user = IC  # sees every case, but did not approve this one
-        asyncio.run(main.start())
-        assert chat.last["content"] == f"Hello, {IC.name}.\n\n{main.WELCOME}"
 
-        chat.user = FC
-        asyncio.run(main.start())
-        assert chat.last["content"] == "These cases are waiting for you:"
+def test_a_retry_waits_only_for_the_users_who_approved_it(chat_with_a_retry: Chat) -> None:
+    chat = chat_with_a_retry
+    chat.session.clear()
+
+    chat.user = IC  # sees every case, but did not approve this one
+    asyncio.run(main.start())
+    assert chat.last["content"] == f"Hello, {IC.name}.\n\n{main.WELCOME}"
+
+    chat.user = FC
+    asyncio.run(main.start())
+    assert chat.last["content"] == "These cases are waiting for you:"
+
+
+def test_retry_runs_only_the_steps_that_did_not_execute(chat_with_a_retry: Chat) -> None:
+    chat = chat_with_a_retry
+    assert "**Approved, but not fully executed.**" in chat.last["content"]
+
+    chat.press("retry", **chat.buttons[0].payload)
+
+    text = chat.last["content"]
+    assert text.startswith("**Executed.**")
+    assert text.count("(already executed)") == 2  # the two transfers are not run twice
+    assert chat.session[main.CASE_ID_KEY] is None
+
+
+def test_an_answer_with_a_stale_hash_shows_the_card_again_with_the_reason(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    approve = chat.buttons[0].payload
+
+    chat.press("approve", **{**approve, "payload_hash": "stale"})
+
+    assert "**Not accepted:**" in chat.last["content"]
+    assert chat.buttons[0].name == "approve"
+    assert chat.buttons[0].payload["payload_hash"] == approve["payload_hash"]
+
+
+def test_the_finance_controller_sees_the_penalty_value(chat: Chat) -> None:
+    chat.user = FC
+
+    chat.say(INCIDENT)
+
+    assert "Late-delivery penalty exposure: **€424,256.43**" in chat.last["content"]
+
+
+def test_a_running_case_shows_progress_and_removes_it_when_the_card_comes(chat: Chat) -> None:
+    chat.say(INCIDENT)
+
+    shown = [m["content"] for m in chat.sent]
+    assert shown.index(main.WORKING) < len(shown) - 1  # sent before the card
+    chat.handles[shown.index(main.WORKING)].remove.assert_awaited_once()
+    assert "Proposed action" in chat.last["content"]
+
+
+def test_a_failed_start_removes_the_progress_line_too(chat: Chat) -> None:
+    with patch.object(chat.bridge, "start", side_effect=RuntimeError("boom")):
+        chat.say(INCIDENT)
+
+    chat.handles[[m["content"] for m in chat.sent].index(main.WORKING)].remove.assert_awaited_once()
+    assert chat.last["content"] == main.WORKFLOW_ERROR
 
 
 def test_a_new_incident_starts_while_the_case_waits_for_someone_else(chat: Chat) -> None:
