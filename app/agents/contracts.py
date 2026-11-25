@@ -76,9 +76,29 @@ class ContractTerms(BaseModel):
 
 
 def validate_terms(
-    terms: ContractTerms, ledger: EvidenceLedger, *, scenario_date: date
+    terms: ContractTerms,
+    ledger: EvidenceLedger,
+    *,
+    scenario_date: date,
+    supplier_id: str,
+    component_id: str,
 ) -> ContractTerms | None:
-    """Code checks the agent's answer (rule 21). None = not usable; the case goes on without it."""
+    """Code checks the agent's answer (rule 21). None = not usable; the case goes on without it.
+
+    supplier_id / component_id are the ones the agent was ASKED about (contract_terms): terms for
+    another supplier or component are refused (review #22, Marianthi). A contract has no
+    component of its own (documents_index.csv: supplier_id only; its Scope covers every component
+    in the supplier's catalog), so the component is checked against the request only (choice A).
+    """
+    if (terms.supplier_id, terms.component_id) != (supplier_id, component_id):
+        logger.warning(
+            "contracts agent answered for %s %s, but was asked about %s %s: terms dropped",
+            terms.supplier_id,
+            terms.component_id,
+            supplier_id,
+            component_id,
+        )
+        return None
     known = [i for i in dict.fromkeys(terms.evidence_ids) if ledger.known(i)]
     unknown = [i for i in terms.evidence_ids if not ledger.known(i)]
     if unknown:
@@ -154,4 +174,10 @@ def contract_terms(
     if not isinstance(terms, ContractTerms):
         logger.warning("contracts agent gave no ContractTerms for %s %s", supplier_id, component_id)
         return None
-    return validate_terms(terms, ledger, scenario_date=scenario_date)
+    return validate_terms(
+        terms,
+        ledger,
+        scenario_date=scenario_date,
+        supplier_id=supplier_id,
+        component_id=component_id,
+    )
