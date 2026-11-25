@@ -23,6 +23,7 @@ from agents.scripts import (
 )
 from app.agents.evidence import (
     MAIN_MODEL_CALLS,
+    MAIN_TASK_CALLS,
     AgentEvidence,
     build_evidence_agent,
     investigate_evidence,
@@ -120,6 +121,36 @@ def test_a_keep_searching_loop_stops_at_the_tool_call_limit() -> None:
         procurement=FakeProcurement(),
     )
     assert len(retriever.calls) <= 12
+
+
+def test_at_most_three_subagent_runs_and_the_agent_still_gives_its_brief() -> None:
+    """The model asks for 5 task calls: 3 subagent runs happen (one search each), the other 2
+    get an error message, and the main agent still returns its brief."""
+    turns: list[AIMessage] = []
+    for i in range(MAIN_TASK_CALLS):
+        turns += [
+            tool_turn("task", f"t{i}", description=f"search {i}", subagent_type="general-purpose"),
+            tool_turn("search_documents", f"g{i}", query="Atlas MC-17 delay"),
+            AIMessage(content=f"Found {NOTICE}."),
+        ]
+    turns += [
+        tool_turn("task", "t-extra-1", description="again", subagent_type="general-purpose"),
+        tool_turn("task", "t-extra-2", description="again", subagent_type="general-purpose"),
+        brief_turn([NOTICE]),
+    ]
+    retriever = FakeRetriever()
+    result = investigate_evidence(
+        scripted(*turns),
+        user=load_users()["u-pm-01"],
+        case=mc17_case("case-tasks", "u-pm-01"),
+        retriever=retriever,
+        memory=FakeCaseMemory(),
+        graph=FakeGraph(),
+        procurement=FakeProcurement(),
+    )
+    assert MAIN_TASK_CALLS == 3
+    assert len(retriever.calls) == MAIN_TASK_CALLS  # one search per subagent run that happened
+    assert result is not None and [e.evidence_id for e in result.evidence] == [NOTICE]
 
 
 def test_the_general_purpose_subagent_carries_the_quality_middleware() -> None:
