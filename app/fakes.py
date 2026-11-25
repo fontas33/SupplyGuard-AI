@@ -94,9 +94,9 @@ from app.graph.errors import (
     failed_reason,
     gate_reason,
     internal_error,
-    refusal_reason,
+    refused_with_status,
 )
-from app.graph.plan import CaseReader, check_plan
+from app.graph.plan import CaseReader, action_line, check_plan
 from app.graph.policies import load_policies
 from app.graph.scope import case_not_available, visible_impact
 from app.guardrails.approval import ApprovalRequired, NotApprovable, authorize_execution
@@ -856,7 +856,10 @@ class FakeBridge:
             status=status,
             waiting_for=waiting,
             steps=list(state.trace),
-            text="\n".join(f"- {s.node}: {s.summary}" for s in state.trace),
+            text="\n".join(  # the reason too, as the graph's explanation_text
+                f"- {s.node}: {s.summary}" + (f": {s.reason}" if s.reason else "")
+                for s in state.trace
+            ),
         )
 
     # helpers
@@ -935,8 +938,11 @@ class FakeBridge:
                 raise internal_error(case_id, exc) from exc
             results.append(result)
             if not result.success:  # a refusal: failed, never a Retry (as the graph's execute)
-                reason = refusal_reason(step, action.op, result.message)
-                state.trace.append(TraceStep(node="execute", summary="Refused: no Retry"))
+                lines = [action_line(n, w.action) for n, w in enumerate(writes)]
+                reason = refused_with_status(step, action.op, result.message, lines, results)
+                state.trace.append(
+                    TraceStep(node="execute", summary="Refused: no Retry", reason=reason)
+                )
                 return self._finish(case_id, "failed", reason, results)
         state.results = results
         if error is None:
