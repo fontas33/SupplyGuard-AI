@@ -146,3 +146,116 @@ def test_90k_needs_a_finance_director_and_nobody_approves_in_its_place() -> None
     done, final = send(rig, "A-90K", answer(card, PM, "reject", comment="no director"))
     assert done is None and final["ending"] == "rejected"
     assert rig.procurement.calls == []
+
+
+# --- a card with no required_roles (a change above every approval tier) ----------------------
+
+HUGE = PlanChange(action_index=3, qty=1_000_000).model_dump(mode="json")  # EUR 9.8 M
+
+
+def to_unapprovable(rig: Rig, case_id: str) -> ApprovalRequest:
+    """PM changes the golden card to qty 1,000,000: no tier fits, so nobody may approve."""
+    card = to_card(rig, case_id)
+    huge, _ = send(rig, case_id, answer(card, PM, "change", change=HUGE))
+    assert huge is not None and huge.required_roles == []
+    assert any(w.check == "approval_tier" and w.severity == "block" for w in huge.warnings)
+    return huge
+
+
+def test_a_card_without_roles_can_be_rejected_by_the_pm() -> None:
+    rig = Rig()
+    huge = to_unapprovable(rig, "A-NR-REJ")
+    done, final = send(rig, "A-NR-REJ", answer(huge, PM, "reject", comment="far too big"))
+    assert done is None and final["ending"] == "rejected"
+    assert rig.store.cases["A-NR-REJ"].status == "rejected"
+    assert rig.procurement.calls == []
+
+
+def test_a_card_without_roles_cannot_be_approved() -> None:
+    rig = Rig()
+    huge = to_unapprovable(rig, "A-NR-OK")
+    refused, _ = send(rig, "A-NR-OK", answer(huge, PM))
+    assert refused is not None and refused.error is not None
+    assert "cannot be approved" in refused.error and "above every approval tier" in refused.error
+    assert refused.approvals_so_far == [] and rig.procurement.calls == []
+
+
+def test_a_card_without_roles_can_be_changed_back_by_the_pm() -> None:
+    rig = Rig()
+    huge = to_unapprovable(rig, "A-NR-CHG")
+    fixed = PlanChange(action_index=3, qty=2500).model_dump(mode="json")
+    new, _ = send(rig, "A-NR-CHG", answer(huge, PM, "change", change=fixed))
+    assert new is not None and new.error is None
+    assert [r.value for r in new.required_roles] == ["procurement_manager", "finance_controller"]
+    assert new.payload_hash != huge.payload_hash
+
+
+def test_only_the_pm_decides_on_a_card_without_roles() -> None:
+    rig = Rig()
+    huge = to_unapprovable(rig, "A-NR-FC")
+    refused, _ = send(rig, "A-NR-FC", answer(huge, FC, "reject"))
+    assert refused is not None and refused.error is not None
+    assert "finance_controller cannot decide" in refused.error
+    assert "procurement_manager" in refused.error
+    assert rig.store.cases["A-NR-FC"].status != "rejected"
+
+
+# --- a card that needs only a role no user has (finance_director, EUR 75,000-90,000) ----------
+
+FD_ONLY = PlanChange(action_index=3, qty=8000).model_dump(mode="json")  # about EUR 79,378
+
+
+def to_fd_only(rig: Rig, case_id: str) -> ApprovalRequest:
+    card = to_card(rig, case_id)
+    fd, _ = send(rig, case_id, answer(card, PM, "change", change=FD_ONLY))
+    assert fd is not None and fd.payload_hash != card.payload_hash
+    assert [r.value for r in fd.required_roles] == ["finance_director"]
+    assert any(w.check == "approver_exists" and w.severity == "block" for w in fd.warnings)
+    return fd
+
+
+def test_a_card_for_a_missing_role_can_be_rejected_by_the_pm() -> None:
+    rig = Rig()
+    fd = to_fd_only(rig, "A-FD-REJ")
+    done, final = send(rig, "A-FD-REJ", answer(fd, PM, "reject", comment="no director"))
+    assert done is None and final["ending"] == "rejected"
+    assert rig.procurement.calls == []
+
+
+def test_a_card_for_a_missing_role_can_be_changed_back_by_the_pm() -> None:
+    rig = Rig()
+    fd = to_fd_only(rig, "A-FD-CHG")
+    back = PlanChange(action_index=3, qty=2500).model_dump(mode="json")
+    new, _ = send(rig, "A-FD-CHG", answer(fd, PM, "change", change=back))
+    assert new is not None and new.error is None and new.payload_hash != fd.payload_hash
+    assert [r.value for r in new.required_roles] == ["procurement_manager", "finance_controller"]
+
+
+def test_a_card_for_a_missing_role_is_not_approvable_and_closed_to_the_fc() -> None:
+    rig = Rig()
+    fd = to_fd_only(rig, "A-FD-NO")
+    by_pm, _ = send(rig, "A-FD-NO", answer(fd, PM))
+    assert by_pm is not None and by_pm.error is not None and by_pm.approvals_so_far == []
+    by_fc, _ = send(rig, "A-FD-NO", answer(fd, FC, "reject"))
+    assert by_fc is not None and "finance_controller cannot decide" in str(by_fc.error)
+    assert rig.procurement.calls == []
+
+
+def test_a_stale_hash_or_another_user_on_a_blocked_card_is_refused() -> None:
+    rig = Rig()
+    huge = to_unapprovable(rig, "A-NR-BAD")
+    stale = answer(huge, PM, "reject")
+    stale["decision"]["payload_hash"] = "0" * 64
+    refused, _ = send(rig, "A-NR-BAD", stale)
+    assert refused is not None and "card changed" in str(refused.error)
+    other = answer(huge, PM, "reject")
+    other["decision"]["user_id"] = FC.user_id
+    refused, _ = send(rig, "A-NR-BAD", other)
+    assert refused is not None and "logged-in user" in str(refused.error)
+
+
+def test_an_analyst_cannot_decide_on_a_blocked_card() -> None:
+    rig = Rig()
+    huge = to_unapprovable(rig, "A-NR-AN")
+    refused, _ = send(rig, "A-NR-AN", answer(huge, AN, "reject"))
+    assert refused is not None and "cannot decide" in str(refused.error)
