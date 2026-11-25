@@ -22,3 +22,4 @@
 | Αρχείο | Τι άλλαξε |
 |---|---|
 | `07-s4-agents.mmd` | S4 Βήμα 4: νέος κόμβος `investigate_evidence` ανάμεσα σε investigate και options (investigate → investigate_evidence → options). Τρέχει τον Deep Agent των evidence (μόνο ανάγνωση, με subagent συμβολαίων). Προσθέτει validated evidence, conflicts λυμένα από κώδικα και findings· δεν αγγίζει νούμερα ούτε plan. Όταν ο agent αποτύχει (error του provider, όριο, άκυρη έξοδος), η υπόθεση συνεχίζει με τα deterministic evidence. Οι υπόλοιπες ακμές μένουν ίδιες με το `06`. |
+| `08-final.mmd` | S5 (τελικό, για το PowerPoint): **ίδιο σχήμα με το `07`**, το ελέγξαμε με `diff`. Το S5 πρόσθεσε κώδικα γύρω από τον graph, όχι κόμβους: follow-ups μόνο ανάγνωσης (`follow_up.py`, μόνο `get_state`), CLI για το demo, το eval adapter και τα σημεία θανάτου του restart (`kill_points.py`, wrappers των tools). PNG: στο mermaid.live (επικόλληση του `.mmd`, Actions → PNG) ως `08-final.png`. |

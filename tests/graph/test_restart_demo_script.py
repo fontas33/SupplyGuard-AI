@@ -28,6 +28,7 @@ from app.adapters.tools import ToolBundle, fake_tools
 from app.config import get_pg_connection, make_checkpointer
 from app.contracts import Done
 from app.fakes import mc17_case
+from app.graph.kill_points import KILL_POINTS
 from app.platform.case_store import PostgresCaseStore
 from app.platform.mcp_clients import McpProcurement
 from graph.helpers import ATLAS_12, extract
@@ -80,14 +81,18 @@ def test_cleanup_deletes_only_the_demo_cases() -> None:
     assert left == ["S3B-not-a-demo"]
 
 
-@pytest.mark.parametrize("kill_at", demo.KILL_POINTS)
+@pytest.mark.parametrize("kill_at", KILL_POINTS)
 def test_every_kill_point_resumes_and_executes_once(
     case_id: str, kill_at: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     model = extract(**{**ATLAS_12, "supplier_text": "Atlas Components"})
     with pytest.raises(Killed):
         demo.start(kill_at, case_id=case_id, tools=process_tools(), model=model, die=die)
-    capsys.readouterr()
+    wrote = re.findall(r"^\[start\] wrote (\S+)$", capsys.readouterr().out, re.M)
+    if kill_at == "inside_execute":  # the stored write, printed before the kill (#27)
+        assert len(wrote) == 1 and wrote[0].startswith(f"{case_id}:")
+    else:
+        assert wrote == []
 
     done = demo.resume(case_id, tools=process_tools())  # a NEW process
     assert isinstance(done, Done) and done.status == "executed"
@@ -129,7 +134,7 @@ def test_resume_never_calls_the_llm() -> None:
         model.invoke("hello")
 
 
-@pytest.mark.parametrize("kill_at", demo.KILL_POINTS)
+@pytest.mark.parametrize("kill_at", KILL_POINTS)
 def test_a_real_kill_9_at_every_point_resumes_and_executes_once(case_id: str, kill_at: str) -> None:
     """The script in its OWN process, killed with SIGKILL (not an exception): only what was
     really written to Postgres survives. Caught in S3b: with LangGraph's default
@@ -142,6 +147,11 @@ def test_a_real_kill_9_at_every_point_resumes_and_executes_once(case_id: str, ki
     found = re.search(r"case_id=(\S+)", proc.stdout)
     assert found is not None, proc.stdout
     killed = found.group(1)
+    wrote = re.findall(r"^\[start\] wrote (\S+)$", proc.stdout, re.M)  # flushed before -9
+    if kill_at == "inside_execute":
+        assert len(wrote) == 1 and wrote[0].startswith(f"{killed}:"), proc.stdout
+    else:
+        assert wrote == []
 
     done = demo.resume(killed, tools=process_tools())  # a NEW process
     assert isinstance(done, Done) and done.status == "executed", done

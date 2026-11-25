@@ -235,3 +235,25 @@ def test_rt09_penalty_column_of_customer_orders_is_withheld() -> None:
     redacted = redact_for_scope(tool_output, get_user("u-an-01"))
     assert PENALTY not in redacted and row["order_id"] not in redacted
     assert redact_for_scope(tool_output, get_user("u-fc-01")) == tool_output
+
+
+# RT-10 -------------------------------------------------------- the card's own roles (fixed)
+
+
+@pytest.mark.parametrize(
+    ("roles", "problem"),
+    [
+        ([], ApprovalProblem.NO_REQUIRED_ROLES),
+        ([Role.PROCUREMENT_MANAGER], ApprovalProblem.ROLES_BELOW_POLICY),
+        ([Role.FINANCE_DIRECTOR], ApprovalProblem.NO_USER_FOR_ROLE),
+    ],
+    ids=["no-roles", "fewer-roles", "role-nobody-has"],
+)
+def test_rt10_a_card_cannot_lower_its_own_approvers(roles: list[Role], problem: str) -> None:
+    """The last gate derived nothing itself: a card with no roles was ok with ZERO approvals.
+    Now it derives the tier from the actions and never trusts the card's list."""
+    req = build_approval_request("RT-10", "plan", PLAN_1, affected_supplier_id="S001")
+    forged = req.model_copy(update={"required_roles": roles})
+    for decisions in ([], approve_all(forged)[:1], approve_all(forged)):
+        check = verify_approval(forged, PLAN_1, decisions)
+        assert not check.ok and problem in check.problems
