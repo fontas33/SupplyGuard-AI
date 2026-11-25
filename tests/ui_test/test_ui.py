@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from chainlit import data as chainlit_data
 
 from app.ui import main, quick_replies
 
@@ -69,3 +70,13 @@ def test_chat_handler_sends_help_and_empty_replies(text: str, expected: str) -> 
 @pytest.mark.parametrize("text", ["yes", "no", "ok"])
 def test_short_answers_are_not_quick_replies(text: str) -> None:
     assert quick_replies.quick_reply(text) is None
+
+
+def test_chainlit_keeps_no_chat_history_even_with_a_database_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost:5432/db")
+    monkeypatch.setattr(chainlit_data, "_data_layer", None)
+    monkeypatch.setattr(chainlit_data, "_data_layer_initialized", False)
+
+    assert chainlit_data.get_data_layer() is None
