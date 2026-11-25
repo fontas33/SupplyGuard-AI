@@ -12,7 +12,7 @@ exception: the same card comes back with card.error, and the node waits again.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -30,6 +30,7 @@ from app.contracts import (
     UserContext,
 )
 from app.graph.change import PlanChangeError, apply_change
+from app.graph.policies import load_role_directory
 
 logger = logging.getLogger(__name__)
 
@@ -42,30 +43,25 @@ class ApprovalAnswer(BaseModel):
 
 
 BLOCKED_CARD_DECIDERS: tuple[Role, ...] = (Role.PROCUREMENT_MANAGER,)
-"""Who may also reject / change a card nobody can approve (no roles, or a role no user has).
+"""Who may reject / change a card when none of its required roles has a user.
 
-A change can push the cost above every approval tier (e.g. qty 1,000,000): check_plan then
-gives required_roles=[] and an "approval_tier" block. Nobody may approve such a card, but
-someone must be able to close it (reject) or fix it (change), or the case waits forever.
-The procurement manager owns the procurement plan (PRO-03: first approver up to EUR 75,000),
-so the PM decides.
-Approve stays impossible: the block finding refuses it, and so does the empty role list.
+A change can push the cost above every approval tier (qty 1,000,000: required_roles=[]), or
+into a tier whose only role has no user (qty 8,000: finance_director, not in users.csv).
+Nobody may approve such a card, but someone must be able to close it (reject) or fix it
+(change), or the case waits forever. The procurement manager owns the procurement plan
+(PRO-03: first approver up to EUR 75,000), so the PM decides.
+Approve stays impossible: the block finding refuses it, and so does the role order.
 """
 
 
-NO_APPROVER_CHECKS = ("approver_exists", "approval_tier")
-
-
-def card_deciders(card: ApprovalRequest) -> list[Role]:
-    """The roles that may reject or change this card: its own roles, plus the PM when nobody
-    can approve it (no roles, a tier above the table, or a required role no user has)."""
-    roles = list(card.required_roles)
-    stuck = not roles or any(
-        w.severity == "block" and w.check in NO_APPROVER_CHECKS for w in card.warnings
-    )
-    if stuck:
-        roles += [r for r in BLOCKED_CARD_DECIDERS if r not in roles]
-    return roles
+def card_deciders(
+    card: ApprovalRequest, directory: Mapping[Role, Sequence[str]] | None = None
+) -> list[Role]:
+    """The roles that may reject or change this card: its roles that have a user, and if none
+    is left (no roles, or only roles no user has), BLOCKED_CARD_DECIDERS."""
+    users = load_role_directory() if directory is None else directory
+    with_user = [role for role in card.required_roles if users.get(role)]
+    return with_user or list(BLOCKED_CARD_DECIDERS)
 
 
 def expected_role_index(card: ApprovalRequest) -> int:
@@ -79,8 +75,8 @@ def check_answer(
 
     Order: valid shape, same hash, decision from the login, then the role rules.
     approve: only the next role in required_roles, never twice by the same user, never on a
-    plan with a blocking finding. reject / change: any role of the card (so a card waiting for
-    a role nobody has can still be rejected); a card with no roles: BLOCKED_CARD_DECIDERS.
+    plan with a blocking finding. reject / change: any role of the card that has a user (see
+    card_deciders); if none has, BLOCKED_CARD_DECIDERS, so the case can always be closed.
     """
     try:
         answer = ApprovalAnswer.model_validate(raw)
