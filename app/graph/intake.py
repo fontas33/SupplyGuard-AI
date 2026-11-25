@@ -20,7 +20,6 @@ from typing import Any
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langgraph.types import interrupt
-from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
 
 from app.contracts import (
     ClarificationRequest,
@@ -32,18 +31,16 @@ from app.contracts import (
     TraceStep,
     UserContext,
 )
+from app.graph.errors import MODEL_ERRORS
 from app.graph.policies import Policies
 from app.guardrails.untrusted import sanitize_message
 
 logger = logging.getLogger(__name__)
 
 # Transient API errors only (a 401 or a validation error fails at once: retry = lost time).
-TRANSIENT_ERRORS: tuple[type[Exception], ...] = (
-    APITimeoutError,
-    APIConnectionError,
-    RateLimitError,
-    InternalServerError,
-)
+# ONE list with the bridge (rule 108): after MAX_ATTEMPTS the same errors reach the bridge as
+# "the model did not answer, press again", not as a bug (S5-fix).
+TRANSIENT_ERRORS: tuple[type[Exception], ...] = MODEL_ERRORS
 MAX_ATTEMPTS = 3
 
 # The examples are made up: none of them is an eval case (the model would copy it).

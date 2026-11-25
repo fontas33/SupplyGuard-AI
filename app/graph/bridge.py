@@ -4,7 +4,8 @@ Adapted from the warm-up (helpdesk-lite app/graph/ui_bridge.py). The UI never to
 LangGraph (Command, interrupt, get_state). The UI creates case_id (= thread_id); every method
 takes the logged-in user and checks can_see_case FIRST, before anything is read or changed.
 
-    start(user, case_id, text)        -> Question | Approval | Done
+    start(user, case_id, text)        -> Question | Approval | Done   (same user + message
+                                         again on a case a model error cut: continues it)
     answer(user, case_id, {...})      -> Question | Approval | Done      (None = "don't know")
     decide(user, case_id, decision)   -> Approval (next role / card.error) | Retry | Done
     retry(user, case_id)              -> Retry | Done   (same hash, same keys, no new approval)
@@ -58,7 +59,13 @@ from app.contracts import (
 )
 from app.graph.agent_evidence import NODE as EVIDENCE_NODE
 from app.graph.agent_evidence import skipped_on_resume
-from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
+from app.graph.errors import (
+    MODEL_ERRORS,
+    TOOL_ERRORS,
+    failed_reason,
+    internal_error,
+    model_unavailable,
+)
 from app.graph.follow_up import (
     answer_protect,
     answer_resume,
@@ -236,7 +243,12 @@ class WorkflowBridge:
     # --- calls that move the graph ----------------------------------------------------------
 
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
-        """A NEW case. A case_id in use = BridgeError (the UI makes a new one per incident)."""
+        """A NEW case. A case_id in use = BridgeError (the UI makes a new one per incident).
+
+        One exception (S5-fix, choice A): the SAME user sends the SAME message again to a case
+        whose run was cut (a model error, MODEL_ERRORS, or a crash: no ending, not waiting).
+        Then the run continues from its checkpoint, same case_id: "press again" after Azure
+        did not answer. Anyone else, or another message, gets the usual "not available"."""
         _require_id(case_id)
         if user.role is Role.VIEWER:
             raise BridgeError(
@@ -245,8 +257,20 @@ class WorkflowBridge:
             )
         if not text.strip():
             raise BridgeError("The message is empty.", hint="do not call start() for blank input")
-        if self._values(case_id):  # same text as a hidden case: no hint that the id exists
-            raise case_not_available(user, case_id, "start() on a case_id in use")
+        existing = self.graph.get_state(_config(case_id))
+        if existing.values:
+            if not self._sent_again(user, text, existing):  # same text as a hidden case
+                raise case_not_available(user, case_id, "start() on a case_id in use")
+            with self._case_lock(case_id):  # two clicks: the second finds it finished
+                snapshot = self.graph.get_state(_config(case_id))
+                if self._cut(snapshot):
+                    logger.warning(
+                        "bridge.start: case %s was cut at %s; the same message again continues it",
+                        case_id,
+                        snapshot.next,
+                    )
+                    self._invoke(user, case_id, None, step="start")
+            return self._outcome(user, case_id)
         logger.info("bridge.start: case %s by %s", case_id, user.user_id)
         new: WorkflowState = {"messages": [HumanMessage(text)], "user": user}
         self._invoke(user, case_id, new, step="start")
@@ -458,6 +482,13 @@ class WorkflowBridge:
                 self.graph.invoke(payload, config, durability="sync")
         except BridgeError:
             raise
+        except MODEL_ERRORS as exc:  # Azure did not answer: temporary, NOT failed (S5-fix)
+            logger.warning(
+                "bridge: case %s, the model service did not answer (%s); kept at its checkpoint",
+                case_id,
+                type(exc).__name__,
+            )
+            raise model_unavailable(case_id, exc) from exc
         except TOOL_ERRORS:  # not from a node (execute catches them): the checkpointer is down
             raise
         except Exception as exc:
@@ -505,6 +536,18 @@ class WorkflowBridge:
     def _case_lock(self, case_id: str) -> threading.Lock:
         with self._case_locks_guard:
             return self._case_locks.setdefault(case_id, threading.Lock())
+
+    def _sent_again(self, user: UserContext, text: str, snapshot: StateSnapshot) -> bool:
+        """start() again on a cut run by its owner with its first message (see start)."""
+        owner: UserContext | None = snapshot.values.get("user")
+        messages: Sequence[Any] = snapshot.values.get("messages") or ()
+        return (
+            self._cut(snapshot)
+            and owner is not None
+            and owner.user_id == user.user_id
+            and bool(messages)
+            and messages[0].content == text
+        )
 
     @staticmethod
     def _cut(snapshot: StateSnapshot) -> bool:
