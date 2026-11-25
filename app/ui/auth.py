@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import csv
 from functools import cache
-from pathlib import Path
 
 import chainlit as cl
 from argon2 import PasswordHasher
@@ -13,8 +11,8 @@ from argon2.exceptions import InvalidHashError, VerificationError
 
 from app.config import get_pg_connection
 from app.contracts import UserContext
+from app.guardrails.access import load_users
 
-USERS_CSV = Path(__file__).resolve().parents[2] / "support-data" / "config" / "users.csv"
 PASSWORD_MIN_LENGTH = 12
 PASSWORD_MAX_LENGTH = 1024
 AUTH_SCHEMA = """
@@ -30,17 +28,10 @@ _dummy_password_hash = _hasher.hash("not-a-valid-supplyguard-login")
 
 
 @cache
-def users_by_id() -> dict[str, UserContext]:
-    """Load the authoritative identity and access context from users.csv."""
-    with USERS_CSV.open(newline="", encoding="utf-8") as handle:
-        return {row["user_id"]: UserContext.from_users_csv(row) for row in csv.DictReader(handle)}
-
-
-@cache
 def users_by_login_name() -> dict[str, UserContext]:
     """Resolve CSV names case-insensitively; duplicate names are ambiguous and rejected."""
     users: dict[str, UserContext] = {}
-    for user in users_by_id().values():
+    for user in load_users().values():
         login_name = user.name.strip().casefold()
         if login_name in users:
             raise ValueError(f"Duplicate login name in users.csv: {user.name}")
@@ -48,7 +39,9 @@ def users_by_login_name() -> dict[str, UserContext]:
     return users
 
 
+@cache
 def _ensure_auth_schema() -> None:
+    """Create the credentials table once per process."""
     with get_pg_connection() as conn, conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(hashtext('supplyguard-auth-setup'))")
         conn.execute(AUTH_SCHEMA)
@@ -90,7 +83,7 @@ def authenticate_user(login_name: str, password: str) -> UserContext | None:
 
 def set_user_password(user_id: str, password: str) -> None:
     """Set or replace a pre-provisioned user's password; never store the raw password."""
-    if user_id not in users_by_id():
+    if user_id not in load_users():
         raise ValueError(f"Unknown user_id: {user_id}")
     if not PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH:
         raise ValueError(
@@ -135,7 +128,7 @@ def get_authenticated_user_context() -> UserContext:
     if not isinstance(authenticated_user, cl.User):
         raise RuntimeError("No authenticated Chainlit user is available")
 
-    user = users_by_id().get(authenticated_user.identifier)
+    user = load_users().get(authenticated_user.identifier)
     if user is None:
         raise RuntimeError("The authenticated user is no longer present in users.csv")
     return user
