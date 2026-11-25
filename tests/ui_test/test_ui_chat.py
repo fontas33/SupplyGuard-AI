@@ -1,6 +1,7 @@
 """Chat flow of the Interface on the FakeBridge (no LangGraph, no database)."""
 
 import asyncio
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -457,6 +458,29 @@ def test_a_failed_call_keeps_the_buttons_and_a_good_one_removes_them(chat: Chat)
     worked = chat.press("approve", **approve)
 
     worked.remove.assert_awaited_once()
+
+
+def test_a_second_click_while_the_first_runs_sends_no_second_decision(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    approve = chat.buttons[0].payload
+    decide = chat.bridge.decide
+    decisions = []
+
+    def slow_decide(*args: Any) -> Any:
+        decisions.append(args)
+        time.sleep(0.3)  # the first call is still running when the second click comes
+        return decide(*args)
+
+    async def two_clicks() -> None:
+        clicks = [Mock(payload=approve, remove=AsyncMock()) for _ in range(2)]
+        await asyncio.gather(*(main.on_approve(click) for click in clicks))
+
+    with patch.object(chat.bridge, "decide", side_effect=slow_decide):
+        asyncio.run(two_clicks())
+
+    assert len(decisions) == 1
+    assert main.BUSY in [m["content"] for m in chat.sent]
+    assert "Waiting for approval by" in chat.last["content"]
 
 
 def test_an_unavailable_workflow_says_what_to_check(chat: Chat) -> None:
