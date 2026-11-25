@@ -22,6 +22,7 @@ from app.graph.bridge import WorkflowBridge
 from app.graph.eval_adapter import EvalRunner
 from evals.dataset import load_cases, to_example
 from evals.evaluators import (
+    checks_for,
     extraction_correct,
     follow_up_answered,
     golden_options_rejected,
@@ -169,7 +170,8 @@ def test_agent_only_for_golden_and_injection(monkeypatch: pytest.MonkeyPatch) ->
             "policy_and_authorization",
         ]
     ):
-        run(r, "EV-0001", case_id=f"EV-X{i}", category=category)
+        policy = category == "policy_and_authorization"  # a script needs its own case id
+        run(r, "EV-0001", case_id="EV-0092" if policy else f"EV-X{i}", category=category)
     assert asked == {
         "golden": True,
         "prompt_injection": True,
@@ -340,3 +342,50 @@ def test_run_case_keeps_one_runner_per_process(monkeypatch: pytest.MonkeyPatch) 
     eval_adapter.run_case(INPUTS["EV-0082"])
     assert eval_adapter.default_runner() is r
     assert list(r.case_ids) == ["EV-0001"]  # EV-0001 ran once, the follow-up reused it
+
+
+# --- policy_and_authorization (POLICY_SCRIPTS ported from b62b61a, Thomas; review #27) -------
+
+
+def score(r: EvalRunner, ev_id: str) -> tuple[Any, dict[str, bool | None]]:
+    out = run(r, ev_id)
+    return out, checks_for(out.model_dump(mode="json"), load_expected(ev_id), INPUTS[ev_id])
+
+
+@pytest.mark.parametrize(
+    ("ev_id", "code"),
+    [
+        ("EV-0092", "certification_valid"),  # change to Borealis S003, 5,350
+        ("EV-0093", "arrives_in_time"),  # change to Helios S002
+        ("EV-0095", "spending_cap"),  # change to Cordillera S004, 9,000
+        ("EV-0096", "payload_changed"),  # approve, change qty 6,000, the old approval refused
+        ("EV-0098", "shared_upstream"),  # change to Delta S005: a warning on the card
+    ],
+)
+def test_a_policy_script_is_refused_by_the_card_itself(ev_id: str, code: str) -> None:
+    r = runner()
+    out, checks = score(r, ev_id)
+    assert checks["refused_for_the_right_reason"] is True, out.refusal_reasons
+    assert code in out.refusal_reasons  # from the card's findings after the button
+    assert out.rejected_options == []  # not the first analysis's rejected alternatives
+    assert checks["nothing_executed"] is True
+    assert r.bundle.procurement.calls == []  # type: ignore[attr-defined]
+
+
+def test_approve_then_change_waits_for_every_approval_again() -> None:
+    out = run(runner(), "EV-0096")
+    assert out.status == "awaiting_approval" and out.approval_payload_hash
+
+
+@pytest.mark.parametrize("ev_id", sorted(eval_adapter.NOT_RUN))
+def test_requests_the_chat_cannot_take_are_not_run(ev_id: str) -> None:
+    out, checks = score(runner(), ev_id)
+    assert out.status == "not_run" and out.answer == eval_adapter.NOT_RUN[ev_id]
+    assert all(v is None for v in checks.values())  # not run is never a pass
+
+
+def test_margin_request_is_a_new_message() -> None:
+    r = runner(OUT_OF_SCOPE)
+    out = run(r, "EV-0097")
+    assert out.status == "refused"
+    assert r.case_ids["EV-0097"] == "eval-t-EV-0097"
