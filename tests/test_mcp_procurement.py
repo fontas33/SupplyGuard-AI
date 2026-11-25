@@ -20,13 +20,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import FakeProcurement, mc17_plan_1
 from pg_schema import own_schema
 
 from app.contracts import (
     ApprovalDecision,
     ApprovalRequest,
     CreatePO,
+    ExpeditePO,
     IncidentCase,
     ProcurementAction,
     Role,
@@ -35,6 +35,7 @@ from app.contracts import (
     make_idempotency_key,
     payload_hash,
 )
+from app.fakes import FakeProcurement, mc17_plan_1
 from app.mcp_servers.procurement import READ_OPERATIONS, WRITE_OPERATIONS
 from app.platform.case_store import PostgresCaseStore
 from app.platform.mcp_clients import AGENT_READ_TOOLS, McpProcurement
@@ -261,7 +262,7 @@ def test_a_write_without_approval_fields_is_a_programming_error(
 def test_mc17_plan_1_waits_for_both_roles_then_runs_once(
     procurement: McpProcurement, store: PostgresCaseStore
 ) -> None:
-    actions, _, _ = mc17_plan_1()  # 400 to KAT, 400 to LYO, expedite 9002, Cordillera 3,000
+    actions, *_ = mc17_plan_1()  # 350 to KAT, 450 to LYO, expedite 9002, Cordillera 3,000
     card = new_card(store, "CASE-FLOW", list(actions))
     pos_before = sql("SELECT count(*) FROM purchase_orders")[0][0]
 
@@ -273,7 +274,7 @@ def test_mc17_plan_1_waits_for_both_roles_then_runs_once(
     answer(store, card, "u-fc-01", FC)
     results = [run(procurement, card, step) for step in range(4)]
     assert all(r.success and not r.already_executed for r in results)
-    assert (usable("W-HUB"), usable("W-KAT"), usable("W-LYO")) == (0, 1000, 900)
+    assert (usable("W-HUB"), usable("W-KAT"), usable("W-LYO")) == (0, 950, 950)
     assert sql("SELECT count(*) FROM purchase_orders")[0][0] == pos_before + 1
     (promised,) = sql("SELECT promised_date FROM purchase_orders WHERE po_id = 'PO-2026-9002'")[0]
     assert promised == date(2026, 10, 26)  # 7 days earlier
@@ -288,7 +289,7 @@ def test_mc17_plan_1_waits_for_both_roles_then_runs_once(
 def test_a_changed_action_is_not_the_approved_one(
     procurement: McpProcurement, store: PostgresCaseStore
 ) -> None:
-    actions, _, _ = mc17_plan_1()
+    actions, *_ = mc17_plan_1()
     card = new_card(store, "CASE-TAMPER", list(actions))
     answer(store, card, "u-pm-01", PM)
     answer(store, card, "u-fc-01", FC)
@@ -301,7 +302,7 @@ def test_a_changed_action_is_not_the_approved_one(
 def test_a_key_of_another_case_or_step_is_refused(
     procurement: McpProcurement, store: PostgresCaseStore
 ) -> None:
-    actions, _, _ = mc17_plan_1()
+    actions, *_ = mc17_plan_1()
     card = new_card(store, "CASE-KEY", list(actions))
     answer(store, card, "u-pm-01", PM)
     answer(store, card, "u-fc-01", FC)
@@ -317,7 +318,7 @@ def test_a_key_of_another_case_or_step_is_refused(
 def test_a_role_claimed_by_the_wrong_user_approves_nothing(
     procurement: McpProcurement, store: PostgresCaseStore
 ) -> None:
-    actions, _, _ = mc17_plan_1()
+    actions, *_ = mc17_plan_1()
     card = new_card(store, "CASE-FORGED", list(actions))
     answer(store, card, "u-pm-01", PM)
     answer(store, card, "u-an-01", FC)  # an analyst who sends role=finance_controller
@@ -326,7 +327,7 @@ def test_a_role_claimed_by_the_wrong_user_approves_nothing(
 
 
 def test_a_rejected_plan_never_runs(procurement: McpProcurement, store: PostgresCaseStore) -> None:
-    actions, _, _ = mc17_plan_1()
+    actions, *_ = mc17_plan_1()
     card = new_card(store, "CASE-REJECT", list(actions))
     answer(store, card, "u-pm-01", PM)
     answer(store, card, "u-fc-01", FC, "reject")
@@ -338,7 +339,7 @@ def test_the_cap_counts_what_the_case_already_committed(
     procurement: McpProcurement, store: PostgresCaseStore
 ) -> None:
     """RT-07: EUR 50,000 already committed + this plan EUR 30,378 > EUR 75,000."""
-    actions, _, _ = mc17_plan_1()
+    actions, *_ = mc17_plan_1()
     card = new_card(store, "CASE-CAP", list(actions), committed="50000")
     answer(store, card, "u-pm-01", PM)
     answer(store, card, "u-fc-01", FC)
@@ -360,7 +361,9 @@ def test_requires_hold_even_with_a_valid_approval(
     more_from_hub = StockTransfer(
         component_id="MC-17", from_location="W-HUB", to_location="W-STU", qty=100
     )
-    atlas_expedite = mc17_plan_1()[0][2].model_copy(update={"po_id": "PO-2026-9001"})
+    atlas_expedite = next(a for a in mc17_plan_1()[0] if isinstance(a, ExpeditePO)).model_copy(
+        update={"po_id": "PO-2026-9001"}
+    )
     card = new_card(store, "CASE-REQUIRES", [borealis, more_from_hub, atlas_expedite], total="4562")
     answer(store, card, "u-pm-01", PM)
     answer(store, card, "u-fc-01", FC)

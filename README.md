@@ -52,7 +52,7 @@ docker compose ps                             # περίμενε μέχρι να
 uv sync
 uv run python scripts/prepare_chainlit_frontend.py
 uv run python scripts/check_services.py       # όλα OK; (περιμένει το Neo4j έως 60")
-uv run python -m chainlit run app/ui/main.py -w  # το UI με auto-reload
+uv run python -m chainlit run app/ui/main.py -w # το UI με auto-reload
 ```
 
 | Τι | Πού |
@@ -81,8 +81,9 @@ docker compose run --rm --build seed
   Οι τιμές μένουν όπως παραδόθηκαν: κενό κείμενο = `''` (όχι `NULL`), και το `SUM()` σε ακέραιες
   στήλες επιστρέφει `Decimal`.
 - `documents`: τα **έγγραφα** του `support-data/documents/` στη συλλογή `sg_documents` του pgvector
-  (`scripts/ingest_documents.py`). Χρειάζεται τα Azure embedding keys στο `.env`. Ξαναχτίζεται σε
-  κάθε εκτέλεση (δεν το γράφει η εφαρμογή) και ελέγχει το πλήθος των chunks.
+  **και** του ChromaDB, με τα ίδια vectors (`scripts/ingest_documents.py`). Χρειάζεται τα Azure
+  embedding keys στο `.env`. Ξαναχτίζεται σε κάθε εκτέλεση (δεν το γράφει η εφαρμογή) και ελέγχει
+  το πλήθος των chunks.
 - `memories`: τις 40 εγκεκριμένες **μνήμες παλιών cases** (`approved_incident_memories.jsonl`) στη
   συλλογή `sg_memories` του pgvector (`scripts/ingest_memories.py`). Δεν σβήνει ποτέ όσες έσωσε η
   εφαρμογή (`save_summary`), εκτός με `--reset`.
@@ -97,6 +98,7 @@ docker compose run --rm --build seed
 |---|---|
 | `docker compose ps` | Ποια services τρέχουν και αν είναι healthy |
 | `docker compose run --rm --build seed` | Φορτώνει τα δεδομένα, πάντα με τον τρέχοντα κώδικα |
+| `uv run python scripts/data_quality_report.py` | Αναφορά ποιότητας δεδομένων (μόνο ανάγνωση· `--details` για κάθε εγγραφή) |
 | `docker compose logs -f app` | Logs της εφαρμογής (ή `postgres`, `neo4j`, `chroma`, `external-info`) |
 | `docker compose restart app` | Restart μόνο της εφαρμογής (όπως στο demo: τα δεδομένα μένουν) |
 | `docker compose down` | Σταματάει τα πάντα, **κρατάει** τα δεδομένα |
