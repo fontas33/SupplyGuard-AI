@@ -26,7 +26,7 @@ from app.contracts import (
     Question,
     UserContext,
 )
-from app.fakes import FakeExtractModel, load_users
+from app.fakes import FakeBridge, FakeExtractModel, load_users
 from app.graph.bridge import WorkflowBridge
 from app.graph.follow_up import DATA_CHANGED
 from app.graph.scope import PENALTY_HIDDEN
@@ -249,3 +249,73 @@ def test_cap_zero_is_refused_before_anything_is_read() -> None:
     to_card(s)
     with pytest.raises(BridgeError, match="more than EUR 0"):
         s.bridge.follow_up(PM, CASE, FollowUpKind.WHAT_IF_CAP, new_cap_eur=Decimal("0"))
+
+
+# --- the same answers in FakeBridge (the Interface's tests use it) -----------------------------
+
+Bridge = FakeBridge | WorkflowBridge
+
+
+def both() -> list[Bridge]:
+    return [FakeBridge(), setup().bridge]
+
+
+def card_on(bridge: Bridge) -> Approval:
+    assert isinstance(bridge.start(PM, CASE, TEXT), Question)
+    card = bridge.answer(PM, CASE, {"supplier_id": "S001"})
+    assert isinstance(card, Approval)
+    return card
+
+
+def ask_on(bridge: Bridge, user: UserContext, kind: FollowUpKind) -> FollowUpAnswer:
+    return bridge.follow_up(
+        user,
+        None if kind is FollowUpKind.RESUME_LATEST else CASE,
+        kind,
+        supplier="Helios" if kind is FollowUpKind.WHY_REJECTED else None,
+        new_cap_eur=CAP if kind is FollowUpKind.WHAT_IF_CAP else None,
+    )
+
+
+@pytest.mark.parametrize("user", [PM, FC], ids=["pm", "fc"])
+@pytest.mark.parametrize("kind", ON_THE_CASE)
+def test_both_bridges_give_the_same_text(kind: FollowUpKind, user: UserContext) -> None:
+    fake, graph = both()
+    card_on(fake)
+    card_on(graph)
+    a, b = ask_on(fake, user, kind), ask_on(graph, user, kind)
+    assert (a.status, a.text, a.what_if, a.cover) == (b.status, b.text, b.what_if, b.cover)
+
+
+def test_fake_bridge_resume_between_approvals_and_after_execution() -> None:
+    bridge = FakeBridge()
+    card = card_on(bridge)
+    assert ask_on(bridge, PM, FollowUpKind.RESUME_LATEST).case_id == CASE
+    assert ask_on(bridge, FC, FollowUpKind.RESUME_LATEST).status == "no_case"
+    decision = ApprovalDecision(
+        decision="approve", user_id=PM.user_id, role=PM.role, payload_hash=card.card.payload_hash
+    )
+    for_fc = bridge.decide(PM, CASE, decision)
+    assert isinstance(for_fc, Approval)
+    assert ask_on(bridge, FC, FollowUpKind.RESUME_LATEST).case_id == CASE
+    assert ask_on(bridge, FC, FollowUpKind.WHAT_IF_CAP).status == "answered"
+    fc_decision = decision.model_copy(update={"user_id": FC.user_id, "role": FC.role})
+    assert isinstance(bridge.decide(FC, CASE, fc_decision), Done)
+    for kind in (FollowUpKind.WHAT_IF_CAP, FollowUpKind.PROTECT_TOP_CUSTOMERS):
+        assert ask_on(bridge, PM, kind).status == "data_changed"
+    assert ask_on(bridge, PM, FollowUpKind.WHY_REJECTED).status == "answered"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_fake_bridge_follow_up_is_read_only_and_checks_access(kind: FollowUpKind) -> None:
+    bridge = FakeBridge()
+    card_on(bridge)
+    before = bridge.get_pending(PM, CASE)
+    store = bridge.store
+    rows = (dict(store.cases), list(store.approvals), list(store.audit), dict(store.cards))
+    ask_on(bridge, PM, kind)
+    assert bridge.get_pending(PM, CASE) == before
+    assert rows == (dict(store.cases), list(store.approvals), list(store.audit), dict(store.cards))
+    if kind is not FollowUpKind.RESUME_LATEST:
+        with pytest.raises(BridgeError, match="is not available"):
+            ask_on(bridge, AN, kind)

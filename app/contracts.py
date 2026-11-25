@@ -1166,3 +1166,22 @@ class WorkflowBridgeProtocol(Protocol):
     def explain(self, user: UserContext, case_id: str) -> Explanation:
         """Read-only follow-up: never starts a new case."""
         ...
+
+    def follow_up(
+        self,
+        user: UserContext,
+        case_id: str | None,
+        question: FollowUpKind,
+        *,
+        supplier: str | None = None,
+        new_cap_eur: Decimal | None = None,
+    ) -> FollowUpAnswer:
+        """Read-only follow-up (rule 102): never start(), never a new checkpoint, card or hash,
+        never an LLM. Callable while a card waits (for this user or another role).
+
+        WHY_REJECTED needs supplier (a name or id: only COMPARED with the case's suppliers,
+        never echoed); WHAT_IF_CAP needs new_cap_eur > 0; RESUME_LATEST takes case_id=None.
+        A wrong combination = BridgeError with a hint. WHAT_IF_CAP and PROTECT_TOP_CUSTOMERS
+        recompute with the calc and give numbers only when the recomputed plan has the card's
+        payload_hash (else status data_changed, e.g. after the execution wrote POs)."""
+        ...

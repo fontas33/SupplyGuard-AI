@@ -157,6 +157,14 @@ class CaseView:
     conflicts: Sequence[Conflict] = ()  # the evidence agent's source conflicts (state)
 
 
+def no_plan(case_id: str) -> BridgeError:
+    """ONE text for both bridges: a case without a card has nothing to follow up."""
+    return BridgeError(
+        f"case {case_id} has no plan to ask about (no approval card).",
+        hint="ask once the case shows a card; explain() tells where it stopped",
+    )
+
+
 def case_view(case_id: str, values: Mapping[str, Any]) -> CaseView:
     """The CaseView of a graph checkpoint (WorkflowState values). A case without a plan yet (a
     question, a refusal, no feasible option) has nothing to follow up: BridgeError."""
@@ -164,10 +172,7 @@ def case_view(case_id: str, values: Mapping[str, Any]) -> CaseView:
     options: list[RecoveryOption] = list(values.get("options", []))
     chosen = next((o for o in options if o.option_id == values.get("chosen_option_id")), None)
     if card is None or chosen is None:
-        raise BridgeError(
-            f"case {case_id} has no plan to ask about (no approval card).",
-            hint="ask once the case shows a card; explain() tells where it stopped",
-        )
+        raise no_plan(case_id)
     return CaseView(
         case=values["case"],
         card=card,
