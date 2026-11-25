@@ -23,15 +23,17 @@ from app.contracts import (
     ApprovalDecision,
     BridgeError,
     CaseSummary,
+    Done,
     FollowUpKind,
     Outcome,
     Question,
     Retry,
-    Role,
     UserContext,
 )
 from app.graph.approval import card_deciders
-from app.graph.follow_up import FollowUpQuery, parse_follow_up
+from app.graph.errors import MODEL_ERRORS
+from app.graph.follow_up import FollowUpQuery, next_approver, parse_follow_up
+from app.graph.follow_up import waits_for_user as case_waits_for_user
 from app.ui.auth import get_authenticated_user_context
 from app.ui.bridge import WorkflowUnavailable, get_bridge
 from app.ui.change import FIELD_LABELS, action_label, editable_fields, parse_change
@@ -43,6 +45,8 @@ logger = logging.getLogger(__name__)
 CASES_COMMANDS = {"/cases", "my cases"}
 
 CASE_ID_KEY = "supplyguard_case_id"
+# After a model error: the case_id and message to reuse when the same message is sent again.
+RESEND_KEY = "supplyguard_resend"
 
 WELCOME = (
     "Welcome to **SupplyGuard AI**.\n\n"
@@ -61,16 +65,29 @@ def new_case_id() -> str:
     return str(uuid4())
 
 
+@cl.data_layer  # type: ignore[arg-type]  # typed as BaseDataLayer; get_data_layer accepts None
+def no_chat_history() -> None:
+    """No Chainlit chat history. Chainlit would otherwise use DATABASE_URL (set for the app)
+    for its own tables, which do not exist. Cases persist in the bridge (/cases, resume)."""
+    return None
+
+
 def active_case_id() -> str | None:
     case_id = cl.user_session.get(CASE_ID_KEY)
     return case_id if isinstance(case_id, str) and case_id else None
 
 
-async def call_bridge(user: UserContext, call: Callable[[], Any]) -> Any | None:
+async def call_bridge(
+    user: UserContext,
+    call: Callable[[], Any],
+    on_error: Callable[[BridgeError], None] | None = None,
+) -> Any | None:
     """Run a blocking bridge call; show bridge refusals and unexpected errors as errors."""
     try:
         return await asyncio.to_thread(call)
     except BridgeError as exc:
+        if on_error is not None:
+            on_error(exc)
         await cl.Message(content=str(exc)).send()
     except WorkflowUnavailable as exc:
         logger.error("Workflow unavailable for user %s: %s", user.user_id, exc.__cause__)
@@ -81,25 +98,30 @@ async def call_bridge(user: UserContext, call: Callable[[], Any]) -> Any | None:
     return None
 
 
-def awaiting_role(approval: Approval) -> Role | None:
-    """Who must approve next; None for a blocked card (no approver: only Reject or Change)."""
-    card = approval.card
-    if len(card.approvals_so_far) < len(card.required_roles):
-        return card.required_roles[len(card.approvals_so_far)]
-    return None
-
-
 def is_blocked(approval: Approval) -> bool:
-    """No one can approve: no role left, or the next role has no user (see card_deciders)."""
-    role = awaiting_role(approval)
-    return role is None or role not in card_deciders(approval.card)
+    """No one can approve: no role left, or the next role has no user (only Reject or Change)."""
+    return next_approver(approval.card) is None
+
+
+def waits_for_user(user: UserContext, pending: Outcome) -> bool:
+    """The graph's rule: the case needs this user now. The open case's question counts as
+    this user's (the owner only matters for a Question), so a new message never starts another."""
+    return not isinstance(pending, Done) and case_waits_for_user(user, user.user_id, pending)
 
 
 def next_approver_may_act(user: UserContext, approval: Approval) -> bool:
-    """Same rule as the workflow: the next approver, or on a blocked card a card decider."""
-    if is_blocked(approval):
-        return user.role in card_deciders(approval.card)
-    return user.role == awaiting_role(approval)
+    """The next approver, or on a blocked card a card decider (the graph's rule)."""
+    return waits_for_user(user, approval)
+
+
+def waiting_text(approval: Approval) -> str:
+    """Who the card waits for, in the graph's words: never "waiting for the nobody"."""
+    card = approval.card
+    approver = next_approver(card)
+    if approver is not None:
+        return f"Waiting for approval by **{approver.value}**."
+    deciders = " or ".join(role.value for role in card_deciders(card))
+    return f"Nobody can approve this plan; waiting for **{deciders}** to reject or change it."
 
 
 def typed_answer_field(question: Question) -> str | None:
@@ -109,13 +131,6 @@ def typed_answer_field(question: Question) -> str | None:
     if first is None or (first == "supplier_id" and clarification.supplier_candidates):
         return None
     return first
-
-
-def waits_for_user(user: UserContext, pending: Outcome) -> bool:
-    """True when the open case needs this user now, so a new message must not start another."""
-    if isinstance(pending, Approval):
-        return next_approver_may_act(user, pending)
-    return isinstance(pending, Question | Retry)
 
 
 def actions_for(user: UserContext, outcome: Outcome) -> list[cl.Action]:
@@ -160,8 +175,7 @@ async def show(user: UserContext, outcome: Outcome) -> None:
     cl.user_session.set(CASE_ID_KEY, None if outcome.kind == "done" else outcome.case_id)
     text = outcome_text(outcome)
     if isinstance(outcome, Approval) and not next_approver_may_act(user, outcome):
-        waiting = awaiting_role(outcome)
-        text += f"\n\nWaiting for approval by **{waiting.value if waiting else 'nobody'}**."
+        text += f"\n\n{waiting_text(outcome)}"
     await cl.Message(content=text, actions=actions_for(user, outcome)).send()
 
 
@@ -231,9 +245,7 @@ async def waiting_for_user(user: UserContext) -> list[CaseSummary]:
                 pending = bridge.get_pending(user, case.case_id)
             except BridgeError:
                 continue
-            if pending is None or not waits_for_user(user, pending):
-                continue
-            if isinstance(pending, Question) and case.created_by != user.user_id:
+            if pending is None or not case_waits_for_user(user, case.created_by, pending):
                 continue
             found.append(case)
         return found
@@ -293,8 +305,24 @@ async def on_message(message: cl.Message) -> None:
             await show(user, pending)
             return
 
-    new_id = new_case_id()
-    outcome = await call_bridge(user, lambda: get_bridge().start(user, new_id, message.content))
+    await start_case(user, message.content)
+
+
+async def start_case(user: UserContext, text: str) -> None:
+    """A new case. After a model error the same message again continues the cut case with
+    its case_id, as the bridge's error tells the user; any other message is a new case."""
+    resend = cl.user_session.get(RESEND_KEY)
+    same = isinstance(resend, dict) and resend.get("text") == text
+    case_id = str(resend["case_id"]) if same else new_case_id()
+    cl.user_session.set(RESEND_KEY, None)
+
+    def remember_if_model_error(error: BridgeError) -> None:
+        if isinstance(error.__cause__, MODEL_ERRORS):
+            cl.user_session.set(RESEND_KEY, {"case_id": case_id, "text": text})
+
+    outcome = await call_bridge(
+        user, lambda: get_bridge().start(user, case_id, text), remember_if_model_error
+    )
     if outcome is not None:
         await show(user, outcome)
 

@@ -7,9 +7,10 @@ import re
 GREETINGS = ("hi", "hello", "hey", "good morning", "good afternoon", "good evening")
 THANKS = ("thanks", "thank you", "thanks a lot", "thank you very much")
 HELP_REPLY = (
-    "I can help investigate supply-chain disruptions, explain potential business impact, "
-    "and compare recovery options. The investigation workflow isn't connected yet, "
-    "so I can't run an investigation right now."
+    "I investigate supply-chain disruptions. Describe what happened (supplier, component, "
+    "expected delay and spending limit, if you know them) and I find the customer orders at "
+    "risk, compare recovery options with their evidence, and propose a plan for approval. "
+    "Nothing is ordered until every required role approves. Type /cases to see your cases."
 )
 EMPTY_REPLY = "Please enter a message describing a supply-chain disruption."
 
