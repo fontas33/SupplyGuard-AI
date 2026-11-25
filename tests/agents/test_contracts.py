@@ -10,8 +10,16 @@ from langchain_core.messages import AIMessage
 from markers import needs_support_data
 from quality.fake_agent import call, scripted
 
-from app.agents.contracts import CONTRACT_MODEL_CALLS, ContractTerms, contract_terms
+from app.agents.contracts import (
+    CONTRACT_MODEL_CALLS,
+    ContractTerms,
+    contract_terms,
+    validate_terms,
+)
+from app.agents.tools import EvidenceLedger
+from app.contracts import Evidence
 from app.fakes import FakeProcurement, FakeRetriever, load_users
+from app.graph.policies import load_policies
 
 pytestmark = needs_support_data
 
@@ -87,3 +95,60 @@ def test_a_user_without_procurement_scope_gets_no_contract(user_id: str) -> None
     """Contracts are 'procurement': the public-only user's search returns nothing, so the
     same answer has no evidence behind it."""
     assert run(*search_then(terms_call()), user_id=user_id) is None
+
+
+# --- terms must be for the supplier and component asked about (review #22, Marianthi) -------
+
+
+def contract_evidence(source_id: str) -> Evidence:
+    return Evidence(
+        evidence_id=f"{source_id}#0",
+        source_id=source_id,
+        source_type="contract",
+        access_scope="procurement",
+        claim="contract terms",
+        excerpt="Expedite: fee 6% of PO value.",
+    )
+
+
+def check(**overrides: Any) -> ContractTerms | None:
+    """Terms that pass every OTHER check (contract in force, read by the tools), asked about
+    S001 MC-17: only the supplier / component in the answer differ."""
+    contract = overrides.get("contract_id", "DOC-CON-S001-v3")
+    args: dict[str, Any] = {
+        "supplier_id": "S001",
+        "component_id": "MC-17",
+        "contract_id": contract,
+        "expedite_fee_pct": 6,
+        "evidence_ids": [f"{contract}#0"],
+        "explanation": "Clause 6.",
+    } | overrides
+    ledger = EvidenceLedger()
+    ledger.record([contract_evidence(contract)])
+    return validate_terms(
+        ContractTerms.model_validate(args),
+        ledger,
+        scenario_date=load_policies().scenario_date,
+        supplier_id="S001",
+        component_id="MC-17",
+    )
+
+
+def test_terms_for_the_asked_supplier_and_component_are_accepted() -> None:
+    terms = check()
+    assert terms is not None and (terms.supplier_id, terms.component_id) == ("S001", "MC-17")
+
+
+def test_terms_for_another_supplier_are_refused() -> None:
+    """S002's own contract in force, read by the tools: valid for S002, but not what was asked."""
+    assert check(supplier_id="S002", contract_id="DOC-CON-S002-v1") is None
+
+
+def test_terms_for_another_component_are_refused() -> None:
+    assert check(component_id="XK-4") is None
+
+
+def test_a_refusal_logs_only_ids(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING", logger="app.agents.contracts"):
+        assert check(component_id="XK-4") is None
+    assert "XK-4" in caplog.text and "Clause 6" not in caplog.text
