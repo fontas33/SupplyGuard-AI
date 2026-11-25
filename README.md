@@ -25,7 +25,7 @@ cp .env.example .env        # Windows PowerShell: copy .env.example .env
 Στο `.env` συμπλήρωσε τα κλειδιά **Azure OpenAI** και **LangSmith** (σε ιδιωτικό μήνυμα στο
 Discord, **ποτέ** στο repo). Τα υπόλοιπα έχουν ήδη σωστές τοπικές τιμές.
 Δημιούργησε και βάλε στο `CHAINLIT_AUTH_SECRET` ένα τυχαίο μυστικό:
-`uv run chainlit create-secret` (ή `python -c "import secrets; print(secrets.token_hex(32))"`).
+`uv run python -m chainlit create-secret` (ή `python -c "import secrets; print(secrets.token_hex(32))"`).
 Στη φόρμα login βάλε το όνομα από τη στήλη `name` του `support-data/config/users.csv`. Δεν
 χρειάζεται email: το `user_id` συνδέει το όνομα με τα δικαιώματα, και το PostgreSQL κρατά μόνο
 Argon2id hashes των κωδικών. Τα ονόματα πρέπει να είναι μοναδικά.
@@ -39,6 +39,19 @@ uv run python -m app.ui.auth_admin set-password u-pm-01
 Η εντολή ζητά τον κωδικό δύο φορές χωρίς να τον εμφανίζει. Επανάλαβέ την για κάθε `user_id`
 που θα μπορεί να συνδεθεί. Με όλα τα services σε Docker, χρησιμοποίησε:
 `docker compose exec app python -m app.ui.auth_admin set-password u-pm-01`.
+
+Χρήστες του demo (όλοι από το `users.csv`, ορίζεις κωδικό σε καθέναν):
+
+| Όνομα (login) | `user_id` | Ρόλος |
+|---|---|---|
+| Maria Keller | `u-pm-01` | procurement_manager |
+| Jon Weber | `u-an-01` | operations_analyst |
+| Ines Duarte | `u-ic-01` | incident_coordinator |
+| Paul Novak | `u-fc-01` | finance_controller |
+| Read Only Guest | `u-ro-01` | viewer |
+
+Οι κωδικοί δίνονται ιδιωτικά στην ομάδα, **ποτέ** στο repo. Οι κωδικοί (hashes) ζουν στη βάση:
+το `docker compose down -v` τους σβήνει, οπότε ξανατρέξε το `set-password` για κάθε χρήστη.
 
 ### Τρόπος 1: όλα σε Docker (όπως στο demo)
 ```bash
