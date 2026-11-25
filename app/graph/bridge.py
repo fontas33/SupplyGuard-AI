@@ -159,12 +159,17 @@ class WorkflowBridge:
         tools: ToolBundle | None = None,
         model: BaseChatModel | None = None,
         checkpointer: Checkpointer | None = None,
+        agent_model: BaseChatModel | None = None,
     ) -> WorkflowBridge:
         """The app's bridge: real_tools(), the Postgres checkpointer, get_chat_model().
 
         One per process. A restart = a new WorkflowBridge on the same Postgres: it reads the
         paused cases from the checkpoints. Tests pass a fake model (never a real LLM) and their
         own checkpointer; nothing here is called at import time.
+
+        agent_model (S4): the evidence Deep Agent's model. When the bridge makes the model
+        itself (model=None), the agents get the same get_chat_model(); a caller that passes its
+        own model and no agent_model gets the agent OFF (deterministic evidence only).
         """
         from app.adapters.tools import real_tools
 
@@ -174,6 +179,8 @@ class WorkflowBridge:
             from app.config import get_chat_model
 
             model = get_chat_model()
+            if agent_model is None:
+                agent_model = model
         if checkpointer is None:
             from app.config import get_checkpointer
 
@@ -182,7 +189,7 @@ class WorkflowBridge:
 
         if isinstance(tools.store, PostgresCaseStore):
             tools.store.setup()  # Platform's tables (IF NOT EXISTS, under a lock): safe each start
-        graph = tools.compile(model=model, checkpointer=checkpointer)
+        graph = tools.compile(model=model, checkpointer=checkpointer, agent_model=agent_model)
         return cls(graph, tools.store, simulated=tools.simulated_notice())
 
     # --- calls that move the graph ----------------------------------------------------------
