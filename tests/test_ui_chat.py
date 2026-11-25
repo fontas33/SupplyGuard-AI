@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from app.contracts import UserContext
+from app.contracts import Approval, ClarificationRequest, Question, UserContext
 from app.fakes import FakeBridge, load_users
 from app.ui import main
 
@@ -45,6 +45,7 @@ class Chat:
             "retry": main.on_retry,
             "resume_case": main.on_resume_case,
             "explain_case": main.on_explain_case,
+            "answer_unknown": main.on_answer_unknown,
             "request_change": main.on_request_change,
         }[name]
         asyncio.run(callback(Mock(payload=payload, remove=AsyncMock())))
@@ -79,7 +80,7 @@ def test_chat_start_greets_the_user_when_no_case_waits(chat: Chat) -> None:
 def test_ambiguous_supplier_asks_and_the_answer_leads_to_the_approval_card(chat: Chat) -> None:
     chat.say("Atlas is late with MC-17")
     assert "Which Atlas" in chat.last["content"]
-    assert {b.payload["supplier_id"] for b in chat.buttons} == {"S001", "S006"}
+    assert {b.payload.get("supplier_id") for b in chat.buttons} == {"S001", "S006", None}
     case_id = chat.session[main.CASE_ID_KEY]
 
     chat.press("answer_supplier", case_id=case_id, supplier_id="S001")
@@ -214,3 +215,50 @@ def test_request_change_with_a_bad_value_changes_nothing(chat: Chat) -> None:
 
     assert "not a valid value" in chat.sent[-2]["content"]
     assert chat.buttons[0].payload["payload_hash"] == request.payload["payload_hash"]
+
+
+def test_a_typed_reply_answers_a_question_without_supplier_buttons(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    case_id = chat.session[main.CASE_ID_KEY]
+    question = Question(
+        case_id=case_id,
+        clarification=ClarificationRequest(
+            question="How many days is the delay?", missing_fields=["delay_days"]
+        ),
+    )
+    answers: list[dict[str, str | None]] = []
+
+    def answer(user: UserContext, case: str, given: dict[str, str | None]) -> Question:
+        answers.append(given)
+        return question
+
+    with (
+        patch.object(chat.bridge, "get_pending", return_value=question),
+        patch.object(chat.bridge, "answer", side_effect=answer),
+    ):
+        chat.say("12")
+        chat.press("answer_unknown", case_id=case_id, field="delay_days")
+
+    assert answers == [{"delay_days": "12"}, {"delay_days": None}]
+    assert [b.name for b in main.actions_for(PM, question)] == ["answer_unknown"]
+
+
+def test_a_blocked_card_has_no_approve_and_does_not_crash(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    approval = chat.bridge.get_pending(PM, str(chat.session[main.CASE_ID_KEY]))
+    assert isinstance(approval, Approval)
+    blocked_card = approval.card.model_copy(update={"required_roles": [], "error": "Too large"})
+    blocked = approval.model_copy(update={"card": blocked_card})
+
+    asyncio.run(main.show(PM, blocked))
+
+    assert [b.name for b in chat.buttons] == ["reject", "request_change", "explain_case"]
+
+
+def test_a_new_incident_starts_while_the_case_waits_for_someone_else(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    chat.press("approve", **chat.buttons[0].payload)  # now the finance controller's turn
+
+    chat.say(INCIDENT)
+
+    assert len(chat.bridge.cases) == 2
