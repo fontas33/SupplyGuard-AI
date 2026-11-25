@@ -14,7 +14,10 @@ see app/config.py). This module adds two things (teaching examples 20-21, guide 
 
 redact_trace walks what LangChain and LangGraph put in a run: dicts and lists, but also messages
 and other Pydantic models (the graph state holds HumanMessage, Evidence, IncidentCase), and
-dataclasses. Anything else that is not a plain value is checked through its text.
+dataclasses. Anything else that is not a plain value is sent as its checked text.
+
+Outside the bridge, app.config calls install_redacting_client() at process start, so a LangChain
+call of a script or of the eval judge also reaches LangSmith only through the redacting client.
 """
 
 from __future__ import annotations
@@ -29,6 +32,8 @@ from enum import Enum
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
+
+from pydantic_core import PydanticSerializationError
 
 from app.guardrails.access import FINANCE_PATTERNS, WITHHELD, get_user
 
@@ -53,7 +58,7 @@ def redact_trace(data: Any) -> Any:
     """Walk dicts, lists, strings, Pydantic models (messages, Evidence, the case) and dataclasses.
 
     A model or dataclass comes back as its dict, redacted: the trace shows the same fields. Any
-    other object is checked through its text (str): kept as it is when clean, withheld when not.
+    other object comes back as its checked text (str), clean or not.
     """
     if isinstance(data, str):
         return _redact_text(data)
@@ -66,14 +71,15 @@ def redact_trace(data: Any) -> Any:
     if callable(getattr(data, "model_dump", None)):
         try:
             dumped = data.model_dump(mode="json")
-        except Exception:  # a model with a field JSON cannot hold: check its text below
+        except (PydanticSerializationError, TypeError, ValueError):  # not JSON: its text below
             dumped = None
         if dumped is not None:
             return redact_trace(dumped)
     if dataclasses.is_dataclass(data) and not isinstance(data, type):
         return redact_trace(dataclasses.asdict(data))
-    text = str(data)
-    return data if _redact_text(text) == text else _redact_text(text)
+    # Always the checked text, never the object: LangSmith serializes an object its own way
+    # (to_dict(), dict(), ...), so a clean str() says nothing about what it would send.
+    return _redact_text(str(data))
 
 
 def make_redacting_client(**client_kwargs: Any) -> Client:
@@ -93,6 +99,21 @@ def _tracing_enabled() -> bool:
     from langsmith import utils
 
     return bool(utils.tracing_is_enabled())
+
+
+def install_redacting_client() -> bool:
+    """Make redacting_client() the default LangSmith client of the process. Off: nothing at all.
+
+    case_tracing() covers each graph run of the bridge. This covers what LangChain traces on its
+    own, outside it: the ping of check_services, update_state on a skip, the eval judge. app.config
+    calls it once at process start, after .env is loaded. Returns whether it installed the client.
+    """
+    if not _tracing_enabled():
+        return False
+    import langsmith
+
+    langsmith.configure(client=redacting_client())
+    return True
 
 
 @contextmanager

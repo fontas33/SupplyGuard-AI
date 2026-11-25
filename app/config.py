@@ -194,3 +194,31 @@ def get_checkpointer() -> PostgresSaver:
     graph = build_graph(checkpointer=get_checkpointer(), ...)
     """
     return make_checkpointer()
+
+
+# --- LangSmith: no finance values in traces (Quality, PRO-10) -------------------
+
+# every name langsmith reads: a superset is safe, a missed one would trace with the plain client
+_TRACING_ENV = (
+    "LANGSMITH_TRACING",
+    "LANGSMITH_TRACING_V2",
+    "LANGCHAIN_TRACING_V2",
+    "LANGCHAIN_TRACING",
+)
+
+
+def _trace_through_redaction() -> None:
+    """With tracing on, every LangSmith run of the process goes through Quality's redacting client.
+
+    Runs once, when the process first imports this module (the UI, scripts, evals): a LangChain
+    call outside the bridge (check_services, update_state on a skip, the eval judge) is covered
+    too. Tracing off (the default, and the tests): nothing is imported, so the start stays fast.
+    """
+    if not any(os.getenv(name, "").lower() == "true" for name in _TRACING_ENV):
+        return
+    from app.guardrails.tracing import install_redacting_client
+
+    install_redacting_client()
+
+
+_trace_through_redaction()
