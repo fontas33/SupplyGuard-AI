@@ -70,6 +70,7 @@ from app.contracts import (
     payload_hash,
 )
 from app.platform.case_store import PostgresCaseStore
+from app.platform.mcp_clients import UNAVAILABLE
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = os.getenv("MCP_HOST", "127.0.0.1")  # docker-compose.yml sets 0.0.0.0
@@ -131,19 +132,31 @@ def setup() -> None:
 
 @contextmanager
 def transaction() -> Iterator[Any]:
-    """One connection, one transaction, rows as dicts."""
+    """One connection, one transaction, rows as dicts.
+
+    PostgreSQL down (before or during the call) = ToolError marked UNAVAILABLE: the client
+    turns it into McpUnavailable, a Retry for the graph, not a bug. The transaction is rolled
+    back, so nothing half-written stays. The URL is never printed: it carries the password.
+    """
     from psycopg import OperationalError
     from psycopg.rows import dict_row
+
+    def down(exc: OperationalError) -> ToolError:
+        return ToolError(
+            f"{UNAVAILABLE} PostgreSQL not reachable ({type(exc).__name__}). "
+            "Hint: docker compose up -d postgres"
+        )
 
     try:
         setup()
         conn = get_pg_connection()
-    except OperationalError as exc:  # the URL is not printed: it carries the password
-        raise ToolError(
-            f"PostgreSQL not reachable ({type(exc).__name__}). Hint: docker compose up -d postgres"
-        ) from None
-    with conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
-        yield cur
+    except OperationalError as exc:
+        raise down(exc) from None
+    try:
+        with conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+            yield cur
+    except OperationalError as exc:  # the connection was lost during the call
+        raise down(exc) from None
 
 
 def _query(sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:

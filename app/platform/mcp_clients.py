@@ -56,11 +56,27 @@ AGENT_READ_TOOLS = frozenset(
 
 
 class McpToolError(RuntimeError):
-    """The server answered with an error (isError). The message is the server's text."""
+    """The server answered with an error (isError): a call it does not accept. A bug for the
+    graph (no Retry). The message is the server's text."""
 
 
 class McpUnavailable(RuntimeError):
-    """The server could not be reached at all."""
+    """The service is down, for now: the server cannot be reached or did not answer in time,
+    or a service it needs (PostgreSQL) is down behind it. The graph shows a Retry."""
+
+
+# How a server says "a service I need is down" in a tool error (procurement: PostgreSQL). The
+# client turns that answer into McpUnavailable, not McpToolError: it is temporary, not a bug.
+UNAVAILABLE = "[unavailable]"
+
+
+def _transport_errors() -> tuple[type[BaseException], ...]:
+    """What "the server cannot be reached" looks like inside the MCP client (connection refused,
+    an HTTP error status, the session dropped). Anything else is a bug and goes up as itself."""
+    import httpx
+    from mcp.shared.exceptions import McpError
+
+    return (OSError, httpx.HTTPError, McpError)
 
 
 class _Loop:
@@ -76,7 +92,12 @@ class _Loop:
                 cls._loop = asyncio.new_event_loop()
                 threading.Thread(target=cls._loop.run_forever, daemon=True).start()
             loop = cls._loop
-        return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            return future.result(timeout)
+        except TimeoutError:
+            future.cancel()  # the slow call must not keep running on the shared loop
+            raise
 
 
 def _root_cause(error: BaseException) -> BaseException:
@@ -105,15 +126,21 @@ class McpCaller:
                 return await session.call_tool(tool, dict(arguments))
 
     def _run(self, tool: str | None, arguments: Mapping[str, Any]) -> Any:
+        hint = f"Hint: docker compose up -d {self.service}"
         try:
             return _Loop.run(self._session(tool, arguments), self.timeout)
-        except BaseException as exc:  # the MCP client groups its errors: show the real cause
+        except TimeoutError:
+            raise McpUnavailable(
+                f"{self.service} MCP server at {self.url} did not answer within "
+                f"{self.timeout:g} s. {hint}"
+            ) from None
+        except Exception as exc:  # the MCP client groups its errors: look at the real cause
             cause = _root_cause(exc)
-            if isinstance(cause, McpToolError):
-                raise cause from None
+            if not isinstance(cause, _transport_errors()):
+                raise cause from None  # a bug (KeyError, TypeError...): itself, never a Retry
             raise McpUnavailable(
                 f"{self.service} MCP server not reachable at {self.url} "
-                f"({type(cause).__name__}: {cause}). Hint: docker compose up -d {self.service}"
+                f"({type(cause).__name__}: {cause}). {hint}"
             ) from cause
 
     def list_tools(self) -> list[str]:
@@ -124,6 +151,8 @@ class McpCaller:
         result = self._run(tool, arguments)
         if result.isError:
             text = " ".join(getattr(c, "text", "") for c in result.content)
+            if UNAVAILABLE in text:  # the server is up, a service behind it is not: Retry
+                raise McpUnavailable(f"{self.service}: {text}")
             raise McpToolError(text or f"{tool} failed")
         data = result.structuredContent
         if isinstance(data, dict) and set(data) == {"result"}:
