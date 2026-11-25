@@ -163,3 +163,25 @@ def test_filesystem_is_state_only_and_execute_cannot_run(
         m for m in result["messages"] if isinstance(m, ToolMessage) and m.name == "execute"
     ]
     assert "not support" in str(executed.content).lower() or executed.status == "error"
+
+
+def test_the_prompt_asks_for_the_notice_and_the_emails_separately() -> None:
+    """Real-LLM smoke (25/11): one broad search never reached the supplier's e-mail, so the
+    notice/e-mail conflict was never seen. The prompt now asks for both by document type."""
+    import re
+    from typing import get_args
+
+    from app.agents.evidence import EVIDENCE_PROMPT
+    from app.contracts import DocType
+
+    asked = set(re.findall(r'doc_types \["([a-z_]+)"\]', EVIDENCE_PROMPT))
+    assert asked == {"supplier_notice", "email"}
+    assert asked <= set(get_args(DocType))  # a renamed DocType makes this red
+
+
+@pytest.mark.parametrize("eval_detail", ["Atlas", "MC-17", "S001", "12", "16", "Helios"])
+def test_the_prompt_copies_nothing_from_the_eval_cases(eval_detail: str) -> None:
+    """Rule 42: examples in a prompt are not the eval cases (the model would copy them)."""
+    from app.agents.evidence import EVIDENCE_PROMPT
+
+    assert eval_detail not in EVIDENCE_PROMPT

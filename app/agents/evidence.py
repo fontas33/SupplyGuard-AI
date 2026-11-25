@@ -71,9 +71,13 @@ PRECEDENCE_NAME = {
 }
 
 EVIDENCE_PROMPT = f"""You collect evidence for a supplier-disruption case.
-Find the documents and facts that matter: the supplier's notice and e-mails about the delay,
-the contract terms in force (ask the "contracts" subagent), qualification records, the open
-purchase orders, similar past cases, and the upstream manufacturers of the suppliers.
+First, for the DELAYED supplier, run separate searches with search_documents:
+  1. doc_types ["supplier_notice"]: its formal notice about the delay;
+  2. doc_types ["email"]: e-mails from its staff about the same delay.
+Compare what each says (delay days, dates, quantities).
+Then find the other facts that matter: the contract terms in force (ask the "contracts"
+subagent), qualification records, the open purchase orders, similar past cases, and the
+upstream manufacturers of the suppliers.
 When two sources give different values for the same fact (e.g. delay days in a notice and in an
 e-mail), report it as a conflict with each value and its evidence_id. Do not decide which one
 wins: the system decides by policy.
