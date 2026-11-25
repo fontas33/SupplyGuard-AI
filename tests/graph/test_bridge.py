@@ -279,6 +279,28 @@ def test_a_change_to_a_tier_boundary_gets_the_right_roles_and_the_pm_can_reject(
 
 
 @BRIDGES
+def test_a_card_with_only_a_capacity_block_cannot_be_approved_but_its_roles_can_reject(
+    make: Make,
+) -> None:
+    """qty 4,000 > capacity 3,000: roles stay PM + FC (both have a user); the block stops it."""
+    s = make([])
+    card = to_card(s, "B-CAP")
+    blocked = s.bridge.decide(PM, "B-CAP", qty_change(card, 4000))
+    assert isinstance(blocked, Approval)
+    assert [w.check for w in blocked.card.warnings if w.severity == "block"] == ["capacity"]
+    assert [r.value for r in blocked.card.required_roles] == [
+        "procurement_manager",
+        "finance_controller",
+    ]
+    refused = s.bridge.decide(PM, "B-CAP", decision(blocked, PM))
+    assert isinstance(refused, Approval) and "cannot be approved" in str(refused.card.error)
+    assert refused.card.approvals_so_far == []
+    done = s.bridge.decide(FC, "B-CAP", decision(blocked, FC, "reject"))
+    assert isinstance(done, Done) and done.status == "rejected"
+    assert not s.procurement.executed
+
+
+@BRIDGES
 @pytest.mark.parametrize("qty", [8000, 1_000_000], ids=["fd-only", "no-tier"])
 def test_the_pm_can_change_a_card_nobody_can_approve_back(make: Make, qty: int) -> None:
     s = make([])
