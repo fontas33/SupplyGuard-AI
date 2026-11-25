@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
+from app.guardrails.tracing import redact_trace
 from evals.dataset import load_golden
 
 if TYPE_CHECKING:
@@ -69,7 +70,8 @@ def judge_evaluator(model: BaseChatModel) -> Any:
         return {
             "key": "answer_quality",
             "score": int(verdict.score >= PASS_SCORE),
-            "comment": f"{verdict.score}/5: {verdict.reasoning}",
+            # feedback goes to LangSmith outside hide_inputs / hide_outputs: redact it here
+            "comment": redact_trace(f"{verdict.score}/5: {verdict.reasoning}"),
         }
 
     return answer_quality
