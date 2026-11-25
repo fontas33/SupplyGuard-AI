@@ -88,7 +88,11 @@ def test_every_kill_point_resumes_and_executes_once(
     model = extract(**{**ATLAS_12, "supplier_text": "Atlas Components"})
     with pytest.raises(Killed):
         demo.start(kill_at, case_id=case_id, tools=process_tools(), model=model, die=die)
-    capsys.readouterr()
+    wrote = re.findall(r"^\[start\] wrote (\S+)$", capsys.readouterr().out, re.M)
+    if kill_at == "inside_execute":  # the stored write, printed before the kill (#27)
+        assert len(wrote) == 1 and wrote[0].startswith(f"{case_id}:")
+    else:
+        assert wrote == []
 
     done = demo.resume(case_id, tools=process_tools())  # a NEW process
     assert isinstance(done, Done) and done.status == "executed"
@@ -143,6 +147,11 @@ def test_a_real_kill_9_at_every_point_resumes_and_executes_once(case_id: str, ki
     found = re.search(r"case_id=(\S+)", proc.stdout)
     assert found is not None, proc.stdout
     killed = found.group(1)
+    wrote = re.findall(r"^\[start\] wrote (\S+)$", proc.stdout, re.M)  # flushed before -9
+    if kill_at == "inside_execute":
+        assert len(wrote) == 1 and wrote[0].startswith(f"{killed}:"), proc.stdout
+    else:
+        assert wrote == []
 
     done = demo.resume(killed, tools=process_tools())  # a NEW process
     assert isinstance(done, Done) and done.status == "executed", done
