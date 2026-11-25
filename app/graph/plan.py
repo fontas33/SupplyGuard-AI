@@ -470,8 +470,12 @@ def check_plan(
     committed: Decimal,
     policies: Policies,
     evidence_ids: Sequence[str],
+    source_findings: Sequence[ChallengeFinding] = (),
 ) -> CheckedPlan:
     """Cost, option_findings, approval roles, payload_hash and the card for these actions.
+
+    source_findings: the evidence agent's source conflicts ("warn"), added to card.warnings
+    after the plan's own findings. They never block and never enter the payload_hash.
 
     Pure (reads only data/policies). ONE function for the graph (ChallengeNode) and the
     FakeBridge: a change gets the same cost, the same block and the same hash in both.
@@ -488,7 +492,7 @@ def check_plan(
             ChallengeFinding(severity="block", check="approval_tier", message=str(exc)),
             *findings,
         ]
-    findings = [*missing_approvers(roles, load_role_directory()), *findings]
+    findings = [*missing_approvers(roles, load_role_directory()), *findings, *source_findings]
     error = None
     if blocks:
         error = "The changed plan is blocked: " + "; ".join(blocks) + " Change it or reject."
@@ -531,6 +535,7 @@ class ChallengeNode:
             committed=committed,
             policies=self.policies,
             evidence_ids=[e.evidence_id for e in state.get("evidence", [])],
+            source_findings=state.get("source_findings", []),
         )
         option, findings, blocks, card = (
             checked.option,

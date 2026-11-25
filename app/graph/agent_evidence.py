@@ -9,8 +9,10 @@ What the node does:
 - runs the agent (app/agents/evidence.py) with the logged-in user; the agent only READS;
 - adds the agent's VALIDATED evidence to the deterministic evidence of investigate, each
   evidence_id once (the deterministic items come first and are never replaced);
-- adds the source conflicts (resolved by code) and the security findings of documents the
-  agent read that investigate had not reported yet (audit injection_reported, as investigate);
+- adds the source conflicts (resolved by code), their "warn" findings for card.warnings
+  (source_findings: shown to the approver, never in the payload_hash), and the security
+  findings of documents the agent read that investigate had not reported yet (audit
+  injection_reported, as investigate);
 - the numbers are never touched: impact, options, cost and the card's actions and payload_hash
   come from the calc. Only card.evidence_ids may grow (tests: same hash with and without agent).
 
@@ -199,4 +201,6 @@ class InvestigateEvidenceNode:
             update["conflicts"] = result.conflicts
         if findings:
             update["security_findings"] = findings
+        if result.conflict_findings:  # "warn": on the card, not in the hash (review S4, 5A)
+            update["source_findings"] = result.conflict_findings
         return update
