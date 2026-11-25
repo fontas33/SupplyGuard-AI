@@ -58,6 +58,7 @@ WELCOME = (
 )
 NO_OPEN_CASE = "There is no open case to ask about. Describe an incident, or open one with /cases."
 WORKFLOW_ERROR = "Something went wrong while running the workflow. Nothing was changed; try again."
+WORKING = "Working on it… investigating the incident can take up to half a minute."
 
 
 def new_case_id() -> str:
@@ -96,6 +97,20 @@ async def call_bridge(
         logger.exception("Workflow call failed for user %s", user.user_id)
         await cl.Message(content=WORKFLOW_ERROR).send()
     return None
+
+
+async def call_with_progress(
+    user: UserContext,
+    call: Callable[[], Any],
+    on_error: Callable[[BridgeError], None] | None = None,
+) -> Any | None:
+    """A call that runs the investigation (start, answer): a progress line while it runs."""
+    progress = cl.Message(content=WORKING)
+    await progress.send()
+    try:
+        return await call_bridge(user, call, on_error)
+    finally:
+        await progress.remove()
 
 
 def is_blocked(approval: Approval) -> bool:
@@ -293,7 +308,7 @@ async def on_message(message: cl.Message) -> None:
         if pending is not None and waits_for_user(user, pending):
             field = typed_answer_field(pending) if isinstance(pending, Question) else None
             if field is not None:
-                outcome = await call_bridge(
+                outcome = await call_with_progress(
                     user, lambda: get_bridge().answer(user, case_id, {field: message.content})
                 )
                 if outcome is not None:
@@ -320,7 +335,7 @@ async def start_case(user: UserContext, text: str) -> None:
         if isinstance(error.__cause__, MODEL_ERRORS):
             cl.user_session.set(RESEND_KEY, {"case_id": case_id, "text": text})
 
-    outcome = await call_bridge(
+    outcome = await call_with_progress(
         user, lambda: get_bridge().start(user, case_id, text), remember_if_model_error
     )
     if outcome is not None:
@@ -335,7 +350,7 @@ def _case_id(action: cl.Action) -> str:
 async def on_answer_supplier(action: cl.Action) -> None:
     user = get_authenticated_user_context()
     case_id, supplier_id = _case_id(action), str(action.payload["supplier_id"])
-    outcome = await call_bridge(
+    outcome = await call_with_progress(
         user, lambda: get_bridge().answer(user, case_id, {"supplier_id": supplier_id})
     )
     await finish(user, action, outcome)
@@ -345,7 +360,9 @@ async def on_answer_supplier(action: cl.Action) -> None:
 async def on_answer_unknown(action: cl.Action) -> None:
     user = get_authenticated_user_context()
     case_id, field = _case_id(action), str(action.payload["field"])
-    outcome = await call_bridge(user, lambda: get_bridge().answer(user, case_id, {field: None}))
+    outcome = await call_with_progress(
+        user, lambda: get_bridge().answer(user, case_id, {field: None})
+    )
     await finish(user, action, outcome)
 
 

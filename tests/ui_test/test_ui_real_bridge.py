@@ -26,7 +26,8 @@ GOLDEN_TEXT = "Atlas Components says MC-17 is 12 days late"
 def real_chat(**fields: Any) -> Iterator[Chat]:
     rig = Rig()
     rig.build(extract(**{**ATLAS_12, **fields}))
-    with chat_on(Chat(WorkflowBridge(rig.app, rig.store))) as state:
+    bridge = WorkflowBridge(rig.app, rig.store, read=rig.reader())  # as WorkflowBridge.real()
+    with chat_on(Chat(bridge)) as state:
         yield state
 
 
@@ -136,6 +137,19 @@ def test_a_typed_delay_answers_the_question(chat_without_delay: Chat) -> None:
     chat.say("12")
 
     assert "Proposed action" in chat.last["content"]
+
+
+def test_a_follow_up_answers_on_the_open_card_and_changes_nothing(chat: Chat) -> None:
+    chat.say(TEXT)
+    chat.press("answer_supplier", **chat.buttons[0].payload)
+    case_id = chat.session[main.CASE_ID_KEY]
+    card = chat.bridge.get_pending(PM, case_id).card
+
+    chat.say("Why did you reject Supplier Helios?")
+
+    assert "lead time 21 days" in chat.last["content"]
+    assert chat.session[main.CASE_ID_KEY] == case_id
+    assert chat.bridge.get_pending(PM, case_id).card.payload_hash == card.payload_hash
 
 
 def test_a_workflow_that_cannot_start_is_reported_as_unavailable(
