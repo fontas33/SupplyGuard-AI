@@ -140,12 +140,14 @@ def test_after_every_eval_run_the_tables_are_reset() -> None:
     assert "reset και cleanup (§1)" in DEMO.split("## 3.")[1]
 
 
-def test_azure_down_in_the_chat_opens_a_new_case() -> None:
-    """#27 (Antonia): the chat sends every message on a new case_id (app/ui/main.py), so pressing
-    again leaves the cut case behind; the row says so, that the tables reset keeps it (it rebuilds
-    only the CSV tables), and how to delete it (cleanup by its id, test_model_errors.py)."""
+def test_azure_down_in_the_chat_continues_the_same_case() -> None:
+    """The chat sends the same message again on the cut case's case_id (app/ui/main.py,
+    start_case), so pressing again continues it; another message opens a new case and leaves
+    the cut one behind. The row says so, that the tables reset keeps it (it rebuilds only the
+    CSV tables), and how to delete it (cleanup by its id, test_model_errors.py)."""
     row = next(line for line in DEMO.splitlines() if "did not answer" in line)
-    assert "**νέα υπόθεση**" in row
+    assert "το ίδιο μήνυμα ξανά συνεχίζει την ίδια υπόθεση (ίδιο case_id)" in row
+    assert "Ένα άλλο μήνυμα ανοίγει νέα" in row
     assert "**δεν** τη σβήνει" in row
     assert "cleanup(prefix='<case_id>')" in row
 
