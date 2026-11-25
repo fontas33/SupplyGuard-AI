@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -52,6 +52,8 @@ from app.contracts import (
     WaitingFor,
     can_see_case,
 )
+from app.graph.agent_evidence import NODE as EVIDENCE_NODE
+from app.graph.agent_evidence import skipped_on_resume
 from app.graph.errors import TOOL_ERRORS, failed_reason, internal_error
 from app.graph.routes import approval_complete
 from app.graph.scope import (
@@ -91,10 +93,17 @@ NEXT_STEP_HINT = {
 # Interface treats as read-only never calls a model (cost, latency, a second extraction). A run
 # cut at any other node is NOT continued there: intake calls the model (-> None + a log line, the
 # user sends the message again: a new case); execute / wait_retry are a Retry (the user decides).
-# S4: the Deep Agent node calls an LLM too, so it must stay OUT of this set (one place to edit).
+# S4: the Deep Agent node calls an LLM too, so it stays OUT of this set (one place to edit).
 NODES_WITHOUT_LLM: frozenset[str] = frozenset(
     {"clarify", "investigate", "options", "challenge", "approve", "report", "refuse"}
 )
+# LLM nodes get_pending may SKIP on resume: it writes this output in the node's place (no model
+# call) and goes on. Only for a node whose LLM adds nothing the card's numbers depend on (S4,
+# choice A: the evidence agent; without it the card has investigate's evidence, same hash).
+# intake is NOT here: without its extraction there is no case to continue.
+SKIPPED_ON_RESUME: dict[str, Callable[[], dict[str, Any]]] = {
+    EVIDENCE_NODE: lambda: {"trace": [skipped_on_resume()]},
+}
 CUT_IN_LLM_NODE = "stopped while the model read the message (at {nodes}); nothing else ran"
 # How the graph ended -> what the UI shows. blocked = no plan could pass the rules: nothing ran.
 DONE_STATUS: dict[str, DoneStatus] = {
@@ -281,7 +290,9 @@ class WorkflowBridge:
 
         After a restart: a run that was cut BEFORE any approval in a node WITHOUT an LLM
         (NODES_WITHOUT_LLM, e.g. inside investigate, after the graph query) is finished here
-        once, from its checkpoint, so the user gets the card without being asked again. Safe:
+        once, from its checkpoint, so the user gets the card without being asked again. A run
+        cut inside the evidence agent (SKIPPED_ON_RESUME) is finished too, WITHOUT the agent:
+        the trace says "evidence agent skipped on resume", the card has the same hash. Safe:
         before approval nothing is written outside the case store, and investigate does not
         create the case twice (S3 choice A). No model is ever called here: a run cut inside
         intake (the LLM) gives None and a log line; the user sends the message again.
@@ -309,6 +320,7 @@ class WorkflowBridge:
                 logger.warning(
                     "bridge: case %s was cut at %s; continuing it", case_id, snapshot.next
                 )
+                self._skip_llm_nodes(case_id, snapshot)
                 self._invoke(user, case_id, None, step="resume")  # a bug here: failed too (#15)
                 snapshot = self.graph.get_state(_config(case_id))
         return self._pending(user, case_id, snapshot)
@@ -413,8 +425,16 @@ class WorkflowBridge:
 
     @staticmethod
     def _resumable(snapshot: StateSnapshot) -> bool:
-        """Every node the cut run would continue with runs without an LLM."""
-        return set(snapshot.next) <= NODES_WITHOUT_LLM
+        """Every node the cut run would continue with runs without an LLM (or is skipped)."""
+        return set(snapshot.next) <= NODES_WITHOUT_LLM | SKIPPED_ON_RESUME.keys()
+
+    def _skip_llm_nodes(self, case_id: str, snapshot: StateSnapshot) -> None:
+        """Write the skip output AS the LLM node (update_state(as_node=...)): LangGraph then
+        sees the node done and the run goes on with the next one (options). No model call."""
+        for node in snapshot.next:
+            if node in SKIPPED_ON_RESUME:
+                logger.warning("bridge: case %s: %s skipped on resume (no LLM)", case_id, node)
+                self.graph.update_state(_config(case_id), SKIPPED_ON_RESUME[node](), as_node=node)
 
     def _values(self, case_id: str) -> dict[str, Any]:
         values: dict[str, Any] = self.graph.get_state(_config(case_id)).values
