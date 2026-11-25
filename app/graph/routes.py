@@ -42,12 +42,18 @@ def route_after_challenge(state: WorkflowState) -> Literal["approve", "report"]:
 
 
 def approval_complete(state: WorkflowState) -> bool:
-    """Every required role approved THIS card (same hash), in order."""
+    """Every required role approved THIS card (same hash), in order.
+
+    A card with NO required_roles is never complete: 0 approvals == 0 roles would send an
+    unapprovable card (above every tier) to execute. Second line of defence after
+    check_answer, which already refuses approve on such a card.
+    """
     card = state.get("approval")
     if card is None or state.get("last_decision") != "approve":
         return False
     return (
-        state.get("approved_hash") == card.payload_hash
+        bool(card.required_roles)
+        and state.get("approved_hash") == card.payload_hash
         and len(card.approvals_so_far) == len(card.required_roles)
         and state.get("approvers", []) == card.approvals_so_far
     )
