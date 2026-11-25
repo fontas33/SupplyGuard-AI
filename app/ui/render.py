@@ -28,11 +28,27 @@ def eur(value: Decimal | None) -> str:
     return HIDDEN if value is None else f"€{value:,.2f}"
 
 
+def order_preview(order_ids: list[str], shown: int = 5) -> str:
+    """The first few order ids; the rest as a count, so a long list does not fill the chat."""
+    if not order_ids:
+        return ""
+    more = len(order_ids) - shown
+    return f" ({', '.join(order_ids[:shown])}" + (f" and {more} more)" if more > 0 else ")")
+
+
 def impact_lines(impact: Impact) -> list[str]:
+    cover = sorted(impact.days_of_cover.items(), key=lambda item: item[1])
+    runs_out = ", ".join(f"{place} {days:g} days" for place, days in cover[:3])
     return [
+        f"- Usable stock: **{impact.usable:,}** of {impact.on_hand:,} units "
+        f"({impact.reserved:,} reserved, {impact.quarantined:,} quarantined)",
+        f"- Affected products: {', '.join(impact.affected_products) or 'none'}",
+        f"- First stock-out: day {impact.first_stockout_day}"
+        + (f"; runs out first: {runs_out}" if runs_out else ""),
         f"- Revenue at risk: **{eur(impact.revenue_at_risk_eur)}** (exposure, not expected loss)",
         f"- Late-delivery penalty exposure: **{eur(impact.penalty_exposure_eur)}**",
-        f"- Orders at risk: {', '.join(impact.at_risk_order_ids) or 'none'}",
+        f"- Orders at risk: {len(impact.at_risk_order_ids)}"
+        + order_preview(impact.at_risk_order_ids),
         f"- Uncovered units: {impact.uncovered_units}",
     ]
 

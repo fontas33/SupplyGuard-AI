@@ -13,10 +13,20 @@ from app.contracts import WorkflowBridgeProtocol
 from app.fakes import FakeBridge
 
 
+class WorkflowUnavailable(Exception):
+    """The real workflow could not be built (a missing key, PostgreSQL down...)."""
+
+
 @cache
 def get_bridge() -> WorkflowBridgeProtocol:
     if os.getenv("SUPPLYGUARD_BRIDGE", "real").strip().lower() == "fake":
         return FakeBridge()
     from app.graph.bridge import WorkflowBridge
 
-    return WorkflowBridge.real()
+    try:
+        return WorkflowBridge.real()
+    except Exception as exc:
+        raise WorkflowUnavailable(
+            "The workflow is not available. Check the .env keys (Azure OpenAI) and that "
+            "PostgreSQL is running."
+        ) from exc
