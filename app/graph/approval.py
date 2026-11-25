@@ -42,7 +42,7 @@ class ApprovalAnswer(BaseModel):
 
 
 BLOCKED_CARD_DECIDERS: tuple[Role, ...] = (Role.PROCUREMENT_MANAGER,)
-"""Who may decide on a card with NO required_roles, and only reject / change it.
+"""Who may also reject / change a card nobody can approve (no roles, or a role no user has).
 
 A change can push the cost above every approval tier (e.g. qty 1,000,000): check_plan then
 gives required_roles=[] and an "approval_tier" block. Nobody may approve such a card, but
@@ -53,9 +53,19 @@ Approve stays impossible: the block finding refuses it, and so does the empty ro
 """
 
 
+NO_APPROVER_CHECKS = ("approver_exists", "approval_tier")
+
+
 def card_deciders(card: ApprovalRequest) -> list[Role]:
-    """The roles that may reject or change this card: its own roles, or the PM if it has none."""
-    return list(card.required_roles) or list(BLOCKED_CARD_DECIDERS)
+    """The roles that may reject or change this card: its own roles, plus the PM when nobody
+    can approve it (no roles, a tier above the table, or a required role no user has)."""
+    roles = list(card.required_roles)
+    stuck = not roles or any(
+        w.severity == "block" and w.check in NO_APPROVER_CHECKS for w in card.warnings
+    )
+    if stuck:
+        roles += [r for r in BLOCKED_CARD_DECIDERS if r not in roles]
+    return roles
 
 
 def expected_role_index(card: ApprovalRequest) -> int:
