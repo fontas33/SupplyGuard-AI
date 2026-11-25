@@ -208,7 +208,14 @@ class McpProcurement:
 
 
 class McpRiskFeed:
-    """RiskFeed (app/contracts.py) over the external-info MCP server."""
+    """RiskFeed (app/contracts.py) over the external-info MCP server.
+
+    RiskAlert checks the SHAPE of an alert, not what its `text` says: that is third-party text.
+    Given to an agent, quality_middleware() scans and wraps it. Read by code outside an agent,
+    scan it there: scan_for_injection(alert.text, f"mcp:external-info#{alert.region}")
+    (app/guardrails; the same source_id as the workflow challenge). Not scanned here: the
+    platform does not import the guardrails, and a second scan would double the findings.
+    """
 
     def __init__(self, url: str | None = None, *, timeout: float = 15.0) -> None:
         self.mcp = McpCaller(

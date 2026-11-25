@@ -20,6 +20,7 @@ names the source, never quotes it, and no CSV row text ever reaches an answer (R
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -86,6 +87,15 @@ NEXT_STEP_HINT = {
     "approval": "decide() it first",
     "retry": "retry() the approved steps first",
 }
+# The nodes get_pending may FINISH after a restart: none of them calls an LLM, so the method the
+# Interface treats as read-only never calls a model (cost, latency, a second extraction). A run
+# cut at any other node is NOT continued there: intake calls the model (-> None + a log line, the
+# user sends the message again: a new case); execute / wait_retry are a Retry (the user decides).
+# S4: the Deep Agent node calls an LLM too, so it must stay OUT of this set (one place to edit).
+NODES_WITHOUT_LLM: frozenset[str] = frozenset(
+    {"clarify", "investigate", "options", "challenge", "approve", "report", "refuse"}
+)
+CUT_IN_LLM_NODE = "stopped while the model read the message (at {nodes}); nothing else ran"
 # How the graph ended -> what the UI shows. blocked = no plan could pass the rules: nothing ran.
 DONE_STATUS: dict[str, DoneStatus] = {
     "executed": "executed",
@@ -149,6 +159,9 @@ class WorkflowBridge:
     ) -> None:
         self.graph = graph
         self.store = store
+        # One lock per case: two tabs on the same case never continue a cut run twice.
+        self._case_locks: dict[str, threading.Lock] = {}
+        self._case_locks_guard = threading.Lock()
         # e.g. "graph: simulated" (a fake part): shown by explain(), never a silent fake in the demo
         self.simulated = list(simulated)
 
@@ -266,17 +279,38 @@ class WorkflowBridge:
     def get_pending(self, user: UserContext, case_id: str) -> Waiting | None:
         """What the case waits for (the SAME question, card or retry as before), or None.
 
-        After a restart: a run that was cut BEFORE any approval (e.g. inside investigate,
-        after the graph query) is finished here once, from its checkpoint, so the user gets
-        the card without being asked again. Safe: before approval nothing is written outside
-        the case store, and investigate does not create the case twice (S3 choice A).
+        After a restart: a run that was cut BEFORE any approval in a node WITHOUT an LLM
+        (NODES_WITHOUT_LLM, e.g. inside investigate, after the graph query) is finished here
+        once, from its checkpoint, so the user gets the card without being asked again. Safe:
+        before approval nothing is written outside the case store, and investigate does not
+        create the case twice (S3 choice A). No model is ever called here: a run cut inside
+        intake (the LLM) gives None and a log line; the user sends the message again.
         A run cut at execute is NOT continued here: that is a Retry (the user decides).
+
+        Two tabs on the same case: a lock per case_id around the continuation, and the state
+        is read AGAIN inside it, so the second tab finds the run finished and only reads it.
+        LIMITATION: the lock lives in this process (one Chainlit process in the demo). Several
+        processes on the same Postgres are not covered.
         """
         snapshot = self._visible(user, case_id)
-        if snapshot.next and not snapshot.interrupts and "execute" not in snapshot.next:
-            logger.warning("bridge: case %s was cut at %s; continuing it", case_id, snapshot.next)
-            self._invoke(user, case_id, None, step="resume")  # a bug here: failed too (#15)
-            snapshot = self.graph.get_state(_config(case_id))
+        if not self._cut(snapshot):
+            return self._pending(user, case_id, snapshot)
+        if not self._resumable(snapshot):
+            logger.warning(
+                "bridge: case %s was cut at %s (an LLM node): not continued by get_pending; "
+                "the user sends the message again",
+                case_id,
+                snapshot.next,
+            )
+            return None
+        with self._case_lock(case_id):
+            snapshot = self.graph.get_state(_config(case_id))  # another tab may have finished it
+            if self._cut(snapshot) and self._resumable(snapshot):
+                logger.warning(
+                    "bridge: case %s was cut at %s; continuing it", case_id, snapshot.next
+                )
+                self._invoke(user, case_id, None, step="resume")  # a bug here: failed too (#15)
+                snapshot = self.graph.get_state(_config(case_id))
         return self._pending(user, case_id, snapshot)
 
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
@@ -287,6 +321,11 @@ class WorkflowBridge:
         """ "What did you do?": from the trace, read-only, never starts anything."""
         snapshot = self._visible(user, case_id)
         values = snapshot.values
+        if self._cut(snapshot) and not self._resumable(snapshot):  # cut inside intake: no ending
+            raise BridgeError(
+                f"case {case_id} {CUT_IN_LLM_NODE.format(nodes=', '.join(snapshot.next))}.",
+                hint="send the message again: it starts a new case",
+            )
         waiting = self._pending(user, case_id, snapshot)
         status: ExplainStatus
         waiting_for: WaitingFor | None = None
@@ -362,6 +401,20 @@ class WorkflowBridge:
             )
         except STORE_ERRORS:
             logger.exception("bridge: case %s could not be marked failed in the CaseStore", case_id)
+
+    def _case_lock(self, case_id: str) -> threading.Lock:
+        with self._case_locks_guard:
+            return self._case_locks.setdefault(case_id, threading.Lock())
+
+    @staticmethod
+    def _cut(snapshot: StateSnapshot) -> bool:
+        """The run stopped between steps (a crash), not at an interrupt, and not at execute."""
+        return bool(snapshot.next) and not snapshot.interrupts and "execute" not in snapshot.next
+
+    @staticmethod
+    def _resumable(snapshot: StateSnapshot) -> bool:
+        """Every node the cut run would continue with runs without an LLM."""
+        return set(snapshot.next) <= NODES_WITHOUT_LLM
 
     def _values(self, case_id: str) -> dict[str, Any]:
         values: dict[str, Any] = self.graph.get_state(_config(case_id)).values

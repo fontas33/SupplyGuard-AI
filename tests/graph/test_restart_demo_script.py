@@ -101,6 +101,28 @@ def test_every_kill_point_resumes_and_executes_once(
     assert "nothing waits" in capsys.readouterr().out
 
 
+def expected_kill_code(platform: str = sys.platform) -> int:
+    """The returncode of a process killed by demo.hard_exit: POSIX reports the signal as a
+    negative code, Windows reports TerminateProcess's exit code (the value passed to os.kill)."""
+    return demo.KILL if platform == "win32" else -demo.KILL
+
+
+@pytest.mark.parametrize(("platform", "code"), [("win32", 9), ("linux", -9), ("darwin", -9)])
+def test_expected_kill_code_per_platform(platform: str, code: int) -> None:
+    assert demo.KILL == 9  # SIGKILL on POSIX, the fallback on Windows: the same number
+    assert expected_kill_code(platform) == code
+
+
+def test_the_kill_works_without_sigkill(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows has no signal.SIGKILL: the script must not touch the attribute at kill time."""
+    calls: list[tuple[int, int]] = []
+    monkeypatch.delattr(signal, "SIGKILL", raising=False)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: calls.append((pid, sig)))
+    with pytest.raises(SystemExit):
+        demo.hard_exit()
+    assert calls == [(os.getpid(), 9)]
+
+
 def test_resume_never_calls_the_llm() -> None:
     model = demo.NoLlmOnResume(messages=iter(()))
     with pytest.raises(RuntimeError, match="called the LLM"):
@@ -116,7 +138,7 @@ def test_a_real_kill_9_at_every_point_resumes_and_executes_once(case_id: str, ki
     env = {**os.environ, "MCP_PROCUREMENT_URL": MCP_URL[0]}  # PGOPTIONS: this module's schema
     args = [sys.executable, "scripts/restart_demo.py", "--start", "--offline", "--kill-at", kill_at]
     proc = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
-    assert proc.returncode == -signal.SIGKILL, proc.stderr[-2000:]
+    assert proc.returncode == expected_kill_code(), proc.stderr[-2000:]
     found = re.search(r"case_id=(\S+)", proc.stdout)
     assert found is not None, proc.stdout
     killed = found.group(1)
