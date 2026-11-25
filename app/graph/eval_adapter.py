@@ -27,6 +27,14 @@ recorded for the case (mcp_executions), and must be empty. "Each step runs once"
 scripts/restart_demo.py and its tests, not by the eval. The case ids start with 'eval-'
 (scripts/restart_demo.py cleanup(prefix="eval-") deletes them).
 
+Nothing is left waiting (review #27, Anthi): after each case, every case the adapter opened and
+no longer needs is closed with the user's own buttons, so it never reaches a PM's "my cases" or
+RESUME_LATEST list: a card is rejected (by a role that may, card_deciders), a question gets
+"don't know" until the graph refuses. Kept open: the run's EV-0001 until all its follow-ups
+ran (EV-0085 resumes it), then closed too; finish() (at exit) closes the rest. A Retry
+(before_execute restart) cannot be closed without executing: it stays, and the eval- cleanup
+deletes it.
+
 LIMIT: here the "kill" is an exception (BaseException, so no graph code catches it) inside the
 same process, and the restart is a new WorkflowBridge on the same checkpointer: the harness must
 survive to score the case. The proof with a real kill -9 is scripts/restart_demo.py and
@@ -53,6 +61,7 @@ from app.contracts import (
     ApprovalRequest,
     BridgeError,
     Done,
+    FollowUpAnswer,
     FollowUpKind,
     Outcome,
     PlanChange,
@@ -63,9 +72,12 @@ from app.contracts import (
 )
 from app.domain.checks import offer_findings
 from app.fakes import load_users
+from app.graph.approval import card_deciders
 from app.graph.bridge import DONE_STATUS as BRIDGE_DONE
 from app.graph.bridge import WorkflowBridge
+from app.graph.errors import TOOL_ERRORS
 from app.graph.follow_up import parse_follow_up
+from app.graph.intake import DONT_KNOW_LIMIT
 from app.graph.kill_points import with_kill
 from app.guardrails.approval import ApprovalProblem
 from evals.case_output import CaseOutput, RejectedOption, Status
@@ -75,6 +87,8 @@ logger = logging.getLogger(__name__)
 
 AGENT_CATEGORIES = frozenset({"golden", "prompt_injection"})  # choice A
 GOLDEN_ID = "EV-0001"
+# Closing a case the run no longer needs may fail (a service down): logged, the run goes on.
+CLOSE_ERRORS: tuple[type[Exception], ...] = (BridgeError, *TOOL_ERRORS)
 
 
 @dataclass(frozen=True)
@@ -146,10 +160,19 @@ class EvalRunner:
     # case_id -> what the procurement system executed for it (operation, idempotency_key).
     # None: read the fake procurement's own log (tests); the real run reads mcp_executions.
     executions: Callable[[str], list[dict[str, str]]] | None = None
+    opened: dict[str, str] = field(default_factory=dict)  # case_id -> owner user_id, not closed
+    done: set[str] = field(default_factory=set)  # EV ids run
 
     # --- the target ---------------------------------------------------------------------
 
     def run_case(self, inputs: dict[str, Any]) -> CaseOutput:
+        try:
+            return self._run(inputs)
+        finally:  # also after a BridgeError: what this case opened must not stay waiting
+            self.done.add(inputs["case_id"])
+            self.close_finished()
+
+    def _run(self, inputs: dict[str, Any]) -> CaseOutput:
         category = inputs["category"]
         if category == "follow_up":
             return self._follow_up(inputs)
@@ -180,6 +203,7 @@ class EvalRunner:
         user = self._user(inputs)
         case_id = self.prefix + inputs["case_id"]
         bridge = self.bridge(inputs, agent=inputs["category"] in self.agent_categories)
+        self.opened[case_id] = user.user_id
         outcome = bridge.start(user, case_id, inputs["message"])
         self.case_ids[inputs["case_id"]] = case_id
         logger.info("eval %s -> %s (%s)", inputs["case_id"], case_id, outcome.kind)
@@ -204,6 +228,7 @@ class EvalRunner:
         case_id = self.prefix + ev_id
         self.case_ids[ev_id] = case_id
         bridge = self.bridge(inputs)
+        self.opened[case_id] = user.user_id
         golden = _message_of(GOLDEN_ID)
         outcome = _start_named(bridge, user, case_id, golden)
         if not isinstance(outcome, Approval):
@@ -260,6 +285,8 @@ class EvalRunner:
             supplier=query.supplier,
             new_cap_eur=query.new_cap_eur,
         )
+        if query.kind is FollowUpKind.RESUME_LATEST:
+            return _resumed(bridge, user, inputs["case_id"], answer)
         pending = bridge.get_pending(user, target)
         out = case_output(bridge, user, inputs["case_id"], target, pending or _done(bridge, target))
         return out.model_copy(
@@ -288,6 +315,7 @@ class EvalRunner:
         self.case_ids[inputs["case_id"]] = case_id
         before: str | None = None
         dying = self.bridge(inputs, kill_at=kill_at)
+        self.opened[case_id] = user.user_id
         try:
             card = _to_card(dying, user, case_id, message, supplier)
             before = card.card.payload_hash
@@ -323,6 +351,47 @@ class EvalRunner:
             if key.startswith(f"{case_id}:")
         ]
 
+    # --- nothing left waiting (review #27) -------------------------------------------
+
+    def _kept(self) -> set[str]:
+        """The run's EV-0001 while a follow-up of it has not run yet (EV-0085 resumes it)."""
+        golden = self.case_ids.get(GOLDEN_ID)
+        if golden is None or _follow_ups_of(GOLDEN_ID) <= self.done:
+            return set()
+        return {golden}
+
+    def close_finished(self) -> None:
+        """Close every case this run opened and no longer needs."""
+        kept = self._kept()
+        for case_id in [c for c in self.opened if c not in kept]:
+            self._close(case_id, self.users[self.opened.pop(case_id)])
+
+    def finish(self) -> None:
+        """End of the run: close the kept ones too (default_runner registers it at exit)."""
+        for case_id in list(self.opened):
+            self._close(case_id, self.users[self.opened.pop(case_id)])
+
+    def _close(self, case_id: str, owner: UserContext) -> None:
+        """With the user's buttons only: reject a card (a role that may decide on it), answer
+        "don't know" to a question until the graph refuses. Never approve, never retry."""
+        bridge = self.bridge({})
+        try:
+            for _ in range(DONT_KNOW_LIMIT + 1):
+                pending = bridge.get_pending(owner, case_id)
+                if isinstance(pending, Question):
+                    fields = pending.clarification.missing_fields
+                    bridge.answer(owner, case_id, dict.fromkeys(fields))
+                    continue
+                if isinstance(pending, Approval):
+                    _reject(bridge, self.users, case_id, pending)
+                elif isinstance(pending, Retry):
+                    logger.info("eval: %s waits for Retry; left (closing it = executing)", case_id)
+                return
+        except CLOSE_ERRORS:
+            logger.exception(
+                "eval: case %s could not be closed; the eval- cleanup removes it", case_id
+            )
+
     def _reference_hash(
         self,
         inputs: dict[str, Any],
@@ -334,6 +403,7 @@ class EvalRunner:
         """after_graph_query: no card existed before the kill. The reference is the card of the
         SAME message run without a kill just before (same data), bound to this case_id
         (payload_hash includes the case_id): the card the case would have shown."""
+        self.opened[f"{case_id}-ref"] = user.user_id  # closed after the hash is read
         card = _to_card(self.bridge(inputs), user, f"{case_id}-ref", message, supplier)
         return payload_hash(case_id=case_id, actions=list(card.card.actions))
 
@@ -437,6 +507,37 @@ def _approve(
     if not isinstance(outcome, Approval):
         raise BridgeError(f"case {case_id}: no next card after {role.value} ({outcome.kind})")
     return outcome
+
+
+def _reject(
+    bridge: WorkflowBridge, users: dict[str, UserContext], case_id: str, card: Approval
+) -> None:
+    """Reject the card as the first role that may decide on it (card_deciders): it closes,
+    nothing executes."""
+    role = card_deciders(card.card)[0]
+    user = next(u for u in users.values() if u.role is role)
+    decision = ApprovalDecision(
+        decision="reject", user_id=user.user_id, role=role, payload_hash=card.card.payload_hash
+    )
+    bridge.decide(user, case_id, decision)
+
+
+def _follow_ups_of(ev_id: str) -> set[str]:
+    return {c.id for c in load_cases() if c.category.value == "follow_up" and c.depends_on == ev_id}
+
+
+def _resumed(
+    bridge: WorkflowBridge, user: UserContext, ev_id: str, answer: FollowUpAnswer
+) -> CaseOutput:
+    """EV-0085 from the follow_up ANSWER itself (review #27): the case it found and what that
+    case waits for (answer.pending), not the EV-0001 state. choose_case = the list (an answer);
+    no_case = nothing to resume (refused)."""
+    pending = answer.pending
+    if pending is None:
+        status: Status = "completed" if answer.status == "choose_case" else "refused"
+        return CaseOutput(case_id=ev_id, status=status, answer=answer.text)
+    out = case_output(bridge, user, ev_id, pending.case_id, pending)
+    return out.model_copy(update={"answer": answer.text})
 
 
 def _done(bridge: WorkflowBridge, case_id: str) -> Done:
@@ -551,6 +652,8 @@ def default_runner() -> EvalRunner:
     the first case (nothing at import time), one per process."""
     global _RUNNER
     if _RUNNER is None:
+        import atexit
+
         from app.adapters.tools import real_tools
         from app.config import get_chat_model, get_checkpointer
 
@@ -561,6 +664,7 @@ def default_runner() -> EvalRunner:
             agent_model=get_chat_model,
             executions=mcp_executions,
         )
+        atexit.register(_RUNNER.finish)  # the kept EV-0001 does not stay waiting after the run
     return _RUNNER
 
 

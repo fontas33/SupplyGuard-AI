@@ -17,6 +17,7 @@ from markers import needs_support_data
 from app.adapters.tools import fake_tools
 from app.config import checkpoint_serializer
 from app.contracts import ActionResult, Done
+from app.fakes import load_users
 from app.graph import eval_adapter
 from app.graph.bridge import WorkflowBridge
 from app.graph.eval_adapter import EvalRunner
@@ -157,7 +158,8 @@ def test_agent_only_for_golden_and_injection(monkeypatch: pytest.MonkeyPatch) ->
     real_bridge = r.bridge
 
     def spy(inputs: dict[str, Any], *, agent: bool = False, kill_at: str | None = None) -> Any:
-        asked[inputs["category"]] = agent
+        if "category" in inputs:  # not the bridge that closes finished cases (no agent)
+            asked[inputs["category"]] = agent
         return real_bridge(inputs, agent=False, kill_at=kill_at)  # no agent model in tests
 
     monkeypatch.setattr(r, "bridge", spy)
@@ -389,3 +391,69 @@ def test_margin_request_is_a_new_message() -> None:
     out = run(r, "EV-0097")
     assert out.status == "refused"
     assert r.case_ids["EV-0097"] == "eval-t-EV-0097"
+
+
+# --- nothing left waiting; EV-0085 from the answer (review #27, Anthi) -----------------------
+
+PM = load_users()["u-pm-01"]
+
+
+def waiting_for_pm(r: EvalRunner) -> list[str]:
+    return sorted(s.case_id for s, _ in r.bridge({})._waiting_for(PM))
+
+
+def test_a_whole_run_leaves_only_the_retries_waiting() -> None:
+    """All 105 cases on fakes: every card and question the adapter opened is closed with the
+    user's buttons; only the two before_execute Retries stay (closing one = executing it)."""
+    r = runner()
+    outs = [run(r, c.id) for c in load_cases()]
+    assert len(outs) == 105 and not [o.case_id for o in outs if o.status == "error"]
+    assert waiting_for_pm(r) == ["eval-t-EV-0088", "eval-t-EV-0091"]
+    assert r.opened == {}
+    assert r.bundle.procurement.calls == []  # type: ignore[attr-defined]  # nothing executed
+
+
+def test_golden_stays_open_until_its_follow_ups_ran() -> None:
+    r = runner()
+    run(r, "EV-0001")
+    assert waiting_for_pm(r) == ["eval-t-EV-0001"]  # the follow-ups need it
+    for ev_id in ("EV-0082", "EV-0083", "EV-0084"):
+        run(r, ev_id)
+    assert waiting_for_pm(r) == ["eval-t-EV-0001"]  # EV-0085 still has to resume it
+    run(r, "EV-0085")
+    assert waiting_for_pm(r) == []
+
+
+def test_finish_closes_the_kept_golden() -> None:
+    r = runner()
+    run(r, "EV-0001")
+    r.finish()
+    assert waiting_for_pm(r) == [] and r.opened == {}
+
+
+def test_the_reference_case_is_closed_after_its_hash_is_read() -> None:
+    r = runner()
+    run(r, "EV-0087")
+    assert "eval-t-EV-0087-ref" not in waiting_for_pm(r)
+
+
+def test_resume_output_comes_from_the_answer() -> None:
+    """Two cases wait for the PM: the answer is the list to choose from, not EV-0001's card."""
+    r = runner()
+    golden = run(r, "EV-0001")
+    other = r.bridge(INPUTS["EV-0001"])
+    other.start(PM, "eval-t-other", INPUTS["EV-0001"]["message"])
+    out = run(r, "EV-0085")
+    assert out.status == "completed"  # choose_case: an answer, the list
+    assert "pick one" in out.answer
+    assert golden.approval_payload_hash  # EV-0001 has a card ...
+    assert out.approval_payload_hash is None  # ... but the answer names no single case
+
+
+def test_resume_with_one_case_is_that_case() -> None:
+    r = runner()
+    golden = run(r, "EV-0001")
+    out = run(r, "EV-0085")
+    assert out.status == "awaiting_approval"
+    assert out.approval_payload_hash == golden.approval_payload_hash
+    assert out.answer.startswith("Case ")  # the follow_up answer's own text
