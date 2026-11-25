@@ -108,7 +108,15 @@ def leaks_finance_confidential(text: str) -> bool:
 
 def redact_for_scope(text: str, user: UserContext) -> str:
     """Layer 5. Users with the scope see everything; the others lose the offending sentences."""
-    if can_see_document(user, FINANCE_SCOPE) or not leaks_finance_confidential(text):
+    if can_see_document(user, FINANCE_SCOPE):
+        return text
+    return withhold_finance(text)
+
+
+def withhold_finance(text: str) -> str:
+    """The text without its finance-confidential sentences, for anyone (also the LangSmith
+    traces, app/guardrails/tracing.py). The same text when nothing in it leaks."""
+    if not leaks_finance_confidential(text):
         return text
     parts = _SENTENCE_END.split(text)  # sentence, separator, sentence, ...
     return "".join(
@@ -123,7 +131,8 @@ def _withhold(sentence: str) -> str:
     return (marker.group(0) if marker else "") + WITHHELD
 
 
-def _is_finance_field(name: object, value: object) -> bool:
+def is_finance_field(name: object, value: object) -> bool:
+    """A field or dict key whose value is finance-confidential by name (FINANCE_FIELDS)."""
     return isinstance(name, str) and name in FINANCE_FIELDS and value is not None
 
 
@@ -135,7 +144,7 @@ def _redact(value: Any, user: UserContext) -> Any:
         changed = {}
         for name in type(value).model_fields:
             old = getattr(value, name)
-            new = None if _is_finance_field(name, old) else _redact(old, user)
+            new = None if is_finance_field(name, old) else _redact(old, user)
             if new is not old:
                 changed[name] = new
         return value.model_copy(update=changed) if changed else value
@@ -145,7 +154,7 @@ def _redact(value: Any, user: UserContext) -> Any:
             return value
         return type(value)(items)
     if isinstance(value, dict):
-        pairs = {k: None if _is_finance_field(k, v) else _redact(v, user) for k, v in value.items()}
+        pairs = {k: None if is_finance_field(k, v) else _redact(v, user) for k, v in value.items()}
         return value if all(pairs[k] is value[k] for k in value) else pairs
     return value
 
