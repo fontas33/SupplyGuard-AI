@@ -6,8 +6,10 @@ from collections.abc import Iterator
 from typing import Any
 from unittest.mock import patch
 
+import openai
 import pytest
 from graph.helpers import ATLAS_12, Rig, extract
+from graph.test_model_errors import REQUEST, failing, no_wait_between_retries  # noqa: F401
 from markers import needs_support_data
 
 from app.graph.bridge import WorkflowBridge
@@ -18,6 +20,7 @@ from ui_test.test_ui_chat import FC, PM, Chat, chat_on
 pytestmark = needs_support_data
 
 TEXT = "Atlas says MC-17 is 12 days late"
+GOLDEN_TEXT = "Atlas Components says MC-17 is 12 days late"
 
 
 def real_chat(**fields: Any) -> Iterator[Chat]:
@@ -35,6 +38,44 @@ def chat() -> Iterator[Chat]:
 @pytest.fixture
 def chat_without_delay() -> Iterator[Chat]:
     yield from real_chat(supplier_text="S001", delay_days=None)
+
+
+@pytest.fixture
+def chat_after_a_model_error() -> Iterator[Chat]:
+    """Azure does not answer the first message, then answers; case ids case-1, case-2."""
+    rig = Rig()
+    bridge = WorkflowBridge(
+        rig.build(failing(openai.APIConnectionError(request=REQUEST))), rig.store
+    )
+    with (
+        chat_on(Chat(bridge)) as state,
+        patch.object(main, "new_case_id", side_effect=["case-1", "case-2"]),
+    ):
+        state.say(GOLDEN_TEXT)
+        assert "did not answer" in state.last["content"]
+        yield state
+
+
+def test_the_same_message_after_a_model_error_continues_the_same_case(
+    chat_after_a_model_error: Chat,
+) -> None:
+    chat = chat_after_a_model_error
+
+    chat.say(GOLDEN_TEXT)
+
+    assert "Proposed action" in chat.last["content"]
+    assert chat.session[main.CASE_ID_KEY] == "case-1"
+
+
+def test_another_message_after_a_model_error_starts_a_new_case(
+    chat_after_a_model_error: Chat,
+) -> None:
+    chat = chat_after_a_model_error
+
+    chat.say(f"{GOLDEN_TEXT} today")
+
+    assert "Proposed action" in chat.last["content"]
+    assert chat.session[main.CASE_ID_KEY] == "case-2"
 
 
 def test_get_bridge_is_the_real_bridge_unless_told_otherwise(

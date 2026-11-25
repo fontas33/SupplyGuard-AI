@@ -9,12 +9,12 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from app.contracts import Approval, ClarificationRequest, Question, Role, UserContext
-from app.fakes import FakeBridge, load_users
+from app.fakes import FakeBridge, FakeProcurement, load_users
 from app.ui import main
 from app.ui.bridge import WorkflowUnavailable
 
 USERS = load_users()
-PM, FC = USERS["u-pm-01"], USERS["u-fc-01"]
+PM, FC, IC = USERS["u-pm-01"], USERS["u-fc-01"], USERS["u-ic-01"]
 INCIDENT = "Supplier Atlas Components announced a 12-day delay for MC-17"
 
 
@@ -328,6 +328,41 @@ def test_a_card_for_a_role_without_a_user_lets_the_pm_reject_or_change_not_appro
     names = [b.name for b in main.actions_for(PM, fd_only)]
     assert "approve" not in names
     assert {"reject", "request_change"} <= set(names)
+
+
+def test_a_card_nobody_can_approve_tells_others_who_may_reject_or_change_it(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    approval = chat.bridge.get_pending(PM, str(chat.session[main.CASE_ID_KEY]))
+    assert isinstance(approval, Approval)
+    card = approval.card.model_copy(update={"required_roles": [Role.FINANCE_DIRECTOR]})
+
+    asyncio.run(main.show(FC, approval.model_copy(update={"card": card})))
+
+    assert chat.last["content"].endswith(
+        "Nobody can approve this plan; waiting for **procurement_manager** to reject or change it."
+    )
+    assert [b.name for b in chat.buttons] == ["explain_case"]
+
+
+def test_a_retry_waits_only_for_the_users_who_approved_it() -> None:
+    procurement = FakeProcurement()
+    procurement.errors = [None, None, ConnectionError("procurement service down")]
+    with chat_on(Chat(FakeBridge(procurement=procurement))) as chat:
+        chat.say(INCIDENT)
+        case_id = chat.session[main.CASE_ID_KEY]
+        chat.press("approve", **chat.buttons[0].payload)
+        chat.user = FC
+        chat.press("resume_case", case_id=case_id)
+        chat.press("approve", **chat.buttons[0].payload)
+        assert [b.name for b in chat.buttons] == ["retry", "explain_case"]
+
+        chat.user = IC  # sees every case, but did not approve this one
+        asyncio.run(main.start())
+        assert chat.last["content"] == f"Hello, {IC.name}.\n\n{main.WELCOME}"
+
+        chat.user = FC
+        asyncio.run(main.start())
+        assert chat.last["content"] == "These cases are waiting for you:"
 
 
 def test_a_new_incident_starts_while_the_case_waits_for_someone_else(chat: Chat) -> None:
