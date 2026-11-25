@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 CASES_COMMANDS = {"/cases", "my cases"}
 
 CASE_ID_KEY = "supplyguard_case_id"
+# True while a button's bridge call runs (act_once): a second click must not decide twice.
+BUSY_KEY = "supplyguard_busy"
 # After a model error: the case_id and message to reuse when the same message is sent again.
 RESEND_KEY = "supplyguard_resend"
 
@@ -59,6 +61,7 @@ WELCOME = (
 NO_OPEN_CASE = "There is no open case to ask about. Describe an incident, or open one with /cases."
 WORKFLOW_ERROR = "Something went wrong while running the workflow. Nothing was changed; try again."
 WORKING = "Working on it… investigating the incident can take up to half a minute."
+BUSY = "Already working on your last click. Wait for its answer."
 
 
 def new_case_id() -> str:
@@ -247,6 +250,26 @@ async def finish(user: UserContext, action: cl.Action, outcome: Outcome | None) 
     await show(user, outcome)
 
 
+async def act_once(
+    user: UserContext,
+    action: cl.Action,
+    call: Callable[[], Any],
+    *,
+    progress: bool = False,
+) -> None:
+    """A button that moves the case: one call at a time per chat. The buttons stay until the
+    call ends, so a second click meanwhile gets a note instead of a second decision."""
+    if cl.user_session.get(BUSY_KEY):
+        await cl.Message(content=BUSY).send()
+        return
+    cl.user_session.set(BUSY_KEY, True)
+    try:
+        run = call_with_progress if progress else call_bridge
+        await finish(user, action, await run(user, call))
+    finally:
+        cl.user_session.set(BUSY_KEY, False)
+
+
 async def waiting_for_user(user: UserContext) -> list[CaseSummary]:
     """Cases that wait for THIS user: a card on their role's turn, their question, a retry."""
     cases = await call_bridge(user, lambda: get_bridge().list_cases(user))
@@ -350,20 +373,21 @@ def _case_id(action: cl.Action) -> str:
 async def on_answer_supplier(action: cl.Action) -> None:
     user = get_authenticated_user_context()
     case_id, supplier_id = _case_id(action), str(action.payload["supplier_id"])
-    outcome = await call_with_progress(
-        user, lambda: get_bridge().answer(user, case_id, {"supplier_id": supplier_id})
+    await act_once(
+        user,
+        action,
+        lambda: get_bridge().answer(user, case_id, {"supplier_id": supplier_id}),
+        progress=True,
     )
-    await finish(user, action, outcome)
 
 
 @cl.action_callback("answer_unknown")
 async def on_answer_unknown(action: cl.Action) -> None:
     user = get_authenticated_user_context()
     case_id, field = _case_id(action), str(action.payload["field"])
-    outcome = await call_with_progress(
-        user, lambda: get_bridge().answer(user, case_id, {field: None})
+    await act_once(
+        user, action, lambda: get_bridge().answer(user, case_id, {field: None}), progress=True
     )
-    await finish(user, action, outcome)
 
 
 async def _decide(action: cl.Action, decision: Literal["approve", "reject"]) -> None:
@@ -375,8 +399,7 @@ async def _decide(action: cl.Action, decision: Literal["approve", "reject"]) -> 
         role=user.role,
         payload_hash=str(action.payload["payload_hash"]),
     )
-    outcome = await call_bridge(user, lambda: get_bridge().decide(user, case_id, answer))
-    await finish(user, action, outcome)
+    await act_once(user, action, lambda: get_bridge().decide(user, case_id, answer))
 
 
 @cl.action_callback("approve")
@@ -393,8 +416,7 @@ async def on_reject(action: cl.Action) -> None:
 async def on_retry(action: cl.Action) -> None:
     user = get_authenticated_user_context()
     case_id = _case_id(action)
-    outcome = await call_bridge(user, lambda: get_bridge().retry(user, case_id))
-    await finish(user, action, outcome)
+    await act_once(user, action, lambda: get_bridge().retry(user, case_id))
 
 
 @cl.action_callback("explain_case")
@@ -461,8 +483,7 @@ async def on_request_change(action: cl.Action) -> None:
         payload_hash=payload_hash,
         change=change,
     )
-    outcome = await call_bridge(user, lambda: get_bridge().decide(user, case_id, decision))
-    await finish(user, action, outcome)
+    await act_once(user, action, lambda: get_bridge().decide(user, case_id, decision))
 
 
 @cl.action_callback("resume_case")
