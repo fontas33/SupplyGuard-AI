@@ -27,6 +27,7 @@ from app.fakes import mc17_plan_1
 from app.mcp_servers.procurement import postgres_error
 from app.platform.mcp_clients import (
     McpCaller,
+    McpMisconfigured,
     McpProcurement,
     McpToolError,
     McpUnavailable,
@@ -199,3 +200,40 @@ def test_the_message_says_what_happened_to_postgres() -> None:
     assert busy.startswith("[unavailable] PostgreSQL could not complete the call")
     assert "SerializationFailure" in busy and "not reachable" not in busy
     assert unavailable_answer(down) and unavailable_answer(busy)
+
+
+@pytest.mark.parametrize(
+    ("status", "retry"),
+    [(400, False), (401, False), (403, False), (404, False), (405, False),
+     (408, True), (429, True), (500, True), (502, True), (503, True)],
+)  # fmt: skip
+def test_only_temporary_http_answers_are_a_retry(
+    monkeypatch: pytest.MonkeyPatch, status: int, retry: bool
+) -> None:
+    """Review of #21: httpx.HTTPError also covers the 4xx. A 4xx gives the same answer again
+    (a wrong URL, no access): a setting, never a Retry. 5xx / 408 / 429 pass: a Retry."""
+    import httpx
+
+    async def answer(self: McpCaller, tool: str | None, arguments: Any) -> Any:
+        request = httpx.Request("POST", "http://127.0.0.1:1/mcp")
+        response = httpx.Response(status, request=request)
+        raise httpx.HTTPStatusError("status", request=request, response=response)
+
+    monkeypatch.setattr(McpCaller, "_session", answer)
+    client = McpProcurement("http://127.0.0.1:1/mcp")
+    expected = McpUnavailable if retry else McpMisconfigured
+    with pytest.raises(expected) as raised:
+        client.get_inventory("MC-17")
+    if not retry:
+        assert f"HTTP {status}" in str(raised.value) and "not a Retry" in str(raised.value)
+
+
+@pytest.mark.parametrize(("path", "status"), [("/wrong", 404), ("/health", 405)])
+def test_a_wrong_url_on_a_real_server_is_a_setting(
+    dead_db_server: str, path: str, status: int
+) -> None:
+    """The real server, a wrong path: the mcp library turns the 404 into an McpError, the 405
+    (GET-only /health) into an HTTPStatusError. Both: McpMisconfigured, with the hint."""
+    client = McpProcurement(dead_db_server.removesuffix("/mcp") + path, timeout=10)
+    with pytest.raises(McpMisconfigured, match=f"HTTP {status}.*ends in /mcp"):
+        client.get_inventory("MC-17")
