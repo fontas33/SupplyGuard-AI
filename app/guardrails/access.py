@@ -12,14 +12,22 @@ can_see_document, the same function the retrievers and the fakes call.
 - filter_by_scope(...):   the same rule applied again to whatever came back (defence in depth).
 - redact_for_scope(...):  last check on the final answer, for leaks through other paths, e.g.
                           the late_penalty_pct column of structured/customer_orders.csv.
+- redact_answer(...):     redact_for_scope on every text of a whole answer (an Outcome, an
+                          Explanation, a list of CaseSummary), nested models included.
+- answers_in_scope:       decorator for the bridge's public methods (WorkflowBridge and
+                          FakeBridge): what they return to the user goes through redact_answer.
+                          The bridges already hide the penalty (app/graph/scope.py); this is the
+                          second defence, for a text that carries a finance value anyway.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
-from functools import cache
-from typing import Any, cast
+from collections.abc import Callable, Iterable, Mapping
+from functools import cache, wraps
+from typing import Any, Concatenate, cast
+
+from pydantic import BaseModel
 
 from app.contracts import AccessScope, UserContext, can_see_document
 from app.guardrails.data import read_csv
@@ -88,3 +96,49 @@ def redact_for_scope(text: str, user: UserContext) -> str:
     sentences = re.split(r"(?<=[.!?\n])\s+", text)
     kept = [WITHHELD if leaks_finance_confidential(s) else s for s in sentences]
     return " ".join(kept)
+
+
+def _redact(value: Any, user: UserContext) -> Any:
+    """The same object when nothing in it leaks; a copy with the leaking texts withheld."""
+    if isinstance(value, str):
+        return redact_for_scope(value, user)
+    if isinstance(value, BaseModel):
+        changed = {}
+        for name in type(value).model_fields:
+            old = getattr(value, name)
+            new = _redact(old, user)
+            if new is not old:
+                changed[name] = new
+        return value.model_copy(update=changed) if changed else value
+    if isinstance(value, list | tuple):
+        items = [_redact(v, user) for v in value]
+        if all(a is b for a, b in zip(items, value, strict=True)):
+            return value
+        return type(value)(items)
+    if isinstance(value, dict):
+        pairs = {k: _redact(v, user) for k, v in value.items()}
+        return value if all(pairs[k] is value[k] for k in value) else pairs
+    return value
+
+
+def redact_answer[T](answer: T, user: UserContext) -> T:
+    """Layer 5 on a whole answer: every text in it (fields of nested models, lists, dicts)
+    through redact_for_scope. A user with the scope gets the answer itself, untouched."""
+    if can_see_document(user, FINANCE_SCOPE):
+        return answer
+    return cast(T, _redact(answer, user))
+
+
+def answers_in_scope[S, **P, T](
+    method: Callable[Concatenate[S, UserContext, P], T],
+) -> Callable[Concatenate[S, UserContext, P], T]:
+    """For a bridge method whose first argument is the logged-in user: its answer goes through
+    redact_answer for that user (marked with __answers_in_scope__, so a test can check that
+    every public method of a bridge carries it)."""
+
+    @wraps(method)
+    def scoped(self: S, user: UserContext, /, *args: P.args, **kwargs: P.kwargs) -> T:
+        return redact_answer(method(self, user, *args, **kwargs), user)
+
+    scoped.__answers_in_scope__ = True  # type: ignore[attr-defined]
+    return scoped
