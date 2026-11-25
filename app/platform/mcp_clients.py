@@ -17,6 +17,7 @@ Agents get only AGENT_READ_TOOLS (no writes, no finance-confidential customer or
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from collections.abc import Coroutine, Mapping
 from datetime import date
@@ -56,11 +57,76 @@ AGENT_READ_TOOLS = frozenset(
 
 
 class McpToolError(RuntimeError):
-    """The server answered with an error (isError). The message is the server's text."""
+    """The server answered with an error (isError): a call it does not accept. A bug for the
+    graph (no Retry). The message is the server's text."""
 
 
 class McpUnavailable(RuntimeError):
-    """The server could not be reached at all."""
+    """The service is down, for now: the server cannot be reached or did not answer in time,
+    or a service it needs (PostgreSQL) is down behind it. The graph shows a Retry."""
+
+
+class McpMisconfigured(RuntimeError):
+    """Something answers at the URL, but refuses the MCP call: a wrong path (404), a wrong
+    method or port (405), no access (401/403). A SETTING in .env, not a Retry: retrying gives
+    the same answer. For the graph it is a bug (not in TOOL_ERRORS): the case stops, says why."""
+
+
+# How a server says "a service I need is down" in a tool error (procurement: PostgreSQL). The
+# client turns that answer into McpUnavailable, not McpToolError: it is temporary, not a bug.
+UNAVAILABLE = "[unavailable]"
+
+
+_AT_START = re.compile(r"^(?:Error executing tool [^:]*: )?" + re.escape(UNAVAILABLE))
+
+
+def unavailable_answer(text: str) -> bool:
+    """The server's marker at the START of its answer. FastMCP puts "Error executing tool
+    <name>: " before every tool error, so the marker is looked for right after that prefix and
+    nowhere else: a refusal or an id that merely contains the word is not a Retry."""
+    return _AT_START.match(text) is not None
+
+
+def _is_transport(error: BaseException) -> bool:
+    """ "The server cannot be reached" inside the MCP client: connection refused, an HTTP error
+    status, or an McpError with a transport code (CONNECTION_CLOSED, the request timeout 408).
+    Every other McpError is a JSON-RPC error of the server (METHOD_NOT_FOUND, INVALID_PARAMS...):
+    a wrong call, a bug. Anything else is a bug as well and goes up as itself."""
+    import httpx
+    from mcp.shared.exceptions import McpError
+    from mcp.types import CONNECTION_CLOSED
+
+    if isinstance(error, McpError):
+        return error.error.code in (CONNECTION_CLOSED, httpx.codes.REQUEST_TIMEOUT)
+    if isinstance(error, httpx.HTTPStatusError):
+        return _temporary_status(error.response.status_code)
+    return isinstance(error, OSError | httpx.HTTPError)
+
+
+def _temporary_status(status: int) -> bool:
+    """5xx (server or proxy down, starting), 408 (timeout) and 429 (too many requests) pass;
+    every other 4xx gives the same answer again: a setting (McpMisconfigured)."""
+    return status >= 500 or status in (408, 429)
+
+
+# The installed mcp client (1.x, streamable_http.py) answers an HTTP 404 with this McpError,
+# not with an HTTPStatusError. Our servers are stateless_http (no sessions), so a 404 can only
+# be a wrong URL path. Note the POSITIVE code: it is what the library sends.
+_HTTP_404_CODE = 32600
+
+
+def _misconfigured(error: BaseException) -> str | None:
+    """The HTTP answer, when the server refused the call for a reason a retry cannot change."""
+    import httpx
+    from mcp.shared.exceptions import McpError
+
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        if 400 <= status < 500 and not _temporary_status(status):
+            return f"HTTP {status} {error.response.reason_phrase}"
+    if isinstance(error, McpError) and error.error.code == _HTTP_404_CODE:
+        return "HTTP 404 Not Found"
+    return None
 
 
 class _Loop:
@@ -76,7 +142,12 @@ class _Loop:
                 cls._loop = asyncio.new_event_loop()
                 threading.Thread(target=cls._loop.run_forever, daemon=True).start()
             loop = cls._loop
-        return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            return future.result(timeout)
+        except TimeoutError:
+            future.cancel()  # the slow call must not keep running on the shared loop
+            raise
 
 
 def _root_cause(error: BaseException) -> BaseException:
@@ -105,15 +176,27 @@ class McpCaller:
                 return await session.call_tool(tool, dict(arguments))
 
     def _run(self, tool: str | None, arguments: Mapping[str, Any]) -> Any:
+        hint = f"Hint: docker compose up -d {self.service}"
         try:
             return _Loop.run(self._session(tool, arguments), self.timeout)
-        except BaseException as exc:  # the MCP client groups its errors: show the real cause
+        except TimeoutError:
+            raise McpUnavailable(
+                f"{self.service} MCP server at {self.url} did not answer within "
+                f"{self.timeout:g} s. {hint}"
+            ) from None
+        except Exception as exc:  # the MCP client groups its errors: look at the real cause
             cause = _root_cause(exc)
-            if isinstance(cause, McpToolError):
-                raise cause from None
+            if (answer := _misconfigured(cause)) is not None:
+                raise McpMisconfigured(
+                    f"{self.service}: {self.url} answered {answer}: not an MCP endpoint, or "
+                    "not allowed. A setting, not a Retry. Hint: check the URL in .env "
+                    "(it ends in /mcp) and the port of the service"
+                ) from None
+            if not _is_transport(cause):
+                raise cause from None  # a bug (KeyError, TypeError...): itself, never a Retry
             raise McpUnavailable(
                 f"{self.service} MCP server not reachable at {self.url} "
-                f"({type(cause).__name__}: {cause}). Hint: docker compose up -d {self.service}"
+                f"({type(cause).__name__}: {cause}). {hint}"
             ) from cause
 
     def list_tools(self) -> list[str]:
@@ -124,6 +207,8 @@ class McpCaller:
         result = self._run(tool, arguments)
         if result.isError:
             text = " ".join(getattr(c, "text", "") for c in result.content)
+            if unavailable_answer(text):  # the server is up, a service behind it is not
+                raise McpUnavailable(f"{self.service}: {text}")
             raise McpToolError(text or f"{tool} failed")
         data = result.structuredContent
         if isinstance(data, dict) and set(data) == {"result"}:
