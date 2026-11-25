@@ -17,7 +17,6 @@ RUN uv sync --frozen --no-dev --no-install-project
 # 2) then the code
 COPY . .
 ENV PATH="/app/.venv/bin:$PATH"
-RUN python scripts/prepare_chainlit_frontend.py
 
 EXPOSE 8000
 CMD ["python", "-m", "chainlit", "run", "app/ui/main.py", "--host", "0.0.0.0", "--port", "8000", "--headless"]
