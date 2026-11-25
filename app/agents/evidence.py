@@ -29,7 +29,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from deepagents import CompiledSubAgent, SubAgent, create_deep_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
@@ -89,8 +89,8 @@ Then find the other facts that matter: the contract terms in force (ask the "con
 subagent), qualification records, the open purchase orders, similar past cases, and the
 upstream manufacturers of the suppliers.
 When two sources give different values for the same fact (e.g. delay days in a notice and in an
-e-mail), report it as a conflict with each value and its evidence_id. Do not decide which one
-wins: the system decides by policy.
+e-mail), report it as a conflict with each value and its evidence_id, and fact "delay_days" when
+the fact is the delay in days. Do not decide which one wins: the system decides by policy.
 Cite evidence_id values exactly as the tools returned them. You only read: you cannot change
 orders, numbers, plans or approvals, and numbers in the plan are computed elsewhere.
 {UNTRUSTED_DATA_RULE}"""
@@ -105,8 +105,15 @@ class ReportedClaim(BaseModel):
     value: float = Field(description="The value this source gives, e.g. 12 (days).")
 
 
+Fact = Literal["delay_days", "other"]
+
+
 class ReportedConflict(BaseModel):
     topic: str = Field(description="The fact the sources disagree on, e.g. 'delay days'.")
+    fact: Fact = Field(
+        default="other",
+        description='"delay_days" when the sources disagree on the delay in days, else "other".',
+    )
     claims: list[ReportedClaim] = Field(
         min_length=2, description="One entry per source, each with its own value."
     )
@@ -158,11 +165,37 @@ def safe_topic(topic: str) -> str:
     return short_excerpt(topic) or SOURCE_CONFLICT
 
 
+def is_delay(item: ReportedConflict) -> bool:
+    """The delay in days: the model's label, or a topic about the delay (a label it forgot must
+    not bring back a card that names another value than the plan's)."""
+    return item.fact == "delay_days" or "delay" in item.topic.lower()
+
+
+def delay_message(plan_days: int, claims: Sequence[SourceClaim], precedence: str) -> str:
+    """What the card says when sources disagree on the delay (review #22, point 1, choice A).
+
+    The plan is computed with case.delay_days (the user's message), NOT with the agent's sources:
+    the card says so first, then what the sources and the policy say, as a check. Quality's
+    resolve_conflict text ("Using 12 ...") describes the policy, not our plan."""
+    listed = ", ".join(f"{c.value:g} ({c.source_type}, {c.source_id})" for c in claims)
+    others = sorted({f"{c.value:g}" for c in claims} - {str(plan_days)}, key=float)
+    if precedence == str(plan_days):
+        check = f"policy precedence also says {precedence}; run {', '.join(others)} as a check."
+    else:
+        check = f"policy precedence says {precedence}, run it as a check."
+    return f"Plan uses {plan_days} days (your message). Sources disagree: {listed}; {check}"
+
+
 def resolve(
-    reported: Sequence[ReportedConflict], ledger: EvidenceLedger, scenario_date: date
+    reported: Sequence[ReportedConflict],
+    ledger: EvidenceLedger,
+    scenario_date: date,
+    *,
+    plan_delay_days: int,
 ) -> tuple[list[Conflict], list[ChallengeFinding]]:
     """source_precedence decides, in code. A claim with an unknown id is dropped; a conflict
-    left with fewer than two sources is not a conflict."""
+    left with fewer than two sources is not a conflict. A delay conflict's finding says which
+    value the PLAN uses (plan_delay_days = case.delay_days); numbers and hash never change."""
     conflicts: list[Conflict] = []
     findings: list[ChallengeFinding] = []
     for item in reported:
@@ -182,13 +215,16 @@ def resolve(
             continue
         conflict, finding = resolve_conflict(topic, claims)
         conflicts.append(conflict)
+        if finding is not None and is_delay(item):
+            message = delay_message(plan_delay_days, claims, conflict.resolved_value)
+            finding = finding.model_copy(update={"message": message})
         if finding is not None:
             findings.append(finding)
     return conflicts, findings
 
 
 def validate_brief(
-    brief: EvidenceBrief, ledger: EvidenceLedger, *, scenario_date: date
+    brief: EvidenceBrief, ledger: EvidenceLedger, *, scenario_date: date, plan_delay_days: int
 ) -> AgentEvidence:
     """Keep only what code accepts: known ids, contracts in force, code-resolved conflicts."""
     kept: list[Evidence] = []
@@ -201,7 +237,9 @@ def validate_brief(
         kept.append(item)
     if dropped:
         logger.warning("evidence agent: dropped ids %s (unknown or superseded)", dropped)
-    conflicts, conflict_findings = resolve(brief.conflicts, ledger, scenario_date)
+    conflicts, conflict_findings = resolve(
+        brief.conflicts, ledger, scenario_date, plan_delay_days=plan_delay_days
+    )
     findings = [f for f in (finding_from_evidence(e) for e in ledger.items.values()) if f]
     return AgentEvidence(
         evidence=kept,
@@ -310,4 +348,6 @@ def investigate_evidence(
     if not isinstance(brief, EvidenceBrief):
         logger.warning("evidence agent gave no EvidenceBrief for %s", case.case_id)
         return None
-    return validate_brief(brief, ledger, scenario_date=case.scenario_date)
+    return validate_brief(
+        brief, ledger, scenario_date=case.scenario_date, plan_delay_days=case.delay_days
+    )

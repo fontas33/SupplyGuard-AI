@@ -53,6 +53,7 @@ def contracts_subagent_turns() -> list[AIMessage]:
 
 DELAY_CONFLICT = {
     "topic": "Atlas MC-17 delay days",
+    "fact": "delay_days",
     "claims": [{"evidence_id": NOTICE, "value": 12}, {"evidence_id": EMAIL, "value": 16}],
 }
 

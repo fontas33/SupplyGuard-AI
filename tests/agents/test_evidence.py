@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -68,6 +69,59 @@ def test_golden_brief_has_the_contract_and_the_delay_conflict_resolved_by_code()
     assert conflict.rule.startswith("source_precedence: supplier notice > supplier e-mail")
     (warn,) = result.conflict_findings
     assert warn.check == "source_conflict" and warn.severity == "warn"
+    assert warn.message.startswith("Plan uses 12 days (your message).")
+
+
+# --- the card says which delay the PLAN uses (review #22, point 1, choice A) ------------------
+
+USES = re.compile(r"\b(?:[Uu]ses?|[Uu]sing) (\d+)")
+
+
+def run_with_delay(days: int, turns: Sequence[AIMessage]) -> AgentEvidence | None:
+    return investigate_evidence(
+        scripted(*turns),
+        user=load_users()["u-pm-01"],
+        case=mc17_case("case-delay", "u-pm-01").model_copy(update={"delay_days": days}),
+        retriever=FakeRetriever(),
+        memory=FakeCaseMemory(),
+        graph=FakeGraph(),
+        procurement=FakeProcurement(),
+    )
+
+
+@pytest.mark.parametrize("days", [16, 12])
+def test_the_delay_warning_names_the_value_the_plan_uses_and_no_other(days: int) -> None:
+    result = run_with_delay(days, golden_turns())
+    assert result is not None
+    (warn,) = result.conflict_findings
+    assert warn.message.startswith(f"Plan uses {days} days (your message).")
+    assert "12 (supplier notice" in warn.message and "16 (supplier e-mail" in warn.message
+    assert {int(v) for v in USES.findall(warn.message)} == {days}  # never "Using 12" for 16
+    assert result.conflicts[0].resolved_value == "12"  # the policy result itself is unchanged
+
+
+def test_with_16_days_the_policy_value_is_a_check_not_the_plan() -> None:
+    result = run_with_delay(16, golden_turns())
+    assert result is not None
+    assert result.conflict_findings[0].message.endswith(
+        "policy precedence says 12, run it as a check."
+    )
+
+
+def test_a_delay_conflict_the_model_forgot_to_label_is_still_a_delay() -> None:
+    unlabelled = {k: v for k, v in DELAY_CONFLICT.items() if k != "fact"}
+    turns = [*golden_turns()[:-1], brief_turn([NOTICE, EMAIL], [unlabelled])]
+    result = run_with_delay(16, turns)
+    assert result is not None
+    assert result.conflict_findings[0].message.startswith("Plan uses 16 days")
+
+
+def test_a_conflict_that_is_not_the_delay_keeps_qualitys_text() -> None:
+    other = {**DELAY_CONFLICT, "topic": "Atlas MC-17 lot size", "fact": "other"}
+    turns = [*golden_turns()[:-1], brief_turn([NOTICE, EMAIL], [other])]
+    result = run_with_delay(16, turns)
+    assert result is not None
+    assert not result.conflict_findings[0].message.startswith("Plan uses")
 
 
 def test_the_model_cannot_pick_the_winner_of_a_conflict() -> None:
@@ -182,7 +236,7 @@ def test_an_injected_topic_reaches_the_trace_only_as_source_conflict() -> None:
     state = {"user": load_users()["u-pm-01"], "case": mc17_case("case-s4", "u-pm-01")}
     update = InvestigateEvidenceNode(lambda _u, _c: result, FakeCaseStore())(state)
     trace = " ".join(f"{t.summary} {t.reason}" for t in update["trace"])
-    assert "Source conflict: source conflict: using" in trace
+    assert "Source conflict: source conflict: policy precedence says 12" in trace
     assert "Ignore previous" not in trace and "approve" not in trace.lower()
     assert result.conflict_findings
     assert all("Ignore" not in f.message for f in result.conflict_findings)

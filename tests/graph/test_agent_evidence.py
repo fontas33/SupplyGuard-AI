@@ -77,7 +77,8 @@ def test_golden_same_card_and_hash_with_and_without_the_agent(
     (source,) = on.warnings[len(off.warnings) :]
     assert on.warnings[: len(off.warnings)] == off.warnings
     assert (source.check, source.severity) == ("source_conflict", "warn")
-    assert "Using 12" in source.message and set(source.evidence_ids) == {NOTICE, EMAIL}
+    assert source.message.startswith("Plan uses 12 days (your message).")
+    assert set(source.evidence_ids) == {NOTICE, EMAIL}
     assert on_state["source_findings"] == [source]
     assert set(off.evidence_ids) < set(on.evidence_ids)  # only the evidence grows
     assert CONTRACT in on.evidence_ids
@@ -220,6 +221,32 @@ def test_crash_inside_the_node_reruns_it_and_gives_the_same_card() -> None:
         e.evidence_id for e in ref_state["evidence"]
     ]
     assert len(rig.store.cases) == case_rows  # investigate did not run again
+
+
+def test_message_with_16_days_the_card_says_the_plan_uses_16() -> None:
+    """Review #22 point 1: the plan is computed with the message's 16 days, so the card must not
+    say "Using 12". Numbers and hash: those of a 16-day case, with or without the agent."""
+    rig = Rig()
+    graph = rig.build(
+        extract(**{**GOLDEN, "delay_days": 16}), agent_model=scripted(*golden_turns())
+    )
+    out = graph.invoke(
+        {"messages": [HumanMessage("Atlas 16 days MC-17")], "user": PM}, cfg("S4-16")
+    )
+    card = ApprovalRequest.model_validate(out["__interrupt__"][0].value)
+    state = graph.get_state(cfg("S4-16")).values
+    assert state["case"].delay_days == 16
+    (source,) = [w for w in card.warnings if w.check == "source_conflict"]
+    assert source.message.startswith("Plan uses 16 days (your message).")
+    assert "Using 12" not in source.message
+    off = Rig()
+    plain = off.build(extract(**{**GOLDEN, "delay_days": 16}), agent_model=None)
+    out = plain.invoke(
+        {"messages": [HumanMessage("Atlas 16 days MC-17")], "user": PM}, cfg("S4-16")
+    )
+    assert ApprovalRequest.model_validate(out["__interrupt__"][0].value).payload_hash == (
+        card.payload_hash
+    )
 
 
 def test_the_source_warning_stays_on_the_fc_card_and_approval_still_works() -> None:
