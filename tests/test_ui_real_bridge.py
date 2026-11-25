@@ -95,3 +95,16 @@ def test_a_typed_delay_answers_the_question(chat_without_delay: Chat) -> None:
     chat.say("12")
 
     assert "Proposed action" in chat.last["content"]
+
+
+def test_a_workflow_that_cannot_start_is_reported_as_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SUPPLYGUARD_BRIDGE", raising=False)
+    ui_bridge.get_bridge.cache_clear()
+    try:
+        with patch.object(WorkflowBridge, "real", side_effect=RuntimeError("Missing key")):
+            with pytest.raises(ui_bridge.WorkflowUnavailable, match=".env"):
+                ui_bridge.get_bridge()
+    finally:
+        ui_bridge.get_bridge.cache_clear()

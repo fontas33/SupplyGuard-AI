@@ -22,6 +22,7 @@ from app.contracts import (
     Approval,
     ApprovalDecision,
     BridgeError,
+    CaseSummary,
     Outcome,
     Question,
     Retry,
@@ -29,7 +30,7 @@ from app.contracts import (
     UserContext,
 )
 from app.ui.auth import get_authenticated_user_context
-from app.ui.bridge import get_bridge
+from app.ui.bridge import WorkflowUnavailable, get_bridge
 from app.ui.change import FIELD_LABELS, action_label, editable_fields, parse_change
 from app.ui.quick_replies import quick_reply
 from app.ui.render import cases_text, explanation_text, outcome_text
@@ -66,6 +67,9 @@ async def call_bridge(user: UserContext, call: Callable[[], Any]) -> Any | None:
     try:
         return await asyncio.to_thread(call)
     except BridgeError as exc:
+        await cl.Message(content=str(exc)).send()
+    except WorkflowUnavailable as exc:
+        logger.error("Workflow unavailable for user %s: %s", user.user_id, exc.__cause__)
         await cl.Message(content=str(exc)).send()
     except Exception:
         logger.exception("Workflow call failed for user %s", user.user_id)
@@ -164,12 +168,42 @@ async def show_cases(user: UserContext) -> None:
     await cl.Message(content=cases_text(cases), actions=buttons).send()
 
 
+async def finish(user: UserContext, action: cl.Action, outcome: Outcome | None) -> None:
+    """Show the result and only then take the old buttons away: a failed call keeps them."""
+    if outcome is None:
+        return
+    await action.remove()
+    await show(user, outcome)
+
+
+async def waiting_for_user(user: UserContext) -> list[CaseSummary]:
+    """Cases that wait for THIS user: a card on their role's turn, their question, a retry."""
+    cases = await call_bridge(user, lambda: get_bridge().list_cases(user))
+    waiting = [case for case in cases or [] if case.waiting_for is not None]
+
+    def mine() -> list[CaseSummary]:
+        bridge = get_bridge()
+        found = []
+        for case in waiting:
+            try:
+                pending = bridge.get_pending(user, case.case_id)
+            except BridgeError:
+                continue
+            if pending is None or not waits_for_user(user, pending):
+                continue
+            if isinstance(pending, Question) and case.created_by != user.user_id:
+                continue
+            found.append(case)
+        return found
+
+    return await call_bridge(user, mine) or []
+
+
 @cl.on_chat_start
 async def start() -> None:
     user = get_authenticated_user_context()
     await cl.Message(content=f"Hello, {user.name}.\n\n{WELCOME}").send()
-    cases = await call_bridge(user, lambda: get_bridge().list_cases(user))
-    waiting = [case for case in cases or [] if case.waiting_for is not None]
+    waiting = await waiting_for_user(user)
     if waiting:
         await cl.Message(
             content="These cases are waiting for you:",
@@ -227,28 +261,23 @@ def _case_id(action: cl.Action) -> str:
 async def on_answer_supplier(action: cl.Action) -> None:
     user = get_authenticated_user_context()
     case_id, supplier_id = _case_id(action), str(action.payload["supplier_id"])
-    await action.remove()
     outcome = await call_bridge(
         user, lambda: get_bridge().answer(user, case_id, {"supplier_id": supplier_id})
     )
-    if outcome is not None:
-        await show(user, outcome)
+    await finish(user, action, outcome)
 
 
 @cl.action_callback("answer_unknown")
 async def on_answer_unknown(action: cl.Action) -> None:
     user = get_authenticated_user_context()
     case_id, field = _case_id(action), str(action.payload["field"])
-    await action.remove()
     outcome = await call_bridge(user, lambda: get_bridge().answer(user, case_id, {field: None}))
-    if outcome is not None:
-        await show(user, outcome)
+    await finish(user, action, outcome)
 
 
 async def _decide(action: cl.Action, decision: Literal["approve", "reject"]) -> None:
     user = get_authenticated_user_context()
     case_id = _case_id(action)
-    await action.remove()
     answer = ApprovalDecision(
         decision=decision,
         user_id=user.user_id,
@@ -256,8 +285,7 @@ async def _decide(action: cl.Action, decision: Literal["approve", "reject"]) -> 
         payload_hash=str(action.payload["payload_hash"]),
     )
     outcome = await call_bridge(user, lambda: get_bridge().decide(user, case_id, answer))
-    if outcome is not None:
-        await show(user, outcome)
+    await finish(user, action, outcome)
 
 
 @cl.action_callback("approve")
@@ -274,10 +302,8 @@ async def on_reject(action: cl.Action) -> None:
 async def on_retry(action: cl.Action) -> None:
     user = get_authenticated_user_context()
     case_id = _case_id(action)
-    await action.remove()
     outcome = await call_bridge(user, lambda: get_bridge().retry(user, case_id))
-    if outcome is not None:
-        await show(user, outcome)
+    await finish(user, action, outcome)
 
 
 @cl.action_callback("explain_case")
@@ -308,7 +334,6 @@ async def on_request_change(action: cl.Action) -> None:
     if not isinstance(pending, Approval) or pending.card.payload_hash != payload_hash:
         await cl.Message(content="This card is out of date. Open the case again.").send()
         return
-    await action.remove()
 
     actions = pending.card.actions
     editable = [i for i, item in enumerate(actions) if editable_fields(item)]
@@ -346,8 +371,7 @@ async def on_request_change(action: cl.Action) -> None:
         change=change,
     )
     outcome = await call_bridge(user, lambda: get_bridge().decide(user, case_id, decision))
-    if outcome is not None:
-        await show(user, outcome)
+    await finish(user, action, outcome)
 
 
 @cl.action_callback("resume_case")
