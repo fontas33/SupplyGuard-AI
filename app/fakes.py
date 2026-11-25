@@ -99,6 +99,7 @@ from app.graph.errors import (
 from app.graph.plan import CaseReader, action_line, check_plan
 from app.graph.policies import load_policies
 from app.graph.scope import case_not_available, visible_impact
+from app.guardrails.access import answers_in_scope
 from app.guardrails.approval import ApprovalRequired, NotApprovable, authorize_execution
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -724,6 +725,7 @@ class FakeBridge:
             self.policies,
         )
 
+    @answers_in_scope
     def start(self, user: UserContext, case_id: str, text: str) -> Outcome:
         if user.role is Role.VIEWER:
             raise BridgeError("a viewer cannot open cases", hint="log in with an operational role")
@@ -749,6 +751,7 @@ class FakeBridge:
             return question
         return _shown(user, self._card(case_id))
 
+    @answers_in_scope
     def answer(self, user: UserContext, case_id: str, answers: Mapping[str, str | None]) -> Outcome:
         state = self._visible(user, case_id)
         if state.status != "question" or state.question is None:
@@ -759,6 +762,7 @@ class FakeBridge:
         state.trace.append(TraceStep(node="clarify", summary=f"supplier {answers['supplier_id']}"))
         return _shown(user, self._card(case_id))
 
+    @answers_in_scope
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
         state = self._visible(user, case_id)
         executed = [r for r in state.results if r.success]
@@ -807,6 +811,7 @@ class FakeBridge:
         )
         return self._execute(case_id)
 
+    @answers_in_scope
     def retry(self, user: UserContext, case_id: str) -> Outcome:
         state = self._visible(user, case_id)
         if state.status != "retry":
@@ -817,6 +822,7 @@ class FakeBridge:
         state.trace.append(TraceStep(node="execute", summary="Retry", actor=user.user_id))
         return self._execute(case_id)
 
+    @answers_in_scope
     def get_pending(self, user: UserContext, case_id: str) -> Question | Approval | Retry | None:
         state = self._visible(user, case_id)
         if state.status == "question":
@@ -827,9 +833,11 @@ class FakeBridge:
             return state.retry
         return None
 
+    @answers_in_scope
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
         return self.store.list_cases(user)
 
+    @answers_in_scope
     def explain(self, user: UserContext, case_id: str) -> Explanation:
         state = self._visible(user, case_id)
         waiting: WaitingFor | None = None
