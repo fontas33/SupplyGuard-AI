@@ -25,6 +25,7 @@ from app.contracts import (
     Outcome,
     Question,
     Retry,
+    Role,
     UserContext,
 )
 from app.ui.auth import get_authenticated_user_context
@@ -72,14 +73,38 @@ async def call_bridge(user: UserContext, call: Callable[[], Any]) -> Any | None:
     return None
 
 
-def next_approver_may_act(user: UserContext, approval: Approval) -> bool:
+def awaiting_role(approval: Approval) -> Role | None:
+    """Who must approve next; None for a blocked card (no approver: only Reject or Change)."""
     card = approval.card
-    return user.role == card.required_roles[len(card.approvals_so_far)]
+    if len(card.approvals_so_far) < len(card.required_roles):
+        return card.required_roles[len(card.approvals_so_far)]
+    return None
+
+
+def next_approver_may_act(user: UserContext, approval: Approval) -> bool:
+    role = awaiting_role(approval)
+    return role is None or user.role == role
+
+
+def typed_answer_field(question: Question) -> str | None:
+    """The field a typed reply answers; None when the question needs one of its buttons."""
+    clarification = question.clarification
+    first = clarification.missing_fields[0] if clarification.missing_fields else None
+    if first is None or (first == "supplier_id" and clarification.supplier_candidates):
+        return None
+    return first
+
+
+def waits_for_user(user: UserContext, pending: Outcome) -> bool:
+    """True when the open case needs this user now, so a new message must not start another."""
+    if isinstance(pending, Approval):
+        return next_approver_may_act(user, pending)
+    return isinstance(pending, Question | Retry)
 
 
 def actions_for(user: UserContext, outcome: Outcome) -> list[cl.Action]:
     if isinstance(outcome, Question):
-        return [
+        buttons = [
             cl.Action(
                 name="answer_supplier",
                 label=candidate.name,
@@ -87,15 +112,19 @@ def actions_for(user: UserContext, outcome: Outcome) -> list[cl.Action]:
             )
             for candidate in outcome.clarification.supplier_candidates
         ]
+        missing = outcome.clarification.missing_fields
+        if missing:
+            payload = {"case_id": outcome.case_id, "field": missing[0]}
+            buttons.append(cl.Action(name="answer_unknown", label="Don't know", payload=payload))
+        return buttons
     explain = cl.Action(
         name="explain_case", label="What did you do?", payload={"case_id": outcome.case_id}
     )
     if isinstance(outcome, Approval) and next_approver_may_act(user, outcome):
         payload = {"case_id": outcome.case_id, "payload_hash": outcome.card.payload_hash}
-        buttons = [
-            cl.Action(name="approve", label="Approve", payload=payload),
-            cl.Action(name="reject", label="Reject", payload=payload),
-        ]
+        blocked = awaiting_role(outcome) is None
+        buttons = [] if blocked else [cl.Action(name="approve", label="Approve", payload=payload)]
+        buttons.append(cl.Action(name="reject", label="Reject", payload=payload))
         if any(editable_fields(action) for action in outcome.card.actions):
             buttons.append(
                 cl.Action(name="request_change", label="Request change", payload=payload)
@@ -112,8 +141,8 @@ async def show(user: UserContext, outcome: Outcome) -> None:
     cl.user_session.set(CASE_ID_KEY, None if outcome.kind == "done" else outcome.case_id)
     text = outcome_text(outcome)
     if isinstance(outcome, Approval) and not next_approver_may_act(user, outcome):
-        waiting = outcome.card.required_roles[len(outcome.card.approvals_so_far)]
-        text += f"\n\nWaiting for approval by **{waiting.value}**."
+        waiting = awaiting_role(outcome)
+        text += f"\n\nWaiting for approval by **{waiting.value if waiting else 'nobody'}**."
     await cl.Message(content=text, actions=actions_for(user, outcome)).send()
 
 
@@ -169,7 +198,15 @@ async def on_message(message: cl.Message) -> None:
     case_id = active_case_id()
     if case_id is not None:
         pending = await call_bridge(user, lambda: get_bridge().get_pending(user, case_id))
-        if pending is not None:
+        if pending is not None and waits_for_user(user, pending):
+            field = typed_answer_field(pending) if isinstance(pending, Question) else None
+            if field is not None:
+                outcome = await call_bridge(
+                    user, lambda: get_bridge().answer(user, case_id, {field: message.content})
+                )
+                if outcome is not None:
+                    await show(user, outcome)
+                return
             await cl.Message(
                 content="This case is waiting for your answer. Use the buttons."
             ).send()
@@ -194,6 +231,16 @@ async def on_answer_supplier(action: cl.Action) -> None:
     outcome = await call_bridge(
         user, lambda: get_bridge().answer(user, case_id, {"supplier_id": supplier_id})
     )
+    if outcome is not None:
+        await show(user, outcome)
+
+
+@cl.action_callback("answer_unknown")
+async def on_answer_unknown(action: cl.Action) -> None:
+    user = get_authenticated_user_context()
+    case_id, field = _case_id(action), str(action.payload["field"])
+    await action.remove()
+    outcome = await call_bridge(user, lambda: get_bridge().answer(user, case_id, {field: None}))
     if outcome is not None:
         await show(user, outcome)
 
