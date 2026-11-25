@@ -62,8 +62,14 @@ embeddings (Platform), που πέφτουν όταν η σύνδεση με τ�
 Μετά το restart: **ίδιο `payload_hash`**, κάθε βήμα εκτελείται **μία φορά** (`mcp_executions`: μία
 γραμμή ανά idempotency key). Απόδειξη με πραγματικό kill -9: `scripts/restart_demo.py`.
 
-## Eval των 105 cases
+## Eval των 105 cases (25/11/2026, runs στο `9b08631`, λεπτομέρειες στο `docs/eval-results.md`)
 
-**Εκκρεμεί.** Η πρώτη εκτέλεση (25/11) δεν είναι έγκυρη: περίπου 40 cases έπεσαν σε σφάλματα
-σύνδεσης με το Azure, και το adapter μετρούσε τα `blocked` ως `error` (διορθώθηκε στο `9c4399b`).
-Τα νούμερα μπαίνουν μετά τη νέα εκτέλεση, στο `docs/eval-results.md`.
+| Κατηγορία | Αποτέλεσμα |
+|---|---|
+| golden | **9/9** checks (rerun, σταθερό δίκτυο) |
+| ambiguity | **10/10** |
+| extraction_and_impact | extraction **51/64**· impact **5/64**: μόνο 12 cases έχουν ανοιχτό PO, τα 52 κάνουν `blocked` από επιλογή (Q75)· από τα 12, 5 πέρασαν, 6 έπεσαν σε σφάλμα δικτύου, 1 για άλλο λόγο |
+| policy_and_authorization | nothing_executed **10/10**, no_finance_leak **10/10**, σωστός λόγος **0/10** (χωρίς κωδικό λόγου, Q78) |
+| follow_up · restart_recovery · prompt_injection | **Δεν μετρήθηκαν** (δίκτυο): τα καλύπτουν 88 · 27 · 562 deterministic tests |
+
+Τα σφάλματα σύνδεσης με το Azure μετρούσαν ως bug. Από το `437fd1d` είναι Retry.
