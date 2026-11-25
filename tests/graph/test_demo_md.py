@@ -1,6 +1,7 @@
-"""DEMO.md says only what the code does (rule 106): if the code changes, this test breaks, not
-the demo. The phrases are the eval dataset's, the card numbers come from a run on the fakes (the
-same CSVs as the seeded database), and every command names something that exists.
+"""DEMO.md and docs/numbers.md say only what the code does (rule 106): if the code changes, this
+test breaks, not the demo or a slide. The phrases are the eval dataset's, the card numbers come
+from a run on the fakes (the same CSVs as the seeded database), the agent limits from the
+constants, and every command names something that exists.
 """
 
 from __future__ import annotations
@@ -13,10 +14,13 @@ from langgraph.checkpoint.memory import InMemorySaver
 from markers import needs_support_data
 
 from app.adapters.tools import fake_tools
+from app.agents import contracts as contract_agent
+from app.agents import evidence as evidence_agent
 from app.config import checkpoint_serializer
 from app.contracts import Approval
 from app.fakes import fake_extract_model, load_users
 from app.graph.bridge import WorkflowBridge
+from app.graph.draw_graph import mermaid
 from app.graph.eval_adapter import case_output
 from app.graph.follow_up_cli import PHRASES
 from app.graph.kill_points import KILL_POINTS
@@ -27,6 +31,7 @@ pytestmark = needs_support_data
 
 ROOT = Path(__file__).resolve().parents[2]
 DEMO = (ROOT / "DEMO.md").read_text(encoding="utf-8")
+NUMBERS = (ROOT / "docs" / "numbers.md").read_text(encoding="utf-8")
 GOLDEN = {
     "kind": "new_incident",
     "supplier_text": "Atlas Components",
@@ -128,3 +133,42 @@ def test_every_option_value_exists() -> None:
 def test_no_secret_values() -> None:
     """Names only: no password, key or token value in the runbook."""
     assert not re.search(r"(?i)(password|api_key|secret|token)\s*[=:]\s*\S", DEMO)
+
+
+# --- docs/numbers.md and the final graph -----------------------------------------------------
+
+
+def test_the_slide_numbers_are_the_code_numbers(card: tuple[WorkflowBridge, Approval]) -> None:
+    _, approval = card
+    impact = approval.impact
+    assert f"**EUR {approval.card.total_cost_eur:,.0f}**" in NUMBERS
+    assert f"**{len(approval.card.actions)}**: 2 transfers" in NUMBERS
+    assert f"**{approval.option.uncovered_units} units**" in NUMBERS
+    assert f"**{len(approval.card.required_roles)}**: PM και μετά FC" in NUMBERS
+    assert f"**{len(impact.at_risk_order_ids)}**, με revenue" in NUMBERS
+    assert f"usable **{impact.usable:,}** από **{impact.on_hand:,}**" in NUMBERS
+    assert f"({impact.reserved:,} reserved, {impact.quarantined} quarantined)" in NUMBERS
+    assert (
+        f"μέρα **{impact.first_stockout_day}**, έλλειμμα **{impact.uncovered_units:,}**" in NUMBERS
+    )
+
+
+def test_the_agent_limits_are_the_code_limits() -> None:
+    main_model, sub_model = evidence_agent.MAIN_MODEL_CALLS, contract_agent.CONTRACT_MODEL_CALLS
+    assert f"| Κλήσεις μοντέλου | **{main_model}** | **{sub_model}** |" in NUMBERS
+    assert (
+        f"| Κλήσεις tools | **{evidence_agent.MAIN_TOOL_CALLS}** | "
+        f"**{contract_agent.CONTRACT_TOOL_CALLS}** |" in NUMBERS
+    )
+    tasks = evidence_agent.MAIN_TASK_CALLS
+    assert f"| Subagent runs (`task`) | **{tasks}** |" in NUMBERS
+    worst = tasks * evidence_agent.SUBAGENT_MODEL_CALLS + main_model
+    assert (
+        f"**{worst}** ({tasks} × {evidence_agent.SUBAGENT_MODEL_CALLS} + {main_model})" in NUMBERS
+    )
+
+
+def test_08_final_is_the_graph_of_the_code() -> None:
+    """The slide's graph is the compiled graph as it is now (draw_mermaid, offline)."""
+    saved = (ROOT / "docs" / "graph" / "08-final.mmd").read_text(encoding="utf-8")
+    assert saved == mermaid()
