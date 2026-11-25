@@ -19,9 +19,11 @@ When the agent fails, the case goes on with the deterministic evidence and the t
 AGENT_ERRORS fall back (each checked in the installed library, rule 107); a bug (TypeError,
 KeyError...) goes up unchanged.
 
-No interrupt here, so after a crash LangGraph runs the node again from investigate's
+No interrupt here, so after a crash start/answer run the node again from investigate's
 checkpoint; its result is then checkpointed, so after every later resume the card shows the
 same evidence. Its only write is the audit line of a NEW injection finding (none on most runs).
+get_pending (read-only, never an LLM) does NOT run it: it writes skipped_on_resume() as this
+node's output and continues from options (review #19 + S4, choice A): same card, same hash.
 """
 
 from __future__ import annotations
@@ -82,6 +84,20 @@ def unavailable(reason: str) -> TraceStep:
         node=NODE,
         summary=f"evidence agent unavailable: {reason}, deterministic evidence used",
         reason="The case goes on with the evidence investigate found (code, no LLM).",
+    )
+
+
+SKIPPED_ON_RESUME = "evidence agent skipped on resume, deterministic evidence used"
+
+
+def skipped_on_resume() -> TraceStep:
+    """The step get_pending writes INSTEAD of running the node (the run was cut inside the
+    agent): get_pending never calls an LLM, so the card has investigate's evidence only."""
+    return TraceStep(
+        node=NODE,
+        summary=SKIPPED_ON_RESUME,
+        reason="get_pending is read-only for the UI and never calls a model; "
+        "the numbers and the payload_hash do not depend on the agent.",
     )
 
 
