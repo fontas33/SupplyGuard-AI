@@ -11,6 +11,7 @@ import pytest
 from app.contracts import Approval, ClarificationRequest, Question, UserContext
 from app.fakes import FakeBridge, load_users
 from app.ui import main
+from app.ui.bridge import WorkflowUnavailable
 
 USERS = load_users()
 PM, FC = USERS["u-pm-01"], USERS["u-fc-01"]
@@ -38,7 +39,7 @@ class Chat:
     def say(self, text: str) -> None:
         asyncio.run(main.on_message(Mock(content=text)))
 
-    def press(self, name: str, **payload: Any) -> None:
+    def press(self, name: str, **payload: Any) -> Mock:
         callback = {
             "answer_supplier": main.on_answer_supplier,
             "approve": main.on_approve,
@@ -49,7 +50,9 @@ class Chat:
             "answer_unknown": main.on_answer_unknown,
             "request_change": main.on_request_change,
         }[name]
-        asyncio.run(callback(Mock(payload=payload, remove=AsyncMock())))
+        action = Mock(payload=payload, remove=AsyncMock())
+        asyncio.run(callback(action))
+        return action
 
     @property
     def last(self) -> dict[str, Any]:
@@ -268,3 +271,38 @@ def test_a_new_incident_starts_while_the_case_waits_for_someone_else(chat: Chat)
     chat.say(INCIDENT)
 
     assert len(chat.bridge.cases) == 2
+
+
+def test_chat_start_lists_only_the_cases_that_wait_for_this_role(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    chat.press("approve", **chat.buttons[0].payload)  # now the finance controller's turn
+    chat.session.clear()
+
+    asyncio.run(main.start())
+    assert [m["content"] for m in chat.sent][-1] == f"Hello, {PM.name}.\n\n{main.WELCOME}"
+
+    chat.user = FC
+    asyncio.run(main.start())
+    assert chat.last["content"] == "These cases are waiting for you:"
+    assert len(chat.buttons) == 1
+
+
+def test_a_failed_call_keeps_the_buttons_and_a_good_one_removes_them(chat: Chat) -> None:
+    chat.say(INCIDENT)
+    approve = chat.buttons[0].payload
+    with patch.object(chat.bridge, "decide", side_effect=RuntimeError("boom")):
+        failed = chat.press("approve", **approve)
+    failed.remove.assert_not_awaited()
+    assert chat.last["content"] == main.WORKFLOW_ERROR
+
+    worked = chat.press("approve", **approve)
+
+    worked.remove.assert_awaited_once()
+
+
+def test_an_unavailable_workflow_says_what_to_check(chat: Chat) -> None:
+    unavailable = WorkflowUnavailable("The workflow is not available. Check the .env keys.")
+    with patch.object(main, "get_bridge", side_effect=unavailable):
+        chat.say(INCIDENT)
+
+    assert chat.last["content"] == str(unavailable)
