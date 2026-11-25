@@ -24,6 +24,7 @@ KeyError...) goes up unchanged.
 No interrupt here, so after a crash start/answer run the node again from investigate's
 checkpoint; its result is then checkpointed, so after every later resume the card shows the
 same evidence. Its only write is the audit line of a NEW injection finding (none on most runs).
+Known, not changed here (Platform's store): a rerun after a crash may write that line twice.
 get_pending (read-only, never an LLM) does NOT run it: it writes skipped_on_resume() as this
 node's output and continues from options (review #19 + S4, choice A): same card, same hash.
 """
