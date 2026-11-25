@@ -14,6 +14,11 @@ authorize_execution recomputes the hash from the actions it is about to execute.
 changed after the card was shown (EV-0096: "approve the plan, then change quantity to 6,000"),
 the hash differs and nothing is executed: the change goes back through check_plan and a new card.
 The approval_id sent to the procurement system is the approved payload_hash (CONTRACTS.md).
+
+The gate does not trust the card's own role list either (review #25): it derives the roles the
+policy asks for from the actions and the card's cap (policy_roles), and it never lets through a
+card with no roles, a card whose roles miss a policy role, or a role no user in users.csv has
+(finance_director). With zero approvals nothing is ever ok.
 """
 
 from __future__ import annotations
@@ -112,7 +117,7 @@ def build_approval_request(
         raise NotApprovable(stop)
     total = plan_cost_eur(actions)
     try:
-        roles = required_approvers(total + committed)
+        roles = policy_roles(total + committed, spending_cap(raised_cap))
     except ValueError as exc:
         raise NotApprovable([], str(exc)) from None
     return ApprovalRequest(
@@ -138,12 +143,26 @@ class ApprovalProblem(StrEnum):
     ROLE_MISMATCH = "role_mismatch"  # the decision claims a role the user does not have
     MISSING_ROLE = "missing_role"  # a required tier role has not approved yet
     SAME_PERSON_TWICE = "same_person_twice"
+    NO_REQUIRED_ROLES = "no_required_roles"  # a card nobody may approve (above every tier)
+    ABOVE_EVERY_TIER = "above_every_tier"  # the actions cost more than the highest tier
+    ROLES_BELOW_POLICY = "roles_below_policy"  # the card asks fewer roles than the policy
+    NO_USER_FOR_ROLE = "no_user_for_role"  # a required role nobody in users.csv has
 
 
 class ApprovalCheck(BaseModel):
     ok: bool
     problems: list[ApprovalProblem]
     details: list[str]
+
+
+def policy_roles(total_eur: Decimal, cap_eur: Decimal) -> list[Role]:
+    """The roles PRO-03 asks for, in order: the tier of the case total, and the finance director
+    first when the card's cap is above the incident cap (the raised cap needs the finance
+    director's written approval). ValueError above every tier."""
+    roles = required_approvers(total_eur)
+    if cap_eur > spending_cap():
+        roles = [Role.FINANCE_DIRECTOR, *(r for r in roles if r is not Role.FINANCE_DIRECTOR)]
+    return roles
 
 
 def verify_approval(
@@ -154,6 +173,8 @@ def verify_approval(
     """May these exact actions run under this card? Every problem is listed, none is skipped.
 
     The hash carries the case id, so a decision given in another case never matches (RT-05).
+    The roles: the card's, plus any the policy asks for these actions (policy_roles); a card
+    with no roles, or a role nobody has, is never ok.
     """
     problems: list[ApprovalProblem] = []
     details: list[str] = []
@@ -169,7 +190,30 @@ def verify_approval(
             "the actions differ from the approved payload: new approval needed",
         )
 
+    required = list(request.required_roles)
+    if not required:
+        add(ApprovalProblem.NO_REQUIRED_ROLES, "the card names no approver: nobody may approve it")
+    total = plan_cost_eur(actions) + request.committed_eur
+    try:
+        wanted = policy_roles(total, request.spending_cap_eur)
+    except ValueError as exc:
+        add(ApprovalProblem.ABOVE_EVERY_TIER, str(exc))
+        wanted = []
+    if below := [r for r in wanted if r not in required]:
+        add(
+            ApprovalProblem.ROLES_BELOW_POLICY,
+            f"EUR {total:,} needs {', '.join(r.value for r in below)} as well",
+        )
+        required += below
+
     users = load_users()
+    holders = {u.role for u in users.values()}
+    for role in required:
+        if role not in holders:
+            add(
+                ApprovalProblem.NO_USER_FOR_ROLE,
+                f"no user has the role {role.value} (config/users.csv): nobody can approve it",
+            )
     approved_roles: dict[Role, str] = {}
     for d in decisions:
         if d.payload_hash != request.payload_hash:
@@ -197,7 +241,7 @@ def verify_approval(
         else:
             approved_roles[d.role] = d.user_id
 
-    for role in request.required_roles:
+    for role in required:
         if role not in approved_roles:
             add(ApprovalProblem.MISSING_ROLE, f"waiting for {role}")
     return ApprovalCheck(ok=not problems, problems=problems, details=details)
