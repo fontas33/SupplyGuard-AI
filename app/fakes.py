@@ -55,6 +55,8 @@ from app.contracts import (
     Evidence,
     ExpeditePO,
     Explanation,
+    FollowUpAnswer,
+    FollowUpKind,
     Impact,
     IncidentCase,
     IncidentReport,
@@ -95,6 +97,19 @@ from app.graph.errors import (
     gate_reason,
     internal_error,
     refused_with_status,
+)
+from app.graph.follow_up import (
+    DATA_CHANGED,
+    CaseView,
+    Waiting,
+    answer_protect,
+    answer_resume,
+    answer_what_if_cap,
+    answer_why_rejected,
+    check_arguments,
+    no_plan,
+    stale_answer,
+    waits_for_user,
 )
 from app.graph.plan import CaseReader, action_line, check_plan
 from app.graph.policies import load_policies
@@ -840,6 +855,61 @@ class FakeBridge:
 
     def list_cases(self, user: UserContext) -> list[CaseSummary]:
         return self.store.list_cases(user)
+
+    def follow_up(
+        self,
+        user: UserContext,
+        case_id: str | None,
+        question: FollowUpKind,
+        *,
+        supplier: str | None = None,
+        new_cap_eur: Decimal | None = None,
+    ) -> FollowUpAnswer:
+        """The same answers as WorkflowBridge.follow_up (the same functions of
+        app/graph/follow_up.py), read-only. One difference, said here: the fake tools do not
+        change when the fake executes, so after an execution WHAT_IF_CAP / PROTECT answer
+        data_changed directly, as the real tables (written by the MCP) make the real bridge do."""
+        check_arguments(question, case_id, supplier, new_cap_eur)
+        if question is FollowUpKind.RESUME_LATEST:
+            return answer_resume(self._waiting_for(user))
+        assert case_id is not None  # check_arguments
+        state = self._visible(user, case_id)
+        if state.approval is None:
+            raise no_plan(case_id)
+        card = state.approval.card
+        case = mc17_case(case_id, state.user.user_id, self.data_dir)
+        data = self.read(case, committed_eur=card.committed_eur)
+        options = build_options(data.inputs)
+        base = next(o for o in options if o.option_id == card.option_id)
+        view = CaseView(
+            case=case,
+            card=card,
+            calc_actions=base.actions,
+            rejected_reasons=[r for o in options for r in o.rejected_reasons],
+        )
+        if question is FollowUpKind.WHY_REJECTED:
+            assert supplier is not None  # check_arguments
+            return answer_why_rejected(view, data, supplier)
+        if any(r.success for r in state.results):
+            return stale_answer(question, case_id, DATA_CHANGED)
+        if question is FollowUpKind.WHAT_IF_CAP:
+            assert new_cap_eur is not None  # check_arguments
+            return answer_what_if_cap(view, data, new_cap_eur, self.policies, user)
+        return answer_protect(view, data, user)
+
+    def _waiting_for(self, user: UserContext) -> list[tuple[CaseSummary, Waiting]]:
+        """The visible cases that wait for THIS user now (as WorkflowBridge._waiting_for)."""
+        found: list[tuple[CaseSummary, Waiting]] = []
+        for summary in self.store.list_cases(user):
+            state = self.cases.get(summary.case_id)
+            if summary.waiting_for is None or state is None:
+                continue
+            if not can_see_case(user, state.user.user_id):
+                continue
+            pending = self.get_pending(user, summary.case_id)
+            if pending is not None and waits_for_user(user, state.user.user_id, pending):
+                found.append((summary, pending))
+        return found
 
     def explain(self, user: UserContext, case_id: str) -> Explanation:
         state = self._visible(user, case_id)
