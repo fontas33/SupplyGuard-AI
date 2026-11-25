@@ -11,10 +11,10 @@ import asyncio
 import pytest
 from graph.test_restart_postgres import World, mcp_url, schema, world  # noqa: F401
 from markers import needs_support_data
-from test_ui_chat import FC, PM, Chat, chat_on
 
 from app.contracts import UserContext
 from app.ui import main
+from ui_test.test_ui_chat import FC, PM, Chat, chat_on
 
 pytestmark = [needs_support_data, pytest.mark.db]
 
