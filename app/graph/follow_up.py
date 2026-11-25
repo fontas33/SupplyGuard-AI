@@ -38,6 +38,7 @@ from app.contracts import (
     Question,
     RecoveryOption,
     Retry,
+    Role,
     SupplierOffer,
     UserContext,
     can_see_document,
@@ -459,14 +460,23 @@ def waits_for_user(user: UserContext, owner_id: str, pending: Waiting) -> bool:
         return user.user_id == owner_id
     if isinstance(pending, Approval):
         card = pending.card
-        turn = len(card.approvals_so_far)
-        roles = card.required_roles
-        if turn < len(roles) and load_role_directory().get(roles[turn]):
-            return roles[turn] == user.role
+        approver = next_approver(card)
+        if approver is not None:
+            return approver == user.role
         # Nobody can approve it (no roles, or the next role has no user, #25): it waits for
         # the roles that may reject or change it (card_deciders: the PM). Review #27.
         return user.role in card_deciders(card)
     return user.user_id in pending.approved_by
+
+
+def next_approver(card: ApprovalRequest) -> Role | None:
+    """The role whose approval the card waits for, or None when nobody can approve it (no
+    roles, or the next role has no user, #25). ONE rule for 'waits for' and for the text."""
+    turn = len(card.approvals_so_far)
+    roles = card.required_roles
+    if turn < len(roles) and load_role_directory().get(roles[turn]):
+        return roles[turn]
+    return None
 
 
 def _state_lines(pending: Waiting) -> list[str]:
@@ -478,8 +488,14 @@ def _state_lines(pending: Waiting) -> list[str]:
         f"card {card.payload_hash[:12]} (the same card as before).",
     ]
     if isinstance(pending, Approval):
-        turn = len(card.approvals_so_far)
-        nxt = card.required_roles[turn].value if turn < len(card.required_roles) else "nobody"
+        approver = next_approver(card)
+        if approver is not None:
+            waiting = f"waiting for the {approver.value}"
+        else:  # never "waiting for the nobody" (Antonia, #27)
+            deciders = " or ".join(r.value for r in card_deciders(card))
+            waiting = (
+                f"nobody can approve this plan; waiting for the {deciders} to reject or change it"
+            )
         done = ", ".join(card.approvals_so_far) or "none"
         impact = pending.impact
         lines.insert(
@@ -487,7 +503,7 @@ def _state_lines(pending: Waiting) -> list[str]:
             f"- Impact: usable {impact.usable:,} units, first stockout day "
             f"{impact.first_stockout_day}, {impact.uncovered_units:,} units uncovered.",
         )
-        lines.append(f"- Approvals so far: {done}; waiting for the {nxt}.")
+        lines.append(f"- Approvals so far: {done}; {waiting}.")
         if card.warnings:
             lines.append(f"- Warnings on the card: {len(card.warnings)}.")
     else:

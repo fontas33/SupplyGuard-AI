@@ -259,6 +259,20 @@ def test_resume_finds_a_card_nobody_can_approve_for_the_pm(make: Make, qty: int)
 
 
 @BRIDGES
+def test_resume_text_says_nobody_can_approve_not_waiting_for_the_nobody(make: Make) -> None:
+    """Antonia, #27: a card above every tier (qty 1,000,000, no roles) has no approver; the
+    text names who decides instead (card_deciders), never 'waiting for the nobody'."""
+    s = make([])
+    unapprovable(s, "B-NOAPP-TXT", 1_000_000)
+    text = s.bridge.follow_up(PM, None, FollowUpKind.RESUME_LATEST).text
+    assert (
+        "nobody can approve this plan; waiting for the procurement_manager to reject or "
+        "change it." in text
+    )
+    assert "the nobody" not in text
+
+
+@BRIDGES
 @pytest.mark.parametrize(
     ("total", "roles"),
     [
