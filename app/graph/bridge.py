@@ -31,7 +31,6 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot
-from langsmith import tracing_context
 
 from app.contracts import (
     Approval,
@@ -79,7 +78,7 @@ from app.graph.scope import (
     visible_report,
 )
 from app.graph.state import WorkflowState
-from app.guardrails.tracing import trace_config
+from app.guardrails.tracing import case_tracing, trace_config
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
@@ -128,14 +127,6 @@ DONE_STATUS: dict[str, DoneStatus] = {
     "blocked": "failed",
     "failed": "failed",
 }
-
-
-# LangSmith for every graph run of the app (UI and smoke), whatever .env says (review S4,
-# point 1, choice B). OFF until Quality's redact_trace also hides text inside Pydantic objects:
-# checked on langsmith 0.16.1, hide_inputs gets the RAW state (Evidence, Impact...) and
-# redact_trace keeps those as they are, so an Evidence excerpt with a margin would be uploaded.
-# When it is fixed: TRACING = {"client": redacting_client()} (tests/graph/test_bridge_tracing.py).
-TRACING: dict[str, Any] = {"enabled": False}
 
 
 def _config(case_id: str) -> RunnableConfig:
@@ -461,7 +452,9 @@ class WorkflowBridge:
             # runs: a kill -9 there lost the "approved, go to execute" checkpoint and the case
             # was silently forgotten (S3b step 4, real SIGKILL). Costs one wait per step.
             config = trace_config(case_id, user_id=user.user_id, step=step)  # one thread per case
-            with tracing_context(**TRACING):
+            # LangSmith only through Quality's redacting client (PRO-10), and nothing at all when
+            # LANGSMITH_TRACING is off: covers the evidence agent and its subagents too.
+            with case_tracing():
                 self.graph.invoke(payload, config, durability="sync")
         except BridgeError:
             raise
