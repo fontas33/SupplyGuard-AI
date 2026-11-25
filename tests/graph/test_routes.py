@@ -108,5 +108,7 @@ def test_route_after_investigate_and_options() -> None:
     from app.graph.routes import route_after_investigate, route_after_options
 
     assert route_after_investigate({}) == "report"  # the data did not fit the case
+    impact = object()  # any impact: the evidence agent reads more sources first (S4)
+    assert route_after_investigate({"impact": impact}) == "investigate_evidence"  # type: ignore[typeddict-item]
     assert route_after_options({"plan": []}) == "report"  # no feasible option
     assert route_after_options({}) == "report"

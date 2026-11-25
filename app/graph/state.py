@@ -12,7 +12,7 @@ from typing import Literal
 
 from langchain_core.runnables import RunnableConfig
 
-from app.contracts import ApprovalDecision, IncidentState, ProcurementAction
+from app.contracts import ApprovalDecision, ChallengeFinding, IncidentState, ProcurementAction
 
 # failed = a bug (not a tool error) stopped the run: the bridge marks it, nothing resumes it.
 Ending = Literal["refused", "blocked", "rejected", "executed", "failed"]
@@ -30,6 +30,9 @@ class WorkflowState(IncidentState, total=False):
     committed_eur: Decimal  # approved and executed so far in this case (cap: RT-07)
     ending: Ending  # how the case ended, for the report and the bridge
     ending_reason: str  # why, one line (refusal text, blocking check, reject comment)
+    # The evidence agent's source conflicts as "warn" findings (Quality's resolve_conflict):
+    # shown on every card of the case (card.warnings); never in the payload_hash (review S4, 5A).
+    source_findings: list[ChallengeFinding]
 
 
 def get_case_id(config: RunnableConfig) -> str:

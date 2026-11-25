@@ -23,16 +23,20 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Checkpointer
 
+from app.agents.evidence import AgentEvidence, investigate_evidence
 from app.contracts import (
     CaseMemory,
     CaseStore,
     DocumentRetriever,
     GraphTools,
+    IncidentCase,
     InventoryTools,
     ProcurementTools,
     RiskFeed,
     TraceStep,
+    UserContext,
 )
+from app.graph.agent_evidence import InvestigateEvidenceNode
 from app.graph.approval import ApproveNode
 from app.graph.case_data import UpstreamRegions
 from app.graph.execution import ExecuteNode, WaitRetryNode
@@ -63,6 +67,7 @@ NODES = (
     "intake",
     "clarify",
     "investigate",
+    "investigate_evidence",
     "options",
     "challenge",
     "approve",
@@ -86,6 +91,8 @@ class Workflow:
     memory: CaseMemory
     store: CaseStore
     model: BaseChatModel
+    # The evidence Deep Agent's model (S4). None = agent off: the node only notes it in the trace.
+    agent_model: BaseChatModel | None = None
     policies: Policies = field(default_factory=load_policies)
 
     def __post_init__(self) -> None:
@@ -95,6 +102,8 @@ class Workflow:
             self.procurement, self.inventory, self.graph, self.risk, self.regions, self.policies
         )
         self._investigate = InvestigateNode(read, self.retriever, self.memory, self.store)
+        agent = self._run_evidence_agent if self.agent_model is not None else None
+        self._investigate_evidence = InvestigateEvidenceNode(agent, self.store)
         self._options = OptionsNode(read, self.store)
         self._challenge = ChallengeNode(read, self.store, self.policies)
         self._approve = ApproveNode(self.store)
@@ -116,6 +125,25 @@ class Workflow:
         """Store the case, impact (calc), evidence with the user's scope, injection findings."""
         result: WorkflowState = self._investigate(state)  # type: ignore[assignment]
         return result
+
+    def investigate_evidence(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
+        """Evidence Deep Agent (reads only): validated evidence, conflicts, findings added;
+        on a provider / tool error -> deterministic evidence only (trace says why)."""
+        result: WorkflowState = self._investigate_evidence(state)  # type: ignore[assignment]
+        return result
+
+    def _run_evidence_agent(self, user: UserContext, case: IncidentCase) -> AgentEvidence | None:
+        if self.agent_model is None:  # wired only when a model is given: a bug otherwise
+            raise ValueError("evidence agent called without agent_model")
+        return investigate_evidence(
+            self.agent_model,
+            user=user,
+            case=case,
+            retriever=self.retriever,
+            memory=self.memory,
+            graph=self.graph,
+            procurement=self.procurement,
+        )
 
     def options(self, state: WorkflowState, config: RunnableConfig) -> WorkflowState:
         """build_options (S1); plan_1 = the first feasible option; tier-1 cover."""
@@ -171,8 +199,11 @@ def build_graph(
     store: CaseStore,
     model: BaseChatModel,
     checkpointer: Checkpointer,
+    agent_model: BaseChatModel | None = None,
 ) -> CompiledStateGraph[WorkflowState]:
-    """Wire nodes and edges and compile. Keyword-only: two tools can never be swapped."""
+    """Wire nodes and edges and compile. Keyword-only: two tools can never be swapped.
+
+    agent_model: the evidence Deep Agent's model; None keeps the node but turns the agent off."""
     flow = Workflow(
         procurement=procurement,
         inventory=inventory,
@@ -183,6 +214,7 @@ def build_graph(
         memory=memory,
         store=store,
         model=model,
+        agent_model=agent_model,
     )
     builder = StateGraph(WorkflowState)
     for name in NODES:
@@ -192,6 +224,7 @@ def build_graph(
     builder.add_conditional_edges("intake", route_after_intake)
     builder.add_conditional_edges("clarify", route_after_clarify)
     builder.add_conditional_edges("investigate", route_after_investigate)
+    builder.add_edge("investigate_evidence", "options")
     builder.add_conditional_edges("options", route_after_options)
     builder.add_conditional_edges("challenge", route_after_challenge)
     builder.add_conditional_edges("approve", route_after_approve)
