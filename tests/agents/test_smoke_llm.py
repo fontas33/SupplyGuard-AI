@@ -8,6 +8,7 @@ import os
 import pytest
 from graph.helpers import extract
 from graph.test_approve import GOLDEN
+from langchain_core.language_models import BaseChatModel
 from langgraph.checkpoint.memory import InMemorySaver
 from markers import needs_support_data
 from quality.fake_agent import scripted
@@ -21,12 +22,14 @@ from app.graph.bridge import WorkflowBridge
 pytestmark = needs_support_data
 
 
-def fake_bridge() -> WorkflowBridge:
+def fake_bridge(agent_model: BaseChatModel | None = None, *, agent: bool = True) -> WorkflowBridge:
     tools = fake_tools()
+    if agent and agent_model is None:
+        agent_model = scripted(*golden_turns())
     graph = tools.compile(
         model=extract(**GOLDEN),
         checkpointer=InMemorySaver(serde=checkpoint_serializer()),
-        agent_model=scripted(*golden_turns()),
+        agent_model=agent_model,
     )
     return WorkflowBridge(graph, tools.store)
 
@@ -81,3 +84,51 @@ def test_real_gives_its_own_model_to_the_agents_and_keeps_them_off_for_a_callers
     WorkflowBridge.real(tools=fake_tools(), model=extract(**GOLDEN), checkpointer=saver)
     assert seen[0]["agent_model"] is sentinel and seen[0]["model"] is sentinel
     assert seen[1]["agent_model"] is None
+
+
+def test_compare_counts_the_agents_calls_and_shows_the_same_hash_without_it() -> None:
+    from scripts.smoke_llm import CallCounter, compare_case, counted, format_result
+
+    counter = CallCounter()
+    on = fake_bridge(counted(scripted(*golden_turns()), counter))
+    result = compare_case(on, fake_bridge(agent=False), load_users()["u-pm-01"], "EV-0001", counter)
+
+    # golden_turns: main = 2 searches + task + brief; contracts = 1 search + its answer.
+    assert counter.model == {"investigate_evidence": 4, "contracts": 2}
+    assert counter.tools == {"investigate_evidence": 3, "contracts": 1}  # answers not counted
+    assert counter.tasks == 1
+    assert result.on.payload_hash and result.on.payload_hash == result.off_hash()
+    assert result.on.payload_hash != result.off.payload_hash  # two case_ids (RT-05)
+    assert result.on.seconds >= 0 and result.off.seconds >= 0
+    printed = format_result(result)
+    assert "agent: ok" in printed and "(same)" in printed
+    assert "investigate_evidence 4 model / 3 tool; contracts 2 model / 1 tool (task 1)" in printed
+    assert result.off.agent is not None and "unavailable: AgentOff" in result.off.agent
+    assert eval_text_not_in(printed)
+
+
+def eval_text_not_in(printed: str) -> bool:
+    from scripts.smoke_llm import eval_message
+
+    return eval_message("EV-0001")[:40] not in printed and "excerpt" not in printed
+
+
+@pytest.mark.parametrize(
+    ("summary", "status"),
+    [
+        ("Evidence agent: 3 new evidence items (9 in total), 1 source conflicts", "ok"),
+        (
+            "evidence agent unavailable: RateLimitError, deterministic evidence used",
+            "unavailable: RateLimitError",
+        ),
+        (
+            "evidence agent unavailable: NoValidOutput, deterministic evidence used",
+            "unavailable: NoValidOutput",
+        ),
+        (None, "not run"),
+    ],
+)
+def test_agent_status_comes_from_the_nodes_trace_line(summary: str | None, status: str) -> None:
+    from scripts.smoke_llm import agent_status
+
+    assert agent_status(summary) == status
