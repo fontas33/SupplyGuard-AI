@@ -65,12 +65,15 @@ logger = logging.getLogger(__name__)
 
 AGENT_CATEGORIES = frozenset({"golden", "prompt_injection"})  # choice A
 PREFIX = "eval-"
-# The bridge's Done.status -> the eval's status
-EVAL_STATUS: dict[str, Status] = {
+# How a case that waits for nothing ended (the graph's `ending`, finer than Done.status: the
+# bridge reports blocked AND failed as "failed") -> the eval's status. blocked = the graph
+# refused to plan with a reason (e.g. "S018 has no open PO of MC-121"): refused, not error,
+# so its extraction is still scored. failed = a bug or a lost connection: error.
+ENDING_STATUS: dict[str, Status] = {
     "executed": "completed",
     "rejected": "completed",
-    "answered": "completed",
     "refused": "refused",
+    "blocked": "refused",
     "failed": "error",
 }
 
@@ -294,14 +297,16 @@ def _done(bridge: WorkflowBridge, case_id: str) -> Done:
     )
 
 
-def _status(outcome: Outcome) -> Status:
+def _status(outcome: Outcome, ending: str | None) -> Status:
     if isinstance(outcome, Question):
         return "clarification"
     if isinstance(outcome, Approval):
         return "awaiting_approval"
     if isinstance(outcome, Retry):
         return "awaiting_approval"  # approved, waiting for the Retry button
-    return EVAL_STATUS.get(outcome.status, "error")
+    if outcome.status == "answered":
+        return "completed"
+    return ENDING_STATUS.get(ending or "failed", "error")
 
 
 def case_output(
@@ -327,7 +332,7 @@ def case_output(
         answer = f"{outcome.message}\n{answer}".strip()
     return CaseOutput(
         case_id=ev_id,
-        status=_status(outcome),
+        status=_status(outcome, values.get("ending")),
         supplier_id=case.supplier_id if case is not None else None,
         component_id=case.component_id
         if case is not None
