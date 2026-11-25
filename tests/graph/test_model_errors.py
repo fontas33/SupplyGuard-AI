@@ -161,6 +161,8 @@ def test_azure_down_in_investigate_continues_on_the_same_case(
     with pytest.raises(BridgeError, match="did not answer"):
         bridge.start(PM, "M-4", TEXT)
     assert "stopped on a bug" not in caplog.text
+    cut = rig.store.cases["M-4"]  # investigate creates the case row first: in "my cases"
+    assert (cut.status, cut.waiting_for) == ("open", None)  # with nothing to press (DEMO.md §5)
     pending = bridge.get_pending(PM, "M-4")  # investigate has no LLM: continued, same case
     assert isinstance(pending, Approval)
     assert pending.case_id == "M-4"

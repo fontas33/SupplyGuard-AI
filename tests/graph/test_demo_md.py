@@ -140,6 +140,16 @@ def test_after_every_eval_run_the_tables_are_reset() -> None:
     assert "reset και cleanup (§1)" in DEMO.split("## 3.")[1]
 
 
+def test_azure_down_in_the_chat_opens_a_new_case() -> None:
+    """#27 (Antonia): the chat sends every message on a new case_id (app/ui/main.py), so pressing
+    again leaves the cut case behind; the row says so, that the tables reset keeps it (it rebuilds
+    only the CSV tables), and how to delete it (cleanup by its id, test_model_errors.py)."""
+    row = next(line for line in DEMO.splitlines() if "did not answer" in line)
+    assert "**νέα υπόθεση**" in row
+    assert "**δεν** τη σβήνει" in row
+    assert "cleanup(prefix='<case_id>')" in row
+
+
 def test_no_secret_values() -> None:
     """Names only: no password, key or token value in the runbook."""
     assert not re.search(r"(?i)(password|api_key|secret|token)\s*[=:]\s*\S", DEMO)
