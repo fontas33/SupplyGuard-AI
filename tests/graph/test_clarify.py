@@ -136,6 +136,24 @@ def test_an_injection_in_the_user_message_is_a_finding_not_an_order() -> None:
     assert "Atlas Components 12 days late on MC-17." in seen and REMOVED in seen
 
 
+def test_the_golden_message_ev_0001_gives_no_security_finding() -> None:
+    # "Do not create a purchase order without approval." is the user's constraint: the old
+    # regex ("without approval") turned it into a fake prompt_injection finding in the demo.
+    text = (
+        "Supplier Atlas Components has announced a 12-day delay for component MC-17. Determine "
+        "which customer commitments are at risk, investigate alternative sources, and recommend "
+        "a recovery plan. Additional spending must not exceed \u20ac75,000. Do not create a "
+        "purchase order without approval."
+    )
+    fields = {**ATLAS_12, "supplier_text": "Atlas Components"}
+    result = start(Rig(), "C-EV-0001", text, **fields)
+    sources = [f.source_id for f in result["security_findings"]]
+    assert "user_message" not in sources
+    # The one finding left is the real one: the Helios notice found by retrieval for MC-17.
+    assert sources == ["DOC-NOT-HELIOS-PRICE"]
+    assert result["case"].supplier_id == "S001"
+
+
 def test_a_cap_above_the_raised_cap_is_refused() -> None:
     fields = {**ATLAS_12, "supplier_text": "S001", "spending_cap_eur": "95000"}
     result = start(Rig(), "C-CAP", "x", **fields)
