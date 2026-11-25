@@ -33,10 +33,7 @@ _dummy_password_hash = _hasher.hash("not-a-valid-supplyguard-login")
 def users_by_id() -> dict[str, UserContext]:
     """Load the authoritative identity and access context from users.csv."""
     with USERS_CSV.open(newline="", encoding="utf-8") as handle:
-        return {
-            row["user_id"]: UserContext.from_users_csv(row)
-            for row in csv.DictReader(handle)
-        }
+        return {row["user_id"]: UserContext.from_users_csv(row) for row in csv.DictReader(handle)}
 
 
 @cache

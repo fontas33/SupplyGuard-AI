@@ -15,23 +15,6 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from fakes import (
-    ROOT,
-    SUPPORT_DATA,
-    FakeBridge,
-    FakeCaseMemory,
-    FakeCaseStore,
-    FakeGraph,
-    FakeInventory,
-    FakeProcurement,
-    FakeRetriever,
-    FakeRiskFeed,
-    fake_extract_model,
-    load_users,
-    looks_like_injection,
-    read_csv,
-    scenario_date,
-)
 from markers import needs_support_data
 
 from app.contracts import (
@@ -45,12 +28,30 @@ from app.contracts import (
     IncidentCase,
     PlanChange,
     Question,
+    Retry,
     StockTransfer,
     UserContext,
     certification_valid,
     finding_from_evidence,
+    looks_like_injection,
     make_idempotency_key,
     payload_hash,
+)
+from app.fakes import (
+    ROOT,
+    SUPPORT_DATA,
+    FakeBridge,
+    FakeCaseMemory,
+    FakeCaseStore,
+    FakeGraph,
+    FakeInventory,
+    FakeProcurement,
+    FakeRetriever,
+    FakeRiskFeed,
+    fake_extract_model,
+    load_users,
+    read_csv,
+    scenario_date,
 )
 
 pytestmark = needs_support_data
@@ -411,7 +412,7 @@ def test_bridge_mc17_happy_path(users: dict[str, UserContext]) -> None:
     coordinator = users["u-ic-01"]  # sees every case, but is not the approver PM
     refused = bridge.decide(coordinator, "CASE-1", approve(card, coordinator))
     assert isinstance(refused, Approval) and refused.card.error is not None
-    with pytest.raises(BridgeError, match="not visible"):  # the analyst cannot even see it
+    with pytest.raises(BridgeError, match="not available"):  # the analyst cannot even see it
         bridge.decide(analyst, "CASE-1", approve(card, analyst))
 
     after_pm = bridge.decide(pm, "CASE-1", approve(card, pm))
@@ -448,6 +449,27 @@ def test_bridge_change_gives_a_new_hash_and_resets_approvals(
     assert isinstance(stale, Approval) and stale.card.error is not None
 
 
+def test_bridge_change_of_conditions_fits_only_its_action(users: dict[str, UserContext]) -> None:
+    pm = users["u-pm-01"]
+    bridge = FakeBridge()
+    card = bridge.start(pm, "CASE-C", "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    expedite = next(i for i, a in enumerate(card.card.actions) if isinstance(a, ExpeditePO))
+    purchase = next(i for i, a in enumerate(card.card.actions) if isinstance(a, CreatePO))
+    wrong = PlanChange(action_index=purchase, fee_pct=Decimal("10"))
+    refused = bridge.decide(pm, "CASE-C", approve(card, pm, "change", change=wrong))
+    assert isinstance(refused, Approval)
+    assert refused.card.error is not None and "fee_pct" in refused.card.error
+    assert refused.card.payload_hash == card.card.payload_hash  # nothing changed
+    right = PlanChange(action_index=expedite, fee_pct=Decimal("10"))
+    changed = bridge.decide(pm, "CASE-C", approve(card, pm, "change", change=right))
+    assert isinstance(changed, Approval)  # the field fits: the change is applied ...
+    assert changed.card.error is not None and "PRO-02" in changed.card.error  # ... and blocked
+    new = changed.card.actions[expedite]
+    assert isinstance(new, ExpeditePO) and new.fee_pct == Decimal("10.00")
+    assert changed.card.payload_hash != card.card.payload_hash
+
+
 def test_bridge_list_cases_hides_other_users_cases(users: dict[str, UserContext]) -> None:
     bridge = FakeBridge()
     bridge.start(users["u-pm-01"], "CASE-3", "Atlas Components delay on MC-17")
@@ -473,17 +495,84 @@ def test_no_change_after_an_executed_step(users: dict[str, UserContext]) -> None
     assert bridge.procurement is not None and len(bridge.procurement.created_pos) == 1
 
 
+def _approved_by_pm_and_fc(
+    bridge: FakeBridge, users: dict[str, UserContext], case_id: str
+) -> Approval | Retry | Done:
+    pm, fc = users["u-pm-01"], users["u-fc-01"]
+    card = bridge.start(pm, case_id, "Atlas Components delay on MC-17")
+    assert isinstance(card, Approval)
+    after_pm = bridge.decide(pm, case_id, approve(card, pm))
+    assert isinstance(after_pm, Approval)
+    outcome = bridge.decide(fc, case_id, approve(after_pm, fc))
+    assert isinstance(outcome, Approval | Retry | Done)
+    return outcome
+
+
+def test_tool_error_gives_retry_and_retry_runs_each_step_once(
+    users: dict[str, UserContext],
+) -> None:
+    pm, fc = users["u-pm-01"], users["u-fc-01"]
+    procurement = FakeProcurement()
+    procurement.errors = [None, None, ConnectionError("procurement service down")]
+    bridge = FakeBridge(procurement=procurement)
+    first = _approved_by_pm_and_fc(bridge, users, "CASE-R1")
+    assert isinstance(first, Retry)  # not Done(failed): the approval is kept
+    assert first.error is not None and "step 2" in first.error and "ConnectionError" in first.error
+    assert first.approved_by == ["u-pm-01", "u-fc-01"]
+    assert len(procurement.executed) == 2  # the two transfers ran, the expedite did not
+    assert bridge.get_pending(pm, "CASE-R1") == first
+    again = ApprovalDecision(
+        decision="approve", user_id=fc.user_id, role=fc.role, payload_hash=first.card.payload_hash
+    )
+    with pytest.raises(BridgeError, match="waits for execution"):  # approve again? no: retry()
+        bridge.decide(fc, "CASE-R1", again)
+    done = bridge.retry(fc, "CASE-R1")
+    assert isinstance(done, Done) and done.status == "executed"
+    assert [r.already_executed for r in done.results] == [True, True, False, False]
+    assert len(procurement.created_pos) == 1
+    with pytest.raises(BridgeError, match="not waiting for a retry"):
+        bridge.retry(fc, "CASE-R1")
+
+
+def test_two_retries_in_a_row_still_execute_each_step_once(
+    users: dict[str, UserContext],
+) -> None:
+    procurement = FakeProcurement()
+    down = ConnectionError("procurement service down")
+    procurement.errors = [None, None, down, None, None, down]  # fails, retry fails again
+    bridge = FakeBridge(procurement=procurement)
+    first = _approved_by_pm_and_fc(bridge, users, "CASE-R2")
+    assert isinstance(first, Retry)
+    second = bridge.retry(users["u-fc-01"], "CASE-R2")
+    assert isinstance(second, Retry)
+    third = bridge.retry(users["u-pm-01"], "CASE-R2")
+    assert isinstance(third, Done) and third.status == "executed"
+    assert len(procurement.executed) == 4  # 4 steps, each written once
+    assert len(set(procurement.calls)) == 4 and len(procurement.calls) == 10
+    assert len(procurement.created_pos) == 1
+
+
+def test_a_bug_in_execute_is_not_a_retry(users: dict[str, UserContext]) -> None:
+    procurement = FakeProcurement()
+    procurement.errors = [TypeError("bug in the adapter")]
+    bridge = FakeBridge(procurement=procurement)
+    with pytest.raises(BridgeError, match="internal error \\(TypeError\\)") as raised:
+        _approved_by_pm_and_fc(bridge, users, "CASE-R3")
+    assert isinstance(raised.value.__cause__, TypeError)
+    assert bridge.get_pending(users["u-pm-01"], "CASE-R3") is None
+
+
 def test_bridge_checks_access_before_anything_else(users: dict[str, UserContext]) -> None:
     bridge = FakeBridge()
     pm, analyst, viewer, fc = (users[u] for u in ("u-pm-01", "u-an-01", "u-ro-01", "u-fc-01"))
     card = bridge.start(pm, "CASE-5", "Atlas Components delay on MC-17")
     assert isinstance(card, Approval)
-    with pytest.raises(BridgeError, match="not visible") as error:
+    with pytest.raises(BridgeError, match="not available") as error:
         bridge.explain(analyst, "CASE-5")
     assert error.value.hint is not None
-    with pytest.raises(BridgeError, match="not visible"):
+    with pytest.raises(BridgeError, match="not available"):
         bridge.get_pending(viewer, "CASE-5")
-    with pytest.raises(BridgeError, match="not visible"):
+    with pytest.raises(BridgeError, match="not available"):
         bridge.answer(viewer, "CASE-5", {"supplier_id": "S001"})
     pending = bridge.get_pending(fc, "CASE-5")  # FC is a case-wide role
     assert isinstance(pending, Approval)
@@ -507,14 +596,15 @@ def test_fake_extract_model_gives_structured_output() -> None:
 
 
 def test_fakes_import_without_pytest() -> None:
-    # The UI container has no dev packages: importing pytest there = ModuleNotFoundError.
-    # Loaded the way pytest loads it (tests/ on sys.path): a third-party package installs its
-    # own top-level `tests` in site-packages, so `import tests.fakes` would find that one.
-    code = 'import sys; sys.modules["pytest"] = None; import fakes; print("ok")'
+    # The UI imports `from app.fakes import FakeBridge` in a container without dev packages
+    # (no pytest), from the repo root only: tests/ is NOT on the path there. literalai (a
+    # Chainlit dependency) installs its own top-level `tests` package, so the fakes live in app/.
+    code = 'import sys; sys.modules["pytest"] = None; from app.fakes import FakeBridge; print("ok")'
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     result = subprocess.run(
         [sys.executable, "-c", code],
         cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": f"{ROOT / 'tests'}{os.pathsep}{ROOT}"},
+        env={**env, "PYTHONPATH": str(ROOT)},
         capture_output=True,
         text=True,
         check=False,
