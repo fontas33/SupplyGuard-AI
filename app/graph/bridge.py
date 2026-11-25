@@ -86,6 +86,15 @@ NEXT_STEP_HINT = {
     "approval": "decide() it first",
     "retry": "retry() the approved steps first",
 }
+# The nodes get_pending may FINISH after a restart: none of them calls an LLM, so the method the
+# Interface treats as read-only never calls a model (cost, latency, a second extraction). A run
+# cut at any other node is NOT continued there: intake calls the model (-> None + a log line, the
+# user sends the message again: a new case); execute / wait_retry are a Retry (the user decides).
+# S4: the Deep Agent node calls an LLM too, so it must stay OUT of this set (one place to edit).
+NODES_WITHOUT_LLM: frozenset[str] = frozenset(
+    {"clarify", "investigate", "options", "challenge", "approve", "report", "refuse"}
+)
+CUT_IN_LLM_NODE = "stopped while the model read the message (at {nodes}); nothing else ran"
 # How the graph ended -> what the UI shows. blocked = no plan could pass the rules: nothing ran.
 DONE_STATUS: dict[str, DoneStatus] = {
     "executed": "executed",
@@ -259,14 +268,24 @@ class WorkflowBridge:
     def get_pending(self, user: UserContext, case_id: str) -> Waiting | None:
         """What the case waits for (the SAME question, card or retry as before), or None.
 
-        After a restart: a run that was cut BEFORE any approval (e.g. inside investigate,
-        after the graph query) is finished here once, from its checkpoint, so the user gets
-        the card without being asked again. Safe: before approval nothing is written outside
-        the case store, and investigate does not create the case twice (S3 choice A).
+        After a restart: a run that was cut BEFORE any approval in a node WITHOUT an LLM
+        (NODES_WITHOUT_LLM, e.g. inside investigate, after the graph query) is finished here
+        once, from its checkpoint, so the user gets the card without being asked again. Safe:
+        before approval nothing is written outside the case store, and investigate does not
+        create the case twice (S3 choice A). No model is ever called here: a run cut inside
+        intake (the LLM) gives None and a log line; the user sends the message again.
         A run cut at execute is NOT continued here: that is a Retry (the user decides).
         """
         snapshot = self._visible(user, case_id)
         if snapshot.next and not snapshot.interrupts and "execute" not in snapshot.next:
+            if not self._resumable(snapshot):
+                logger.warning(
+                    "bridge: case %s was cut at %s (an LLM node): not continued by get_pending; "
+                    "the user sends the message again",
+                    case_id,
+                    snapshot.next,
+                )
+                return None
             logger.warning("bridge: case %s was cut at %s; continuing it", case_id, snapshot.next)
             self._invoke(user, case_id, None, step="resume")  # a bug here: failed too (#15)
             snapshot = self.graph.get_state(_config(case_id))
@@ -280,6 +299,12 @@ class WorkflowBridge:
         """ "What did you do?": from the trace, read-only, never starts anything."""
         snapshot = self._visible(user, case_id)
         values = snapshot.values
+        if snapshot.next and not snapshot.interrupts and not self._resumable(snapshot):
+            if "execute" not in snapshot.next:  # cut inside intake: never continued, no ending
+                raise BridgeError(
+                    f"case {case_id} {CUT_IN_LLM_NODE.format(nodes=', '.join(snapshot.next))}.",
+                    hint="send the message again: it starts a new case",
+                )
         waiting = self._pending(user, case_id, snapshot)
         status: ExplainStatus
         waiting_for: WaitingFor | None = None
@@ -355,6 +380,11 @@ class WorkflowBridge:
             )
         except STORE_ERRORS:
             logger.exception("bridge: case %s could not be marked failed in the CaseStore", case_id)
+
+    @staticmethod
+    def _resumable(snapshot: StateSnapshot) -> bool:
+        """Every node the cut run would continue with runs without an LLM."""
+        return set(snapshot.next) <= NODES_WITHOUT_LLM
 
     def _values(self, case_id: str) -> dict[str, Any]:
         values: dict[str, Any] = self.graph.get_state(_config(case_id)).values
