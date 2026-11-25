@@ -66,6 +66,12 @@ class McpUnavailable(RuntimeError):
     or a service it needs (PostgreSQL) is down behind it. The graph shows a Retry."""
 
 
+class McpMisconfigured(RuntimeError):
+    """Something answers at the URL, but refuses the MCP call: a wrong path (404), a wrong
+    method or port (405), no access (401/403). A SETTING in .env, not a Retry: retrying gives
+    the same answer. For the graph it is a bug (not in TOOL_ERRORS): the case stops, says why."""
+
+
 # How a server says "a service I need is down" in a tool error (procurement: PostgreSQL). The
 # client turns that answer into McpUnavailable, not McpToolError: it is temporary, not a bug.
 UNAVAILABLE = "[unavailable]"
@@ -92,7 +98,35 @@ def _is_transport(error: BaseException) -> bool:
 
     if isinstance(error, McpError):
         return error.error.code in (CONNECTION_CLOSED, httpx.codes.REQUEST_TIMEOUT)
+    if isinstance(error, httpx.HTTPStatusError):
+        return _temporary_status(error.response.status_code)
     return isinstance(error, OSError | httpx.HTTPError)
+
+
+def _temporary_status(status: int) -> bool:
+    """5xx (server or proxy down, starting), 408 (timeout) and 429 (too many requests) pass;
+    every other 4xx gives the same answer again: a setting (McpMisconfigured)."""
+    return status >= 500 or status in (408, 429)
+
+
+# The installed mcp client (1.x, streamable_http.py) answers an HTTP 404 with this McpError,
+# not with an HTTPStatusError. Our servers are stateless_http (no sessions), so a 404 can only
+# be a wrong URL path. Note the POSITIVE code: it is what the library sends.
+_HTTP_404_CODE = 32600
+
+
+def _misconfigured(error: BaseException) -> str | None:
+    """The HTTP answer, when the server refused the call for a reason a retry cannot change."""
+    import httpx
+    from mcp.shared.exceptions import McpError
+
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        if 400 <= status < 500 and not _temporary_status(status):
+            return f"HTTP {status} {error.response.reason_phrase}"
+    if isinstance(error, McpError) and error.error.code == _HTTP_404_CODE:
+        return "HTTP 404 Not Found"
+    return None
 
 
 class _Loop:
@@ -152,6 +186,12 @@ class McpCaller:
             ) from None
         except Exception as exc:  # the MCP client groups its errors: look at the real cause
             cause = _root_cause(exc)
+            if (answer := _misconfigured(cause)) is not None:
+                raise McpMisconfigured(
+                    f"{self.service}: {self.url} answered {answer}: not an MCP endpoint, or "
+                    "not allowed. A setting, not a Retry. Hint: check the URL in .env "
+                    "(it ends in /mcp) and the port of the service"
+                ) from None
             if not _is_transport(cause):
                 raise cause from None  # a bug (KeyError, TypeError...): itself, never a Retry
             raise McpUnavailable(
