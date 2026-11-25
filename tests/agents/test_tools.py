@@ -105,3 +105,15 @@ def test_tools_are_built_from_the_protocols_not_the_real_classes() -> None:
 
     source = inspect.getsource(module)
     assert "app.knowledge" not in source and "app.platform" not in source
+
+
+def test_an_empty_doc_types_list_means_all_types_and_contract_means_only_contracts() -> None:
+    """Review S4 (Christina): [] and None give the same documents; ["contract"] only contracts."""
+    search = tools_for(users()["u-pm-01"])["search_documents"]
+    query = "Atlas Components MC-17 delay expedite fee"
+    every = [e.evidence_id for e in run(search, query=query, doc_types=None)]
+    empty = [e.evidence_id for e in run(search, query=query, doc_types=[])]
+    contracts = run(search, query=query, doc_types=["contract"])
+    assert every and empty == every
+    assert {e.source_type for e in run(search, query=query)} != {"contract"}  # more than contracts
+    assert contracts and {e.source_type for e in contracts} == {"contract"}
