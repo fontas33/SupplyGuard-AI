@@ -31,7 +31,7 @@ from app.contracts import (
     UserContext,
     WorkflowBridgeProtocol,
 )
-from app.fakes import FakeBridge, FakeCaseStore, FakeProcurement, load_users
+from app.fakes import FakeBridge, FakeCaseStore, FakeExtractModel, FakeProcurement, load_users
 from app.graph.bridge import WorkflowBridge
 from app.graph.errors import execution_status, refusal_reason
 from app.graph.plan import action_line
@@ -464,3 +464,18 @@ def test_execution_status_text() -> None:
         "Not executed: 3. c (refused: cap); 4. d (not sent)."
     )
     assert execution_status(["1. a"], [ok]) == "Executed: 1. a (key C:h:0). Not executed: none."
+
+
+def test_a_bug_in_intake_fails_without_a_store_traceback(caplog: pytest.LogCaptureFixture) -> None:
+    """Cut before investigate (intake's LLM call failed, as in the S5 eval run): the CaseStore
+    never had the case, so _mark_failed logs one warning, not a store traceback."""
+    rig = Rig()
+    model = FakeExtractModel(messages=iter([]), errors=[RuntimeError("Connection error.")])
+    bridge = WorkflowBridge(rig.build(model), rig.store)
+    with pytest.raises(BridgeError, match="internal error \\(RuntimeError\\)"):
+        bridge.start(PM, "B-INTAKE", TEXT)
+    assert bridge.explain(PM, "B-INTAKE").status == "failed"
+    assert "B-INTAKE" not in rig.store.cases
+    assert "failed before it reached the CaseStore" in caplog.text
+    assert "could not be marked failed" not in caplog.text
+    assert "create_case first" not in caplog.text
