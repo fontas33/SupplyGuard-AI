@@ -16,6 +16,8 @@ from decimal import Decimal
 from app.contracts import (
     ChallengeFinding,
     CreatePO,
+    ExpeditePO,
+    PurchaseOrderRow,
     RecoveryOption,
     RiskAlert,
     StockTransfer,
@@ -29,6 +31,7 @@ SUPPLIERS = "structured/suppliers.csv"
 INVENTORY = "structured/inventory.csv"
 GRAPH_UPSTREAM = "graph/rel_sources_from.csv"
 POLICIES = "config/policies.json"
+PURCHASE_ORDERS = "structured/purchase_orders.csv"
 EXTERNAL_INFO = "mcp:external-info"  # evidence prefix of a RiskFeed alert, + "#<region>"
 
 
@@ -45,7 +48,10 @@ class ChallengeContext:
     spending_cap_eur: Decimal
     # location -> usable units. Required: a location missing here blocks a transfer (fail-closed).
     usable: Mapping[str, int]
-    alerts: Sequence[RiskAlert] = ()  # RiskFeed alerts of the upstream's region
+    # RiskFeed alerts of the delayed supplier's upstream region. None = the feed did not answer:
+    # the risk is UNKNOWN (said so in the finding), never read as "no alert".
+    alerts: Sequence[RiskAlert] | None = ()
+    risk_region: str | None = None  # country of that upstream (e.g. "TW"), None if not known
     # Already approved/executed in this case: the cap holds for committed + this plan (RT-07),
     # so a case can never pass the cap in several small approvals.
     committed_eur: Decimal = Decimal("0")
@@ -125,10 +131,15 @@ def check_shared_upstream(offer: SupplierOffer, ctx: ChallengeContext) -> Challe
         return None
     # a.text is third-party data (possible prompt injection): never copied into the message.
     # The UI shows it from the evidence id; the message names only region, severity, topic.
-    high = [a for a in ctx.alerts if a.severity == "high"]
-    alert_text = "".join(
-        f" External feed: {a.severity} alert for {a.region} ({a.topic})." for a in high
-    )
+    if ctx.alerts is None:
+        high: list[RiskAlert] = []
+        region = ctx.risk_region or "the upstream's region"
+        alert_text = f" External risk feed unavailable: risk in {region} is UNKNOWN, not low."
+    else:
+        high = [a for a in ctx.alerts if a.severity == "high"]
+        alert_text = "".join(
+            f" External feed: {a.severity} alert for {a.region} ({a.topic})." for a in high
+        )
     return ChallengeFinding(
         severity="warn",
         check="shared_upstream",
@@ -327,3 +338,30 @@ def option_findings(
         found += _transfer_findings(component_id, location, qty, ctx)
     found += [f for f in (check_cost_cap(option, ctx), check_evidence(option)) if f is not None]
     return sorted(found, key=lambda f: f.severity != "block")
+
+
+def check_expedite_fee(
+    action: ExpeditePO, po: PurchaseOrderRow, contract_id: str | None
+) -> ChallengeFinding | None:
+    """PRO-02: the signed contract wins over an e-mail. A fee different from the contract's
+    (the PO row's expedite_fee_pct, clause 6 of the contract) blocks: 10% per the Cordillera
+    e-mail vs 6% per DOC-CON-S004-v1. Same check name as the Quality gate (Thomas).
+
+    contract_id = the supplier's contract in force (documents index); None = only the PO row.
+    """
+    if action.fee_pct == po.expedite_fee_pct:
+        return None
+    evidence = [row_ref(PURCHASE_ORDERS, po.po_id)]
+    if contract_id is not None:
+        evidence.append(contract_id)
+    source = contract_id or "the contract terms on the PO"
+    return ChallengeFinding(
+        severity="block",
+        check="expedite_fee_conflict",
+        message=(
+            f"Expedite fee {action.fee_pct}% on {po.po_id} differs from the contract "
+            f"({po.expedite_fee_pct}% per {source}). The contract wins (PRO-02): "
+            f"use {po.expedite_fee_pct}%, or get a signed amendment first."
+        ),
+        evidence_ids=evidence,
+    )

@@ -11,9 +11,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fakes import load_users
 
 from app.contracts import CaseMemory
+from app.fakes import load_users
 from app.knowledge.memory import (
     COLLECTION,
     PgVectorCaseMemory,

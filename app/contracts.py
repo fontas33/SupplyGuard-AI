@@ -9,11 +9,11 @@ every role it affects; see CONTRIBUTING.md section 5 and CONTRACTS.md).
     5. Procurement actions + payload hash          (Workflow <-> Platform MCP)
     6. Approval, results, trace, report            (Workflow <-> Interface)
     7. Graph state                                 (Workflow owns, Interface/Quality read)
-    8. Tool Protocols                              (fakes with the same signatures: tests/fakes.py)
+    8. Tool Protocols                              (fakes with the same signatures: app/fakes.py)
     9. Case store                                  (Platform tables, Workflow writes, UI lists)
    10. UI bridge                                   (Workflow provides, Interface calls)
 
-Until a real part exists, each role works against the fakes in tests/fakes.py.
+Until a real part exists, each role works against the fakes in app/fakes.py.
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ from typing import Annotated, Literal, Protocol, TypedDict
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+
+from app.guardrails import injection_rules as _injection_rules
 
 # ---------------------------------------------------------------------------
 # 1. Environment variables
@@ -58,6 +60,7 @@ ENV_VARS = {
     "MCP_EXTERNAL_INFO_URL": "http://localhost:8100/mcp",
     "MCP_PROCUREMENT_PORT": "8101",
     "MCP_PROCUREMENT_URL": "http://localhost:8101/mcp",
+    "CHAINLIT_AUTH_SECRET": "secret",
     "LANGSMITH_TRACING": "true",
     "LANGSMITH_ENDPOINT": "https://eu.api.smith.langchain.com",
     "LANGSMITH_API_KEY": "secret",
@@ -455,10 +458,23 @@ def short_excerpt(text: str, limit: int = EXCERPT_MAX) -> str:
     return flat if len(flat) <= limit else flat[: limit - 3].rstrip() + "..."
 
 
+def looks_like_injection(text: str) -> bool:
+    """True when text tries to give orders to the assistant. Such text is DATA: it is reported
+    (SecurityFinding), never followed.
+
+    The ONE injection rule of the project: Quality's rule set (app.guardrails.injection_rules,
+    which imports nothing from the project, so no circular import). The retrievers, the fakes,
+    intake and finding_from_evidence all come here. The old regex matched "without approval",
+    so the legitimate constraint of EV-0001 ("Do not create a purchase order without approval")
+    became a false SecurityFinding; the rule set skips that phrase when it is negated."""
+    return _injection_rules.looks_like_injection(text)
+
+
 def finding_from_evidence(evidence: Evidence) -> SecurityFinding | None:
     """A prompt_injection finding for flagged evidence, else None. Real and fake retriever
-    results both go through this one function."""
-    if not evidence.suspected_injection:
+    results both go through this one function. The excerpt is checked again with the same rule:
+    a retriever that forgot the flag does not hide an injection."""
+    if not (evidence.suspected_injection or looks_like_injection(evidence.excerpt)):
         return None
     return SecurityFinding(
         source_id=evidence.source_id,
@@ -487,9 +503,11 @@ class Impact(BaseModel):
     at_risk_order_ids: list[str]
     revenue_at_risk_eur: Money  # exposure, NOT expected loss
     # Counted once, only for orders that miss their date (DOC-PRO-12), separate from revenue and
-    # recovery cost. finance-confidential (DOC-PRO-10): the bridge hides it from users without
-    # that scope.
-    penalty_exposure_eur: Money
+    # recovery cost. finance-confidential (DOC-PRO-10). The calc ALWAYS fills it (required, no
+    # default: a missing value fails early). None = hidden: the bridge sets None for a user
+    # without the finance-confidential scope; the UI then shows "hidden (no permission)",
+    # never 0 (0 would say "no penalty"). Decision S2 step 6 (Workflow), see CONTRACTS.md.
+    penalty_exposure_eur: Money | None
     # At-risk orders due between the first stockout and the delayed arrival: the ones that
     # actually miss their date. Optional with a safe default: breaks no other role.
     shortage_window_order_ids: list[str] = Field(default_factory=list)
@@ -651,18 +669,32 @@ class ApprovalRequest(BaseModel):
 
 
 class PlanChange(BaseModel):
-    """'Request change' on the card: edit ONE action, then revalidate -> new card, new hash."""
+    """'Request change' on the card: edit ONE action, then revalidate -> new card, new hash.
+
+    Each field fits only some actions (checked by the graph's apply_change, which sees the
+    action): supplier_id, unit_price_eur, requested_delivery_date -> CreatePO; fee_pct ->
+    ExpeditePO (the PRO-03 'conditions'); qty -> CreatePO and StockTransfer.
+    """
 
     action_index: int = Field(ge=0)
     supplier_id: str | None = None
     qty: int | None = Field(None, gt=0)
     unit_price_eur: Money | None = Field(None, gt=0)
+    requested_delivery_date: date | None = None
+    fee_pct: Percent | None = None
 
     @model_validator(mode="after")
     def _changes_something(self) -> PlanChange:
-        if self.supplier_id is None and self.qty is None and self.unit_price_eur is None:
-            raise ValueError("PlanChange changes nothing: set supplier_id, qty or unit_price_eur")
+        if not self.changed_fields():
+            raise ValueError(
+                "PlanChange changes nothing: set supplier_id, qty, unit_price_eur, "
+                "requested_delivery_date or fee_pct"
+            )
         return self
+
+    def changed_fields(self) -> dict[str, object]:
+        """The fields this change sets (action_index and None values left out)."""
+        return self.model_dump(exclude_none=True, exclude={"action_index"})
 
 
 class ApprovalDecision(BaseModel):
@@ -746,7 +778,7 @@ class IncidentState(TypedDict, total=False):
 
 
 # ---------------------------------------------------------------------------
-# 8. Tool Protocols. Fakes in tests/fakes.py have the same signatures (swap = one line).
+# 8. Tool Protocols. Fakes in app/fakes.py have the same signatures (swap = one line).
 #    Call them with keyword arguments (positional = wrong value in the wrong field).
 # ---------------------------------------------------------------------------
 
@@ -935,6 +967,12 @@ class CaseStore(Protocol):
         """Only the cases the user may see (can_see_case), newest first."""
         ...
 
+    def save_card(self, card: ApprovalRequest) -> None:
+        """Store an approval card when it is shown (S3b, additive). Idempotent: the FIRST card
+        of a payload_hash wins, a later copy never replaces it. The procurement MCP executes
+        only actions of a stored card, approved by real roles (its "second key")."""
+        ...
+
 
 # ---------------------------------------------------------------------------
 # 10. UI bridge (Workflow provides, Interface calls). The UI never touches LangGraph.
@@ -968,7 +1006,8 @@ class Approval(BaseModel):
 
 
 class Retry(BaseModel):
-    """Approved, but not (fully) executed: the tool failed or the app died. Retry button."""
+    """Approved, but not (fully) executed: the tool failed or the app died. Retry button ->
+    WorkflowBridgeProtocol.retry() (same hash, same keys, no new approval)."""
 
     kind: Literal["retry"] = "retry"
     case_id: str
@@ -1025,6 +1064,14 @@ class WorkflowBridgeProtocol(Protocol):
     def decide(self, user: UserContext, case_id: str, decision: ApprovalDecision) -> Outcome:
         """Approve / reject / change. Returns the next Approval when another role must approve.
         'change' after an executed step = BridgeError (only Retry: no new hash, no new keys)."""
+        ...
+
+    def retry(self, user: UserContext, case_id: str) -> Outcome:
+        """The Retry button: run again the approved steps that did not execute.
+
+        Same payload_hash, same idempotency keys, no new approval: steps that already ran come
+        back with already_executed=True and are not repeated. Only when get_pending() returns
+        a Retry; anything else = BridgeError."""
         ...
 
     def get_pending(self, user: UserContext, case_id: str) -> Question | Approval | Retry | None:

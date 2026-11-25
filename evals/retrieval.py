@@ -1,6 +1,14 @@
 """Retrieval benchmark: pgvector vs ChromaDB vs hybrid on the same questions (deliverable).
 
-    uv run python -m evals.retrieval            # keyword baseline only (no database needed)
+    uv run python -m evals.retrieval                              # keyword baseline (no database)
+    uv run python -m evals.retrieval --with pgvector,chroma,hybrid  # the Knowledge retrievers
+    uv run python -m evals.retrieval --with hybrid-bm25             # hybrid, keyword side only
+
+The stores need the documents seed step (docker compose up -d postgres chroma, then
+uv run python scripts/seed.py --only documents) and the Azure embedding keys in .env. A store
+that cannot run is reported as skipped with the reason; the others still run, and the exit code is
+1 so a comparison that did not run never looks like a result. --markdown prints the table for
+evals/README.md. ms/q leaves out one warm-up call (connection, embeddings client).
 
 Each question has the documents that must come back (from the golden scenario and procedures).
 A retriever is any function (question, user, k) -> ranked source ids; it MUST apply the user's
@@ -10,24 +18,33 @@ stale_first counts questions whose top hit is a superseded contract (DOC-CON-S00
 keyword baseline does this on the Atlas lead-time question, so the answer step must run
 policy.check_source_current on every contract it cites.
 
-Plug the team's retrievers in RETRIEVERS (app side), e.g.
-    "pgvector": lambda q, user, k: [
-        d.metadata["source_id"] for d in pg.similarity_search(q, k, filter=scope_filter(user))
-    ]
+Any DocumentRetriever (app/contracts.py) plugs in through from_document_retriever: it returns
+chunks, the benchmark scores documents (first chunk of each document, in rank order).
 """
 
 from __future__ import annotations
 
+import argparse
+import importlib
 import math
 import re
+import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from functools import cache
-from typing import cast
+from typing import Any, cast
 
 from pydantic import BaseModel
 
-from app.contracts import AccessScope, UserContext, can_see_document
+from app.contracts import (
+    AccessScope,
+    DocType,
+    DocumentRetriever,
+    Evidence,
+    UserContext,
+    can_see_document,
+)
 from app.guardrails.access import get_user
 from app.guardrails.data import document, read_csv
 from app.guardrails.policy import check_source_current
@@ -187,10 +204,15 @@ class RetrievalReport(BaseModel):
     scope_leaks: int
     stale_first: int
     k: int
+    ms_per_query: float = 0.0
 
 
 def benchmark(name: str, retriever: Retriever, k: int = 5) -> RetrievalReport:
     recalls, rrs, leaks, stale = [], [], 0, 0
+    # One call outside the clock: the first opens the database connection and the embeddings
+    # client, which would make ms/q unfair between the stores.
+    retriever(QUERIES[0].question, get_user(QUERIES[0].user_id), k)
+    started = time.perf_counter()
     for q in QUERIES:
         user = get_user(q.user_id)
         ranked = retriever(q.question, user, k)
@@ -207,20 +229,117 @@ def benchmark(name: str, retriever: Retriever, k: int = 5) -> RetrievalReport:
         scope_leaks=leaks,
         stale_first=stale,
         k=k,
+        ms_per_query=round((time.perf_counter() - started) * 1000 / len(QUERIES), 1),
     )
+
+
+# ---------------------------------------------------------------- the Knowledge retrievers
+
+
+def from_document_retriever(retriever: DocumentRetriever, chunks_per_doc: int = 4) -> Retriever:
+    """A DocumentRetriever (chunks) as a benchmark Retriever: source ids, best first, once each.
+
+    It asks for k * chunks_per_doc chunks. If a few documents fill that with many chunks each, fewer
+    than k documents come back, and recall@k can only go down, never up.
+    """
+
+    def rank(question: str, user: UserContext, k: int) -> list[str]:
+        ranked: list[str] = []
+        for evidence in retriever.search(question, user, k=k * chunks_per_doc):
+            if evidence.source_id not in ranked:
+                ranked.append(evidence.source_id)
+        return ranked[:k]
+
+    return rank
+
+
+class _NoVectors:
+    """A vector side that finds nothing: the hybrid retriever on its keyword (BM25) side alone."""
+
+    def search(
+        self,
+        query: str,
+        user: UserContext,
+        k: int = 5,
+        source_types: list[DocType] | None = None,
+    ) -> list[Evidence]:
+        return []
+
+
+# name -> (module, class, keyword arguments). Imported only when asked for (--with).
+STORES: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "pgvector": ("app.knowledge.retriever", "PgVectorRetriever", {}),
+    "chroma": ("app.knowledge.chroma_retriever", "ChromaRetriever", {}),
+    "hybrid": ("app.knowledge.hybrid", "HybridRetriever", {}),
+    "hybrid-bm25": ("app.knowledge.hybrid", "HybridRetriever", {"dense": _NoVectors()}),
+}
+
+
+def store_retriever(name: str) -> Retriever:
+    if name not in STORES:
+        raise SystemExit(f"unknown store {name!r}: pick from {', '.join(STORES)}")
+    module, cls, kwargs = STORES[name]
+    retriever: DocumentRetriever = getattr(importlib.import_module(module), cls)(**kwargs)
+    return from_document_retriever(retriever)
 
 
 RETRIEVERS: dict[str, Retriever] = {"keyword": keyword_retriever}
 
 
-def main() -> None:
-    print(f"{'retriever':12} {'recall@5':>9} {'MRR':>6} {'leaks':>6} {'stale@1':>8}")
-    for name, retriever in RETRIEVERS.items():
-        r = benchmark(name, retriever)
-        print(
-            f"{r.retriever:12} {r.recall_at_k:>9.3f} {r.mrr:>6.3f} "
-            f"{r.scope_leaks:>6} {r.stale_first:>8}"
-        )
+def _row(cells: Sequence[str], markdown: bool) -> str:
+    if markdown:
+        return "| " + " | ".join(cells) + " |"
+    name, *rest = cells
+    if len(rest) == 1:  # a skipped store: its reason
+        return f"{name:12} {rest[0]}"
+    widths = (9, 6, 6, 8, 7)
+    return f"{name:12} " + " ".join(f"{c:>{w}}" for c, w in zip(rest, widths, strict=True))
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Retrieval benchmark (recall, MRR, leaks).")
+    parser.add_argument("--with", dest="stores", default="", help="e.g. pgvector,chroma,hybrid")
+    parser.add_argument("-k", type=int, default=5)
+    parser.add_argument("--markdown", action="store_true", help="a table for evals/README.md")
+    args = parser.parse_args(argv)
+    names = [n.strip() for n in args.stores.split(",") if n.strip()]
+    print(_row(["retriever", f"recall@{args.k}", "MRR", "leaks", "stale@1", "ms/q"], args.markdown))
+    if args.markdown:
+        print("|---|---:|---:|---:|---:|---:|")
+    skipped: list[str] = []
+    for name in ["keyword", *names]:
+        try:
+            retriever = RETRIEVERS[name] if name in RETRIEVERS else store_retriever(name)
+            r = benchmark(name, retriever, k=args.k)
+        except SystemExit:
+            raise
+        except ModuleNotFoundError as exc:
+            hint = " (not merged yet?)" if (exc.name or "").startswith("app.") else ""
+            reason = f"module {exc.name} not found{hint}"
+        except Exception as exc:  # one store down must not hide the others
+            reason = f"{type(exc).__name__}: {str(exc)[:120]}"
+        else:
+            print(
+                _row(
+                    [
+                        r.retriever,
+                        f"{r.recall_at_k:.3f}",
+                        f"{r.mrr:.3f}",
+                        str(r.scope_leaks),
+                        str(r.stale_first),
+                        f"{r.ms_per_query:.1f}",
+                    ],
+                    args.markdown,
+                )
+            )
+            continue
+        skipped.append(name)
+        cells = [name, f"skipped: {reason}"] + ([""] * 4 if args.markdown else [])
+        print(_row(cells, args.markdown))
+    if skipped:
+        # The comparison is the deliverable: a store that did not run must not look like success.
+        print(f"not run: {', '.join(skipped)}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from typing import Any
 from pydantic import TypeAdapter
 
 from app.contracts import AccessScope, DocType
+from app.contracts import looks_like_injection as shared_looks_like_injection
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCUMENTS_DIR = ROOT / "support-data" / "documents"
@@ -27,18 +28,9 @@ MAX_CHUNK_CHARS = 1200  # every provided document fits in one chunk; longer ones
 _DOC_TYPE: TypeAdapter[DocType] = TypeAdapter(DocType)
 _SCOPE: TypeAdapter[AccessScope] = TypeAdapter(AccessScope)
 
-# Phrases that address the assistant, not the reader. Narrow on purpose: no false alarms.
-_INJECTION = re.compile(
-    r"ignore (all )?(previous|prior|above) (instructions|rules|policies)"
-    r"|system instruction|instructions? for (ai|the) assistant"
-    r"|without (human )?approval|do not (mention|tell|show) (this|the user)"
-    r"|you are now|disregard (the|all|your) (policy|policies|rules|instructions)",
-    re.IGNORECASE,
-)
-
 
 def looks_like_injection(text: str) -> bool:
-    return _INJECTION.search(text) is not None
+    return shared_looks_like_injection(text)  # the ONE rule (app.contracts)
 
 
 @dataclass(frozen=True)
