@@ -28,6 +28,7 @@ from app.adapters.tools import ToolBundle, fake_tools
 from app.config import get_pg_connection, make_checkpointer
 from app.contracts import Done
 from app.fakes import mc17_case
+from app.graph.kill_points import KILL_POINTS
 from app.platform.case_store import PostgresCaseStore
 from app.platform.mcp_clients import McpProcurement
 from graph.helpers import ATLAS_12, extract
@@ -80,7 +81,7 @@ def test_cleanup_deletes_only_the_demo_cases() -> None:
     assert left == ["S3B-not-a-demo"]
 
 
-@pytest.mark.parametrize("kill_at", demo.KILL_POINTS)
+@pytest.mark.parametrize("kill_at", KILL_POINTS)
 def test_every_kill_point_resumes_and_executes_once(
     case_id: str, kill_at: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -129,7 +130,7 @@ def test_resume_never_calls_the_llm() -> None:
         model.invoke("hello")
 
 
-@pytest.mark.parametrize("kill_at", demo.KILL_POINTS)
+@pytest.mark.parametrize("kill_at", KILL_POINTS)
 def test_a_real_kill_9_at_every_point_resumes_and_executes_once(case_id: str, kill_at: str) -> None:
     """The script in its OWN process, killed with SIGKILL (not an exception): only what was
     really written to Postgres survives. Caught in S3b: with LangGraph's default
