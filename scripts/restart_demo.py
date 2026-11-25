@@ -158,7 +158,7 @@ def start(
     case_id = case_id or f"{PREFIX}{uuid.uuid4().hex[:8]}"
     print(f"[start] case_id={case_id} (kill at {kill_at})", flush=True)
     print(f"[start] next: uv run python scripts/restart_demo.py --resume {case_id}", flush=True)
-    bundle = with_kill(tools or real_tools(), kill_at, die)
+    bundle = with_kill(tools or real_tools(), kill_at, die, on_write=print_wrote)
     bridge = WorkflowBridge.real(tools=bundle, model=model, checkpointer=make_checkpointer())
     pm = load_users()[STARTER]
     outcome = bridge.start(pm, case_id, GOLDEN_TEXT)
@@ -172,6 +172,12 @@ def start(
         outcome = decide_as(bridge, case_id, outcome)
         decide_as(bridge, case_id, outcome)  # the FC approval runs execute: the app dies there
     die()
+
+
+def print_wrote(idempotency_key: str) -> None:
+    """inside_execute: the write the procurement system stored, printed (and flushed) BEFORE the
+    kill, so the audience sees what --resume must not write again (as before a62ad8e)."""
+    print(f"[start] wrote {idempotency_key}", flush=True)
 
 
 def proof(case_id: str) -> list[str]:

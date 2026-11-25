@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 KILL_POINTS = ("approval_pending", "after_graph_query", "before_execute", "inside_execute")
 Die = Callable[[], NoReturn]
+OnWrite = Callable[[str], None]  # idempotency_key of the write that the procurement system stored
 
 
 class KillAfterGraphQuery:
@@ -59,10 +60,13 @@ class KillAfterGraphQuery:
 
 class KillInExecute:
     """ProcurementTools with the same reads, that dies before the first write (after=False) or
-    right after the procurement system stored it (after=True)."""
+    right after the procurement system stored it (after=True). on_write: told the key of that
+    stored write just before the kill (the script prints it; the eval passes nothing)."""
 
-    def __init__(self, inner: ProcurementTools, *, after: bool, die: Die) -> None:
-        self.inner, self.after, self.die = inner, after, die
+    def __init__(
+        self, inner: ProcurementTools, *, after: bool, die: Die, on_write: OnWrite | None = None
+    ) -> None:
+        self.inner, self.after, self.die, self.on_write = inner, after, die, on_write
 
     def get_inventory(self, component_id: str) -> list[InventoryRow]:
         return self.inner.get_inventory(component_id=component_id)
@@ -105,16 +109,23 @@ class KillInExecute:
             idempotency_key=idempotency_key,
             approved_by=approved_by,
         )
+        if self.on_write is not None:
+            self.on_write(idempotency_key)
         self.die()
 
 
-def with_kill(tools: ToolBundle, kill_at: str, die: Die) -> ToolBundle:
-    """The bundle that dies at kill_at. approval_pending needs no wrapper: the caller stops."""
+def with_kill(
+    tools: ToolBundle, kill_at: str, die: Die, *, on_write: OnWrite | None = None
+) -> ToolBundle:
+    """The bundle that dies at kill_at. approval_pending needs no wrapper: the caller stops.
+    on_write: see KillInExecute (inside_execute only)."""
     if kill_at not in KILL_POINTS:
         raise ValueError(f"unknown kill point {kill_at!r}; hint: one of {KILL_POINTS}")
     if kill_at == "after_graph_query":
         return replace(tools, graph=KillAfterGraphQuery(tools.graph, die))
     if kill_at in ("before_execute", "inside_execute"):
-        killer = KillInExecute(tools.procurement, after=kill_at == "inside_execute", die=die)
+        killer = KillInExecute(
+            tools.procurement, after=kill_at == "inside_execute", die=die, on_write=on_write
+        )
         return replace(tools, procurement=killer)
     return tools
