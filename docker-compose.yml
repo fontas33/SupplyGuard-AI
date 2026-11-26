@@ -1,6 +1,6 @@
 # SupplyGuard AI — local stack. Owner: Platform.
 #   docker compose up                                -> everything (Chainlit on http://localhost:8000)
-#   docker compose up -d postgres neo4j chroma external-info
+#   docker compose up -d postgres neo4j chroma external-info mcp-external-info mcp-procurement
 #                                                    -> only the services (run the code with uv)
 #   docker compose run --rm --build seed             -> load support-data/ (always with --build)
 #   docker compose down                              -> stop, KEEP the data (volumes)
@@ -14,6 +14,8 @@ x-app-env: &app-env
   CHROMA_HOST: chroma
   CHROMA_PORT: "8000"
   EXTERNAL_INFO_URL: http://external-info:8099
+  MCP_EXTERNAL_INFO_URL: http://mcp-external-info:8100/mcp
+  MCP_PROCUREMENT_URL: http://mcp-procurement:8101/mcp
 
 x-wait-for-services: &wait-for-services
   postgres:
@@ -23,6 +25,10 @@ x-wait-for-services: &wait-for-services
   chroma:
     condition: service_started
   external-info:
+    condition: service_healthy
+  mcp-external-info:
+    condition: service_healthy
+  mcp-procurement:
     condition: service_healthy
 
 services:
@@ -74,7 +80,7 @@ services:
       - chroma_data:/data
 
   # The provided external information service (support-data/external_service), run as is.
-  # GET http://localhost:8099/alerts?region=TW. To be wrapped as an MCP server (see README).
+  # GET http://localhost:8099/alerts?region=TW. The app reaches it through mcp-external-info.
   external-info:
     image: python:3.13-slim
     working_dir: /service
@@ -89,8 +95,46 @@ services:
       timeout: 5s
       retries: 10
 
-  # The simulated procurement system (MCP server) comes here, with its contract in
-  # support-data/config/procurement_system_operations.json. Owner: [to agree].
+  # MCP server over external-info (app/mcp_servers/external_info.py): http://localhost:8100/mcp
+  # Same image as the app (the mcp package is already in it), another command.
+  mcp-external-info:
+    build: .
+    image: supplyguard-ai-app
+    command: ["python", "-m", "app.mcp_servers.external_info"]
+    environment:
+      EXTERNAL_INFO_URL: http://external-info:8099
+      MCP_HOST: "0.0.0.0"                        # inside Docker: reachable by the other containers
+    ports:
+      - "${MCP_EXTERNAL_INFO_PORT:-8100}:8100"
+    depends_on:
+      external-info:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8100/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # MCP server of the simulated procurement system (app/mcp_servers/procurement.py):
+  # http://localhost:8101/mcp. Contract: support-data/config/procurement_system_operations.json.
+  # Its state is the PostgreSQL tables of the seed; every write needs an approved card.
+  mcp-procurement:
+    build: .
+    image: supplyguard-ai-app
+    command: ["python", "-m", "app.mcp_servers.procurement"]
+    environment:
+      <<: *app-env                               # DATABASE_URL of the postgres service
+      MCP_HOST: "0.0.0.0"
+    ports:
+      - "${MCP_PROCUREMENT_PORT:-8101}:8101"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8101/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   app:
     build: .

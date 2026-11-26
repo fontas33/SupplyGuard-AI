@@ -8,17 +8,36 @@
 
 from __future__ import annotations
 
+import os
 import socket
+from collections.abc import Iterator
 from functools import cache
 from urllib.parse import urlparse
 
 import pytest
+from langsmith import tracing_context
+
+# Before any test imports app.config: with tracing on in .env, app.config would create the
+# LangSmith client at import (Quality's redacting client), and its thread calls the API.
+for _name in (
+    "LANGSMITH_TRACING",
+    "LANGSMITH_TRACING_V2",
+    "LANGCHAIN_TRACING_V2",
+    "LANGCHAIN_TRACING",
+):
+    os.environ[_name] = "false"
 
 
 @pytest.fixture(autouse=True)
-def no_remote_tracing(monkeypatch):
-    # Tests never upload traces, even if your .env turns tracing on (same idea as p07 conftest.py).
+def no_remote_tracing(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Tests never upload traces, even if your .env turns tracing on (same idea as p07).
+
+    The env var alone is not enough: langsmith reads LANGSMITH_TRACING once and caches it, so a
+    test that invokes a graph or an agent directly still traced (review #22). tracing_context
+    wins over the cache. The env var stays for child processes (the MCP servers in tests)."""
     monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    with tracing_context(enabled=False):
+        yield
 
 
 @cache

@@ -19,4 +19,4 @@ COPY . .
 ENV PATH="/app/.venv/bin:$PATH"
 
 EXPOSE 8000
-CMD ["chainlit", "run", "app/ui/main.py", "--host", "0.0.0.0", "--port", "8000", "--headless"]
+CMD ["python", "-m", "chainlit", "run", "app/ui/main.py", "--host", "0.0.0.0", "--port", "8000", "--headless"]

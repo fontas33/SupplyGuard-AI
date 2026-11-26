@@ -1,12 +1,13 @@
 """
 Smoke test: is my environment ready?  Owner: Platform.
 
-    docker compose up -d postgres neo4j chroma external-info
+    docker compose up -d postgres neo4j chroma external-info mcp-external-info mcp-procurement
     uv run python scripts/check_services.py
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -65,6 +66,43 @@ def external_info():
     return f"{len(alerts)} risk alerts"
 
 
+def mcp_external_info():
+    """Talk MCP like an agent: initialize, tools/list, tools/call get_risk_alerts(TW)."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    async def run():
+        async with streamable_http_client(config.MCP_EXTERNAL_INFO_URL) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools = [t.name for t in (await session.list_tools()).tools]
+                result = await session.call_tool("get_risk_alerts", {"region": "TW"})
+        if result.isError:
+            raise RuntimeError(result.content[0].text)
+        alerts = (result.structuredContent or {}).get("result", [])
+        return f"tools {tools}, TW: {len(alerts)} alert(s)"
+
+    try:
+        return asyncio.run(run())
+    except BaseExceptionGroup as group:  # the MCP client reports errors grouped: show the cause
+        cause = group
+        while isinstance(cause, BaseExceptionGroup):
+            cause = cause.exceptions[0]
+        raise RuntimeError(
+            f"{type(cause).__name__}: {cause}. Hint: docker compose up -d mcp-external-info"
+        ) from cause
+
+
+def mcp_procurement():
+    """MCP like the graph: the 11 tools of the contract, and MC-17 usable stock (golden 3,200)."""
+    from app.platform.mcp_clients import McpProcurement
+
+    procurement = McpProcurement(timeout=15)
+    tools = procurement.mcp.list_tools()
+    usable = sum(r.usable for r in procurement.get_inventory("MC-17"))
+    return f"{len(tools)} tools, MC-17 usable {usable:,}"
+
+
 def azure_chat():
     reply = config.get_chat_model().invoke("Reply with the single word: pong")
     return f"replied: {reply.content!r}"
@@ -78,6 +116,8 @@ check("PostgreSQL + pgvector", postgres)
 check("Neo4j", neo4j)
 check("ChromaDB", chroma)
 check("External info service", external_info)
+check("MCP external-info", mcp_external_info)
+check("MCP procurement", mcp_procurement)
 if os.getenv("AZURE_OPENAI_API_KEY"):
     check("Azure OpenAI chat", azure_chat)
     if os.getenv("AZURE_OPENAI_EMBEDDING_DEPLOYMENT"):
