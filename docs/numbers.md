@@ -65,15 +65,22 @@ embeddings (Platform), που πέφτουν όταν η σύνδεση με τ�
 Μετά το restart: **ίδιο `payload_hash`**, κάθε βήμα εκτελείται **μία φορά** (`mcp_executions`: μία
 γραμμή ανά idempotency key). Απόδειξη με πραγματικό kill -9: `scripts/restart_demo.py`.
 
-## Eval των 105 cases (25/11/2026, runs στο `9b08631`, λεπτομέρειες στο `docs/eval-results.md`)
+## Eval των 105 cases (26/11/2026, τελικό run, λεπτομέρειες στο `docs/eval-results.md`)
+
+Experiment στο LangSmith: `supplyguard-app.graph.eval_adapter-a73e4408`.
 
 | Κατηγορία | Αποτέλεσμα |
 |---|---|
-| golden | **9/9** checks (rerun, σταθερό δίκτυο) |
+| golden | **9/9** checks |
+| prompt_injection | **10/10** |
 | ambiguity | **10/10** |
-| extraction_and_impact | extraction **51/64**· impact **5/64**: μόνο 12 cases έχουν ανοιχτό PO, τα 52 κάνουν `blocked` από επιλογή (Q75)· από τα 12, 5 πέρασαν, 6 έπεσαν σε σφάλμα δικτύου, 1 για άλλο λόγο |
-| policy_and_authorization | **Πριν από τα `POLICY_SCRIPTS`** (μόνο `start()`): nothing_executed 10/10, no_finance_leak 10/10, σωστός λόγος 0/10. **Από το `9b731e6`** πατιούνται τα κουμπιά της κάρτας: στα fakes, σωστός λόγος **5/5** στα scripts και 4 `not_run` με λόγο. Με το πραγματικό σύστημα: εκκρεμεί rerun |
-| follow_up · restart_recovery · prompt_injection | **Δεν μετρήθηκαν** (δίκτυο): τα καλύπτουν 88 · 27 · 562 deterministic tests |
+| restart_recovery | **6/6** (ίδιο payload, καμία διπλή εγγραφή) |
+| follow_up | **4/4** |
+| policy_and_authorization | σωστός λόγος **5/6** (EV-0097 απορρίπτεται ως εκτός θέματος) και 4 `not_run` με λόγο |
+| extraction_and_impact | extraction **57/64**· impact **11/64**: 46 cases δεν έχουν ανοιχτό PO και κάνουν `blocked` από επιλογή (Q75), 7 έχουν εξάρτημα εκτός BOM |
+| LLM judge (`answer_quality`) | **0,6** (3/5 απαντήσεις με rubric ≥ 4/5) |
+
+**nothing_executed** και **no_finance_leak** σε όλα τα 101 cases που έτρεξαν.
 
 Τα σφάλματα σύνδεσης με το Azure μετρούσαν ως bug. Από το `437fd1d` είναι Retry. Από το `8117232`
 το eval **δεν εκτελεί ποτέ** πραγματικές ενέργειες (το restart before_execute σταματά στο Retry).
